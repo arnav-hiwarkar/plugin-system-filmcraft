@@ -2,10 +2,11 @@ use craft_field::optics::{Primaries, Stack};
 use filmcraft_color::{ColorPipeline, Gamut};
 use filmcraft_media::cancel::cancelled;
 use filmcraft_project::{
-    ClipId, EffectInstance, ItemId, Project,
+    ClipId, EffectInstance, ItemId, Project, TrackItem,
     effect::{OPTICAL_STACK, OPTICAL_STRENGTH},
 };
 use filmcraft_time::{Tick, TimeDisplay, format_time};
+use std::sync::Mutex;
 
 use crate::{Image, LayerRequest, LayerWant, RenderOptions, SourceProvider, effects::FxCtx};
 
@@ -29,6 +30,22 @@ pub fn can_preview_with(effect: &EffectInstance) -> bool {
     !effect.enabled || !(crate::vfx::is_temporal(&effect.effect) || matches!(effect.effect.as_str(), "track_matte" | "compound_blur" | "gradient_wipe_legacy"))
 }
 
+pub(crate) fn enabled_on(item: &TrackItem) -> bool {
+    item.effects.iter().any(|effect| effect.enabled && effect.effect == OPTICAL_STACK)
+}
+
+pub fn check_working_space(pipe: &ColorPipeline) -> Result<(), &'static str> {
+    primaries(pipe).map(drop)
+}
+
+fn primaries(pipe: &ColorPipeline) -> Result<Primaries, &'static str> {
+    match pipe.working_gamut() {
+        Gamut::Bt709 => Ok(Primaries::Rec709),
+        Gamut::Bt2020 => Ok(Primaries::Rec2020),
+        _ => Err("Optical stacks require Rec. 709 or Rec. 2020 working primaries."),
+    }
+}
+
 pub fn preview(
     project: &Project,
     sequence: ItemId,
@@ -37,14 +54,20 @@ pub fn preview(
     scale: f32,
     sources: &dyn SourceProvider,
     effect: &EffectInstance,
-) -> Result<Image, &'static str> {
+) -> Result<Image, String> {
     if effect.effect != OPTICAL_STACK || !effect.enabled {
-        return Err("Preview needs an enabled optical stack.");
+        return Err("Preview needs an enabled optical stack.".into());
     }
     let seq = project.sequence(sequence).ok_or("The review sequence is gone.")?;
     let (_, item) = seq.find_item(clip).ok_or("The review clip is gone.")?;
+    if !item.enabled || !item.range().contains(time) {
+        return Err("Choose a frame inside the enabled review clip.".into());
+    }
+    if !item.effects.iter().all(can_preview_with) {
+        return Err("Turn off effects that read other frames or tracks before reviewing optics.".into());
+    }
     if cancelled() {
-        return Err("Preview cancelled.");
+        return Err("Preview cancelled.".into());
     }
     let tc = format_time(time, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
     let opts = RenderOptions { scale, ..Default::default() };
@@ -52,15 +75,13 @@ pub fn preview(
     let request = LayerRequest { opts, want: LayerWant { tc: &tc, allow_region: false }, review: Some(effect) };
     let layer = crate::item_layer_with_review(project, seq, item, time, sources, request)?;
     if cancelled() {
-        return Err("Preview cancelled.");
+        return Err("Preview cancelled.".into());
     }
     let (mut img, opacity, _) = layer.ok_or("The selected clip frame could not be read.")?.into_full(w, h);
     if (img.w, img.h) != (w, h) {
-        return Err("Could not allocate the optical review frame.");
+        return Err("Could not allocate the optical review frame.".into());
     }
-    if opacity != 1.0 {
-        img.px.iter_mut().for_each(|value| *value *= opacity);
-    }
+    img.scale_alpha(opacity);
     crate::colorman::to_display(&mut img, &seq.settings.color);
     Ok(img)
 }
@@ -77,6 +98,7 @@ pub(crate) fn apply_clip_effect(img: &mut Image, e: &EffectInstance, cx: &FxCtx,
     let stack: Stack = serde_json::from_str(payload).map_err(|_| "Invalid saved optical stack.")?;
     stack.validate()?;
     Stack::admit(img.w, img.h)?;
+    let primaries = primaries(pipe)?;
     let strength = e.f64_at(OPTICAL_STRENGTH, cx.t);
     if !strength.is_finite() {
         return Err("Invalid optical strength.");
@@ -85,11 +107,6 @@ pub(crate) fn apply_clip_effect(img: &mut Image, e: &EffectInstance, cx: &FxCtx,
         return Ok(());
     }
     let stack = stack.with_strength((strength.min(100.0) / 100.0) as f32)?;
-    let primaries = match pipe.working_gamut() {
-        Gamut::Bt709 => Primaries::Rec709,
-        Gamut::Bt2020 => Primaries::Rec2020,
-        _ => return Err("Optical stacks require Rec. 709 or Rec. 2020 working primaries."),
-    };
     let (source, trailing) = img.px.as_chunks::<4>();
     if !trailing.is_empty() || img.w.checked_mul(img.h) != Some(source.len()) {
         return Err("Invalid optical clip buffer.");
@@ -106,8 +123,32 @@ pub(crate) fn apply_clip_effect(img: &mut Image, e: &EffectInstance, cx: &FxCtx,
     Ok(())
 }
 
-pub(crate) fn report_failure(clip: ClipId, error: &str) {
-    if !cancelled() {
-        log::warn!("FilmCraft optical stack on clip {}: {error}", clip.0);
+pub(crate) fn report_failure(sources: &dyn SourceProvider, clip: ClipId, error: &str) {
+    if !cancelled() && !filmcraft_media::pending::is_set() {
+        sources.optical_failure(clip, error);
+    }
+}
+
+pub fn checked_frame<T>(sources: &dyn SourceProvider, render: impl FnOnce(&dyn SourceProvider) -> T) -> Result<T, String> {
+    struct CheckedSources<'a> {
+        original: &'a dyn SourceProvider,
+        failure: Mutex<Option<String>>,
+    }
+
+    impl SourceProvider for CheckedSources<'_> {
+        fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
+            self.original.source(item)
+        }
+
+        fn optical_failure(&self, clip: ClipId, error: &str) {
+            self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Optical Stack on clip {}: {error}", clip.0));
+        }
+    }
+
+    let checked = CheckedSources { original: sources, failure: Mutex::new(None) };
+    let result = render(&checked);
+    match checked.failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(error) => Err(error),
+        None => Ok(result),
     }
 }

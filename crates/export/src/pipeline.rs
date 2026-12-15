@@ -282,6 +282,10 @@ impl Pipeline {
         })
     }
 
+    pub fn try_frame(&self, f: i64, sources: &dyn SourceProvider) -> Result<(Vec<u8>, Vec<f32>)> {
+        filmcraft_render::optics::checked_frame(sources, |checked| self.frame(f, checked)).map_err(|error| ExportError::Render(format!("frame {f}: {error}")))
+    }
+
     /// Output frame `f` as straight sRGB RGBA8 at the output size, or the encoded R'G'B' floats
     /// (3 per pixel) for HDR exports and SDR exports to an encoder that codes more than 8 bits. With
     /// alpha, an SDR float frame also carries the RGBA8 picture, for its alpha.

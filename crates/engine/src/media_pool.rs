@@ -1393,6 +1393,9 @@ impl MediaSource for UnsupportedAsSlate {
             r => r,
         }
     }
+    fn video_frame_online(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        self.decode(|| self.inner.video_frame_online(req))
+    }
     /// The inner source's unturned frame; an unsupported one goes through [`Self::video_frame`]
     /// (the slate, upright).
     fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, u8)> {
@@ -1463,6 +1466,9 @@ impl MediaSource for DamagedAsSlate {
             r => r,
         }
     }
+    fn video_frame_online(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        self.inner.video_frame_online(req)
+    }
     /// The inner source's unturned frame. A success resets the failure count; a failure goes
     /// through [`Self::video_frame`], which counts it and draws the slate once the file is damaged.
     fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, u8)> {
@@ -1503,11 +1509,33 @@ impl MediaSource for ProxySource {
         &self.info
     }
     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        self.frame(req, |src, request| src.video_frame(request))
+    }
+    fn video_frame_online(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        self.frame(req, |src, request| src.video_frame_online(request))
+    }
+    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+        self.audio_from.as_ref().unwrap_or(&self.proxy).audio(start, frames, sample_rate)
+    }
+    fn audio_info(&self) -> Option<&filmcraft_media::AudioStreamInfo> {
+        self.audio_from.as_ref().unwrap_or(&self.proxy).audio_info()
+    }
+    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+        self.audio_from.as_ref().unwrap_or(&self.proxy).audio_stream(stream, start, frames, sample_rate)
+    }
+}
+
+impl ProxySource {
+    fn frame(
+        &self,
+        req: FrameRequest,
+        decode: impl FnOnce(&dyn MediaSource, FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>>,
+    ) -> filmcraft_media::Result<Arc<VideoFrame>> {
         let full = self.info.video.as_ref().ok_or(MediaError::NoStream("video"))?;
         let pv = self.proxy.info().video.as_ref().map(|v| (v.width, v.height)).unwrap_or((full.width, full.height));
         // ask the proxy for the scale relative to its own size
         let k = (full.width as f32 / pv.0.max(1) as f32).max(1.0);
-        let f = self.proxy.video_frame(FrameRequest { time: req.time, scale: (req.scale * k).min(1.0) })?;
+        let f = decode(&*self.proxy, FrameRequest { time: req.time, scale: (req.scale * k).min(1.0) })?;
         let want_h = (f.width as f64 * full.height as f64 / full.width.max(1) as f64).round() as u32;
         if want_h.abs_diff(f.height) <= 1 {
             return Ok(f);
@@ -1522,15 +1550,6 @@ impl MediaSource for ProxySource {
             out[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
         }
         Ok(Arc::new(VideoFrame::rgba8(w as u32, h as u32, out).with_pts(f.pts)))
-    }
-    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
-        self.audio_from.as_ref().unwrap_or(&self.proxy).audio(start, frames, sample_rate)
-    }
-    fn audio_info(&self) -> Option<&filmcraft_media::AudioStreamInfo> {
-        self.audio_from.as_ref().unwrap_or(&self.proxy).audio_info()
-    }
-    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
-        self.audio_from.as_ref().unwrap_or(&self.proxy).audio_stream(stream, start, frames, sample_rate)
     }
 }
 

@@ -663,7 +663,12 @@ fn export_frame(s: &mut Session, p: &Value) -> Result<Value> {
         filmcraft_render::render_item(&s.project, target.item, target.time, 1.0, &provider)
     } else {
         let opts = filmcraft_render::RenderOptions { scale: 1.0, captions: true, ..Default::default() };
-        Some(filmcraft_render::render_sequence(&s.project, target.item, target.time, opts, &provider))
+        Some(
+            filmcraft_render::optics::checked_frame(&provider, |sources| {
+                filmcraft_render::render_sequence(&s.project, target.item, target.time, opts, sources)
+            })
+            .map_err(|error| bad("file.exportFrame", error))?,
+        )
     };
     if filmcraft_media::pending::take() {
         return Err(EngineError::Other("the frame is still loading; export it again in a moment".into()));

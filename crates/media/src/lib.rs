@@ -265,6 +265,12 @@ pub trait MediaSource: Send + Sync {
     fn info(&self) -> &MediaInfo;
     /// The frame displayed at media time `req.time`.
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>>;
+    fn video_frame_online(&self, req: FrameRequest) -> Result<Arc<VideoFrame>> {
+        if self.is_offline_slate() {
+            return Err(MediaError::Offline("The clip source is showing an offline slate.".into()));
+        }
+        self.video_frame(req)
+    }
     /// Like [`video_frame`](Self::video_frame), but a source may leave the container's display
     /// rotation to the caller: the frame comes with the clockwise quarter turns still to apply
     /// to it (0: upright, as `video_frame` returns it).
