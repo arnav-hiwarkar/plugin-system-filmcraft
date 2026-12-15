@@ -150,6 +150,8 @@ can weight the two microphone levels and inhibit cuts at particular times. Only 
 levels and elapsed fraction are available to its field. The minimum shot length and the
 confirmation period still apply.
 
+Packages can show extra controls before **Enable for this clip**. Crosstalk uses an RMS gap to keep the current shot while both microphones are similarly loud. Change the starting microphone weight to adjust its influence. Import again for a fresh analysis with different settings.
+
 Review the timecodes and choose a camera for each proposed shot. **Apply** joins adjacent choices of
 the same camera and edits only the picture in one undo step. Cancel or Escape discards the review.
 The picture outside the overlap and the master audio stay as they were. Reimporting a package

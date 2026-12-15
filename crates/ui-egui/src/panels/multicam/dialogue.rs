@@ -73,6 +73,11 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             ]);
         }
         if let Stage::Offered(consent) = &*view {
+            for (i, control) in consent.controls().iter().enumerate() {
+                let (min, max) = (f64::from(control.min), f64::from(control.max));
+                let kind = ParamKind::number(Some(min), Some(max), f64::from(control.default), (max - min) / 100.0, 4);
+                rows.push(Param::new(format!("custom.{i}"), control.label.clone(), kind).not_remembered());
+            }
             rows.push(Param::read_only_text("permission", tl!("Permission"), consent.permission()).action("enable", tl!("Enable for this clip")));
         }
         if let Stage::Ready(preview) = &*view {
@@ -127,6 +132,11 @@ impl Owner {
             },
             Err(e) => (Stage::Off, tlf!("Could not import the Dialogue package: {e}", e)),
         };
+        if let Stage::Offered(consent) = &stage {
+            for (i, control) in consent.controls().iter().enumerate() {
+                form.set_field(format!("custom.{i}"), FieldValue::Number(f64::from(control.default)));
+            }
+        }
         *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
         announce(&self.ctx, note.clone(), Politeness::Polite);
         form.set_notes(vec![note.into()]);
@@ -141,7 +151,13 @@ impl Owner {
                 return Err(tl!("Import a Dialogue package first.").into());
             }
         };
-        let analysis = consent.enable(&mut app.session).map_err(|e| e.to_string())?;
+        let values: Vec<_> = consent
+            .controls()
+            .iter()
+            .enumerate()
+            .map(|(i, control)| form.fields().number(&format!("custom.{i}")).map_or(control.default, |v| v as f32))
+            .collect();
+        let analysis = consent.enable_with(&mut app.session, &values).map_err(|e| e.to_string())?;
         self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
         let wake = self.ctx.clone();

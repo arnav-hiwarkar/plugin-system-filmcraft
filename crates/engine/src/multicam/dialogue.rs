@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
-pub use craft_plugin_review::{Cancellation, PreviewTask};
+pub use craft_plugin_review::{Cancellation, Control, PreviewTask};
 use craft_plugin_review::{Capabilities, Grant, Offer, Settings, Status, recipe::Field, reference::Reference};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
@@ -103,7 +103,16 @@ impl Consent {
         self.offer.permission
     }
 
+    pub fn controls(&self) -> &[Control] {
+        &self.offer.controls
+    }
+
     pub fn enable(self, s: &mut Session) -> Result<Analysis> {
+        let defaults: Vec<_> = self.controls().iter().map(|control| control.default).collect();
+        self.enable_with(s, &defaults)
+    }
+
+    pub fn enable_with(self, s: &mut Session, values: &[f32]) -> Result<Analysis> {
         self.target.check(s)?;
         let input = input(s)?;
         if input.target != self.target {
@@ -114,7 +123,7 @@ impl Consent {
         let (target, cameras) = (input.target, input.cameras);
         let grant = s.plugin_review.enable(&self.offer, target.clone()).map_err(|e| refuse(&e))?;
         let settings = grant.check(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
-        let field = grant.field(&s.plugin_review, &target).map_err(|e| refuse(&e))?.cloned();
+        let field = grant.field_with(&s.plugin_review, &target, values).map_err(|e| refuse(&e))?;
         Ok(Analysis {
             field,
             grant,
@@ -138,7 +147,8 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer = s.plugin_review.offer_with(Reference::Dialogue, Capabilities { field_v1: true, ..Default::default() }).map_err(|e| refuse(&e))?;
+    let offer =
+        s.plugin_review.offer_with(Reference::Dialogue, Capabilities { field_v1: true, sliders: true, ..Default::default() }).map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
 
