@@ -22,8 +22,8 @@ neural-voices = ["filmcraft-tts/kokoro", "filmcraft-tts/download", "speech-downl
 [dependencies]
 # `control`: the agent settings saved in the preferences (`integrations`); no UI and no network, every target.
 craft = { workspace = true, features = ["keymap", "control"] }
-craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "3f07cfefd12074ee87e60c6f61e7fce6f55552f8", default-features = false, features = ["dialogue", "pulse"] }
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "3f07cfefd12074ee87e60c6f61e7fce6f55552f8" }
+craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "d866b4eb420832632c3677b290b9e40b2b050649", default-features = false, features = ["dialogue", "pulse"] }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "d866b4eb420832632c3677b290b9e40b2b050649" }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }
@@ -58,7 +58,7 @@ web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "3f07cfefd12074ee87e60c6f61e7fce6f55552f8", optional = true }
+craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "d866b4eb420832632c3677b290b9e40b2b050649", optional = true }
 dirs = "7"
 
 [dev-dependencies]

@@ -27,6 +27,12 @@ fn plugin_review_is_session_local_and_stays_disabled_after_a_match() {
 
 #[test]
 fn optical_scrub_preserves_playhead_and_applies_one_native_keyed_effect() {
+    for version in [1, 3] {
+        check_keyed_optics(version);
+    }
+}
+
+fn check_keyed_optics(version: u8) {
     use craft_plugin_review::{
         Settings,
         recipe::{
@@ -43,7 +49,15 @@ fn optical_scrub_preserves_playhead_and_applies_one_native_keyed_effect() {
     image::RgbaImage::from_pixel(96, 64, image::Rgba([202, 111, 42, 255])).save(&file).unwrap();
     let path = dir.path().join("grid.craftplugin");
     let mut recipe = Recipe::new("org.example.grid", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
-    recipe.optics = Some(Optics { version: 1, passes: vec![Pass::Crt { pitch: 4, scan: 0.5, grille: 0.2, split: 1 }] });
+    let passes = if version == 3 {
+        vec![
+            Pass::SoftGlow { radius: 5, threshold: 0.1, knee: 0.02, gain: 0.5, tint: [1.0, 0.8, 0.4] },
+            Pass::Raster { lines: 12, depth: 0.7, phase: 0.4, gain: 1.0 },
+        ]
+    } else {
+        vec![Pass::Crt { pitch: 4, scan: 0.5, grille: 0.2, split: 1 }]
+    };
+    recipe.optics = Some(Optics { version, passes });
     std::fs::write(&path, recipe.pack().unwrap()).unwrap();
     let mut s = Session::default();
     s.execute("file.newSequence", json!({"name":"Screen","width":320,"height":180})).unwrap();

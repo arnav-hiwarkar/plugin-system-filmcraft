@@ -160,6 +160,10 @@ pixels on this clip and choose **Enable for this clip**. FilmCraft previews the 
 in isolation. Turn off existing effects that read other frames or tracks before reviewing.
 The source must fit within 4096 × 2304 pixels total, with at most 16384 pixels on either side.
 
+The v10 clip adapter also accepts API 1.30 soft glow and line screens. Try **Twilight** for a
+warm glow with cool edges or **Monitor** for a glow followed by a 72-line screen. The line count
+tracks the height of the clip buffer. A reduced preview averages unresolved bands.
+
 The stack renders before Motion and compositing, on premultiplied linear pixels in the sequence's
 Rec. 709 or Rec. 2020 working primaries. HDR PQ and HLG previews use the Program monitor's SDR
 display conversion. Color table and Pulse packages still require standard Rec. 709.
