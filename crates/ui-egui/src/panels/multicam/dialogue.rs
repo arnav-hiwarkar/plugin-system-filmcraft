@@ -146,6 +146,49 @@ fn display_values(fields: &DialogFields, controls: &[Control]) -> Vec<f32> {
     controls.iter().enumerate().map(|(i, c)| fields.text(&format!("custom.{i}")).and_then(|v| v.parse::<f32>().ok()).unwrap_or(c.default)).collect()
 }
 
+fn panel_buttons(rows: &mut Vec<Param>, index: usize, control: &Control) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+    let mut actions = Vec::new();
+    if let Some(step) = control.style.nudge {
+        let unit = &control.style.unit;
+        actions.push((format!("− {step}{unit}"), Some(false), 0.0));
+        actions.push((format!("+ {step}{unit}"), Some(true), 0.0));
+    }
+    for stop in &control.style.stops {
+        actions.push((stop.label.clone(), None, stop.value));
+    }
+    let binding = Arc::new(control.clone());
+    for (i, (title, direction, fixed)) in actions.into_iter().enumerate() {
+        let field = format!("custom.{index}");
+        let key = format!("custom.button.{index}.{i}");
+        let part = key.clone();
+        let companion = field.clone();
+        let binding = Arc::clone(&binding);
+        let row = Param::custom(key, "", move |ui, fields, context| {
+            let mut button = Button::new(title.clone());
+            if let Some(key) = context.part_key(&part) {
+                button = button.automation_key(key);
+            }
+            let out = button.show(ui);
+            if out.clicked() {
+                let next = match direction {
+                    Some(increase) => fields.number(&field).and_then(|v| binding.nudged(v as f32, increase)),
+                    None => Some(fixed),
+                };
+                if let Some(v) = next {
+                    fields.set(field.clone(), FieldValue::Number(f64::from(v)));
+                }
+            }
+            out.response
+        })
+        .hide_caption()
+        .not_remembered()
+        .companions([companion]);
+        rows.push(if i % 2 == 1 { row.beside_previous() } else { row });
+    }
+}
+
 fn control_rows(rows: &mut Vec<Param>, controls: &[Control], fields: &DialogFields) {
     let values = display_values(fields, controls);
     let mut section = "";
@@ -167,12 +210,17 @@ fn control_rows(rows: &mut Vec<Param>, controls: &[Control], fields: &DialogFiel
             ControlKind::Continuous => ParamKind::number(Some(min), Some(max), v, (max - min) / 100.0, 4),
             ControlKind::Integer => ParamKind::number(Some(min), Some(max), v, 1.0, 0),
             ControlKind::Choice(names) => {
-                ParamKind::choice(names.iter().enumerate().map(|(i, name)| (i.to_string(), name.clone().into())).collect(), Some(v.to_string()))
+                let options = names.iter().enumerate().map(|(i, name)| (i.to_string(), name.clone().into())).collect();
+                if control.style.inline { ParamKind::radio(options, Some(v.to_string())) } else { ParamKind::choice(options, Some(v.to_string())) }
             }
             ControlKind::Toggle => ParamKind::choice(vec![("0".into(), tl!("Off").into()), ("1".into(), tl!("On").into())], Some(v.to_string())),
         };
         let row = Param::new(format!("custom.{i}"), control.label.clone(), kind).choice_submits_on_enter(false).not_remembered();
+        let row = if control.style.unit.is_empty() { row } else { row.unit_label(control.style.unit.clone()) };
         rows.push(if control.style.hint.is_empty() { row } else { row.tooltip(control.style.hint.clone()) });
+        if control.style.nudge.is_some() || !control.style.stops.is_empty() {
+            panel_buttons(rows, i, control);
+        }
     }
     if !section.is_empty() {
         rows.push(Param::section_end("custom.section.end"));

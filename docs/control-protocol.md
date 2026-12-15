@@ -236,6 +236,8 @@ The picture outside the overlap and the master audio stay as they were. Reimport
 invalidates prior consent. A changed selection, project revision (including Undo and Redo), or media
 generation requires a fresh review.
 
+Dialogue V9 accepts package panel controls in review and **Adjust detection**. Try MicCheck on a two-microphone clip. Choose **Hold overlap** for a conditional percentage field, use Strict, Normal or Loose, then adjust with the step buttons. **Follow level** hides the percentage and bypasses that gate in the calculation. The Mic floor still filters quiet windows. Radio options replace inline choices in the native form. A panel action edits a value only. Choose the microphone inputs yourself, then Enable or Recalculate as appropriate. Volume edits require their own consent.
+
 For timeline notes, choose **Review microphone regions…**, including when Dialogue proposes no
 camera switches. This uses the same retained 100 ms measurements and estimates quiet, activity
 on one microphone, or overlap from microphone levels. The rows show the start and exclusive end
