@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
+pub use craft_plugin_review::{Cancellation, PreviewTask};
 use craft_plugin_review::{Grant, Offer, Settings, Status, reference::Reference};
-use filmcraft_audio_dsp::sync::mixdown;
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{Tick, TimeRange};
@@ -17,9 +17,9 @@ const MAX_SECONDS: i64 = 600;
 const MAX_SHOTS: usize = 1200;
 
 #[derive(Clone, Debug)]
-struct ProjectInstance(Arc<()>);
+struct Instance(Arc<()>);
 
-impl PartialEq for ProjectInstance {
+impl PartialEq for Instance {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -27,7 +27,8 @@ impl PartialEq for ProjectInstance {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
-    project: ProjectInstance,
+    project: Instance,
+    selection_epoch: Instance,
     revision: u64,
     media_revision: u64,
     sequence: ItemId,
@@ -60,6 +61,7 @@ impl Target {
 
     pub fn check(&self, s: &Session) -> Result<()> {
         if Arc::ptr_eq(&self.project.0, &s.project_instance)
+            && Arc::ptr_eq(&self.selection_epoch.0, &s.plugin_selection)
             && self.revision == s.revision
             && self.media_revision == s.media.last_change()
             && Some(self.sequence) == s.state.active_sequence
@@ -229,7 +231,8 @@ fn input(s: &Session) -> Result<Input<'_>> {
     }
     Ok(Input {
         target: Target {
-            project: ProjectInstance(s.project_instance.clone()),
+            project: Instance(s.project_instance.clone()),
+            selection_epoch: Instance(s.plugin_selection.clone()),
             revision: s.revision,
             media_revision: s.media.last_change(),
             sequence,
@@ -259,20 +262,11 @@ pub struct Analysis {
     source_start: Tick,
 }
 
-fn append_mono(samples: &mut Vec<i16>, pair: [&[f32]; 2], frames: usize) -> Result<()> {
-    if pair.iter().any(|ch| ch.len() != frames) {
-        return Err(refuse("Audio ended before the common camera range."));
-    }
-    for sample in mixdown(&pair) {
-        if !sample.is_finite() {
-            return Err(refuse("Invalid audio samples in the selection."));
-        }
-        samples.push((sample * 32768.0).round() as i16);
-    }
-    Ok(())
-}
-
 impl Analysis {
+    pub fn cancellation(&self) -> Cancellation {
+        self.grant.cancellation()
+    }
+
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
         let Self { grant, settings, provider, target, cameras, microphones, source_start } = self;
         if !keep_reading(0) {
@@ -286,7 +280,7 @@ impl Analysis {
         };
         let mut detector = dialogue::Detector::configured(count, hold_windows, confirm_windows, margin_db)
             .map_err(|_| refuse("The overlap or the package's detector settings are out of range."))?;
-        let mut signals = [Vec::with_capacity(ANALYSIS_RATE as usize), Vec::with_capacity(ANALYSIS_RATE as usize)];
+        let cancel = grant.cancellation();
         let mut sources = Vec::new();
         for mic in &microphones {
             let src = provider
@@ -304,10 +298,11 @@ impl Analysis {
             sources.push(src);
         }
         for offset in (0..count).step_by(ANALYSIS_RATE as usize) {
-            if !keep_reading(100 * offset / count) {
+            if cancel.is_cancelled() || !keep_reading(100 * offset / count) {
                 return Err(refuse("Analysis cancelled."));
             }
             let n = (count - offset).min(ANALYSIS_RATE as usize);
+            let mut signals = [dialogue::Levels::default(), dialogue::Levels::default()];
             for ((mic, src), signal) in microphones.iter().zip(&sources).zip(&mut signals) {
                 let first = mic.source_time_at(source_start).to_units_floor(SR);
                 let buf = src
@@ -317,12 +312,12 @@ impl Analysis {
                     return Err(refuse("No 48 kHz microphone signal available."));
                 }
                 let (l, r) = audio::source_pair(mic, buf.channels.len());
-                signal.clear();
-                append_mono(signal, [&buf.channels[l], &buf.channels[r]], n)?;
+                *signal = dialogue::Levels::read([&buf.channels[l], &buf.channels[r]], n)
+                    .map_err(|_| refuse("The microphone block ended early or contains invalid samples."))?;
             }
-            detector.push(&signals[0], &signals[1]).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
+            detector.push_levels(signals).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
         }
-        if !keep_reading(100) {
+        if cancel.is_cancelled() || !keep_reading(100) {
             return Err(refuse("Analysis cancelled."));
         }
         if !provider.offline_used().is_empty() || provider.pool.last_change() != target.media_revision {

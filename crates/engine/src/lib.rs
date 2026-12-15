@@ -625,6 +625,7 @@ pub enum Event {
 
 pub struct Session {
     plugin_review: craft_plugin_review::Review,
+    plugin_selection: Arc<()>,
     pub project: Arc<Project>,
     /// Runtime identity of the opened project, stable across edits/undo and renewed on replacement.
     pub project_instance: Arc<()>,
@@ -836,6 +837,7 @@ impl Session {
     pub fn new(services: Arc<dyn Services>) -> Self {
         Self {
             plugin_review: Default::default(),
+            plugin_selection: Arc::new(()),
             project: Arc::new(Project::new("Untitled")),
             project_instance: Arc::new(()),
             history: History { limit: 200, ..Default::default() },
@@ -1157,8 +1159,14 @@ impl Session {
         // Last-resort guard: a panic in a command (a bug that escaped the never-crash rules)
         // becomes an error for the caller (UI, CLI, control channel, MCP) instead of taking the
         // session and its unsaved project down. The panic hook has logged where it happened.
+        let observed = (Arc::strong_count(&self.plugin_selection) > 1).then(|| (self.state.active_sequence, self.state.selection.clone()));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)))
             .unwrap_or_else(|_| Err(EngineError::Other(format!("internal error in `{id}` (see the crash log); the command did not complete"))));
+        if let Some((sequence, clips)) = observed
+            && (sequence != self.state.active_sequence || clips != self.state.selection)
+        {
+            self.plugin_selection = Arc::new(());
+        }
         self.exec_depth -= 1;
         if outermost {
             self.command_origin = None;

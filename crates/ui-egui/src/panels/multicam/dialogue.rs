@@ -1,13 +1,12 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use craft::host::{PickRequest, Picked};
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use filmcraft_engine::PluginReviewStatus;
-use filmcraft_engine::multicam::dialogue::{self, Consent, Preview, Target};
+use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Preview, PreviewTask, Target};
 use filmcraft_time::{Tick, format_timecode_frames};
 use serde_json::Value;
 
@@ -36,8 +35,8 @@ struct Owner {
     target: Target,
     stage: Arc<Mutex<Stage>>,
     pick: Option<Receiver<Picked>>,
-    task: Option<JoinHandle<Result<Preview, String>>>,
-    cancel: Arc<AtomicBool>,
+    task: Option<PreviewTask<Preview>>,
+    cancel: Option<Cancellation>,
     progress: Arc<AtomicUsize>,
     shown: usize,
 }
@@ -70,7 +69,7 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             rows.extend([
                 Param::read_only_text("package", tl!("Package ID"), status.id.to_string()),
                 Param::read_only_text("digest", tl!("Digest"), status.digest.to_string()),
-                Param::read_only_text("version", tl!("Version"), format!("{:?}", status.version)),
+                Param::read_only_text("version", tl!("Version"), format!("{}.{}.{}", status.version[0], status.version[1], status.version[2])),
             ]);
         }
         if let Stage::Offered(consent) = &*view {
@@ -86,16 +85,7 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             .shaped(command_forms::width(command_forms::MENU_DIALOG))
     });
     form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
-    let owner = Owner {
-        ctx: ctx.clone(),
-        target,
-        stage,
-        pick: None,
-        task: None,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: Arc::new(AtomicUsize::new(0)),
-        shown: 0,
-    };
+    let owner = Owner { ctx: ctx.clone(), target, stage, pick: None, task: None, cancel: None, progress: Arc::new(AtomicUsize::new(0)), shown: 0 };
     command_forms::open(app, ctx, form, Box::new(owner))
 }
 
@@ -152,21 +142,20 @@ impl Owner {
             }
         };
         let analysis = consent.enable(&mut app.session).map_err(|e| e.to_string())?;
-        let stop = self.cancel.clone();
+        self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
-        self.task = Some(
-            std::thread::Builder::new()
-                .name("filmcraft-dialogue".into())
-                .spawn(move || {
-                    analysis
-                        .run(|n| {
-                            percent.store(n, Ordering::Relaxed);
-                            !stop.load(Ordering::Relaxed)
-                        })
-                        .map_err(|e| e.to_string())
-                })
-                .map_err(|e| tlf!("Could not start microphone analysis: {e}", e))?,
-        );
+        let wake = self.ctx.clone();
+        self.task = Some(PreviewTask::start(
+            move || {
+                analysis
+                    .run(|n| {
+                        percent.store(n, Ordering::Relaxed);
+                        true
+                    })
+                    .map_err(|e| e.to_string())
+            },
+            move || wake.request_repaint(),
+        )?);
         *stage = Stage::Analyzing;
         form.set_notes(vec![tl!("Comparing camera microphones over their shared range…").into()]);
         self.ctx.request_repaint();
@@ -174,7 +163,9 @@ impl Owner {
     }
 
     fn stop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(token) = self.cancel.take() {
+            token.cancel();
+        }
         self.pick = None;
         self.task = None;
         *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Ended;
@@ -255,7 +246,7 @@ impl FormOwner for Owner {
             }
         }
         let Some(task) = self.task.as_ref() else { return ActionDone::Stay };
-        if !task.is_finished() {
+        let Some(outcome) = task.poll() else {
             let n = self.progress.load(Ordering::Relaxed);
             if self.shown != n {
                 form.set_notes(vec![tlf!("Comparing camera microphones… {n}%", n).into()]);
@@ -263,9 +254,9 @@ impl FormOwner for Owner {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return ActionDone::Stay;
-        }
-        let Some(task) = self.task.take() else { return ActionDone::Stay };
-        let result = task.join().unwrap_or_else(|_| Err(tl!("Could not analyze the camera microphones.").into())).and_then(|preview| {
+        };
+        self.task = None;
+        let result = outcome.and_then(|preview| {
             preview.check(&app.session).map_err(|e| e.to_string())?;
             Ok(preview)
         });
