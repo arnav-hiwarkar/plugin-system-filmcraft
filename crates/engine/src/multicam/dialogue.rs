@@ -110,6 +110,7 @@ pub struct Preview {
     regions: Option<RegionReview>,
     audio: Option<AudioTarget>,
     ducking: Option<DuckingReview>,
+    automation: Option<dialogue::Automation>,
     region_defaults: RegionTuning,
     controls: Vec<Control>,
     variations: Vec<VariationChoice>,
@@ -229,7 +230,7 @@ pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     if input.target != *target {
         return Err(stale());
     }
-    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV5).map_err(|e| refuse(&e))?;
+    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV6).map_err(|e| refuse(&e))?;
     let [left, right] = input.microphones;
     let [first, second] = input.cameras;
     Ok(Consent {
@@ -439,7 +440,7 @@ impl Analysis {
             return Err(refuse("Media is offline or changed. Relink and analyze again."));
         }
         let rate = q.settings.frame_rate;
-        let shots = propose(&tracks, &target, rate, &tuning, field.as_ref(), &cancel)?;
+        let (shots, automation) = propose(&tracks, &target, rate, &tuning, field.as_ref(), audio.is_some(), &cancel)?;
         Ok(Preview {
             grant: Some(grant),
             target,
@@ -450,6 +451,7 @@ impl Analysis {
             regions: None,
             audio,
             ducking: None,
+            automation,
             region_defaults,
             controls,
             variations,
@@ -458,8 +460,17 @@ impl Analysis {
     }
 }
 
-fn propose(tracks: &dialogue::Tracks, target: &Target, rate: FrameRate, tuning: &Tuning, field: Option<&Field>, cancel: &Cancellation) -> Result<Vec<Shot>> {
-    let video = tracks.detect(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, || cancel.is_cancelled()).map_err(refuse)?;
+fn propose(
+    tracks: &dialogue::Tracks,
+    target: &Target,
+    rate: FrameRate,
+    tuning: &Tuning,
+    field: Option<&Field>,
+    capture_volume: bool,
+    cancel: &Cancellation,
+) -> Result<(Vec<Shot>, Option<dialogue::Automation>)> {
+    let dialogue::Analysis { cuts: video, automation } =
+        tracks.analyze(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, capture_volume, || cancel.is_cancelled()).map_err(refuse)?;
     let minimum = Tick::from_units((WINDOW * tuning.hold_windows) as i64, SR);
     let latest = rate.snap(target.end - minimum);
     let mut current = target.angles[0];
@@ -488,7 +499,7 @@ fn propose(tracks: &dialogue::Tracks, target: &Target, rate: FrameRate, tuning: 
     if shots.len() > MAX_SHOTS {
         return Err(refuse("Too many shots to review. Trim the clip to a shorter range."));
     }
-    Ok(shots)
+    Ok((shots, automation))
 }
 
 impl Preview {
@@ -512,9 +523,11 @@ impl Preview {
         self.check(s)?;
         let grant = self.grant.as_ref().ok_or_else(stale)?;
         let field = grant.field_with(&s.plugin_review, &self.target, &next.custom).map_err(|e| refuse(&e))?;
-        let shots = propose(&self.tracks, &self.target, self.rate, &next, field.as_ref(), &grant.cancellation())?;
+        let (shots, automation) = propose(&self.tracks, &self.target, self.rate, &next, field.as_ref(), self.audio.is_some(), &grant.cancellation())?;
         self.check(s)?;
         self.shots = shots;
+        self.automation = automation;
+        self.ducking = None;
         self.tuning = next;
         Ok(())
     }

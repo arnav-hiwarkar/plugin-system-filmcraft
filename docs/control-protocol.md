@@ -224,8 +224,13 @@ that single edit. The package keeps its existing microphone inputs and receives 
 destination clip's audio.
 
 After analysis, choose **Review audio ducking…**, set the threshold and reduction, and choose
-**Preview Volume keyframes**. Sustained activity on either microphone triggers a reduction with
-200 ms fades inside the reviewed span. The table lists the proposed sequence times and absolute
+**Preview Volume keyframes**. Single-output packages use sustained activity on either microphone
+and 200 ms fades. With an API 1.26 package such as Underscore, open **Adjust detection** to
+set the microphone balance, reduction depth and fade times. The threshold and maximum reduction
+remain under your control. The package sees only microphone measurements. FilmCraft uses the
+overlap of the approved clips, keeps the first and last samples at the original level and
+refuses curves over 2,048 keys. Retuning discards the previous curve.
+The table lists the proposed sequence times and absolute
 Volume levels. **Apply Audio Ducking** adds only these keys to the selected audio clip as one undo
 step. Changing settings requires a new preview. Cancel or Escape discards the proposal. A change
 to the import, selection, media or project requires new consent. Choose Camera Cuts, Region Markers

@@ -44,7 +44,12 @@ pub(super) fn tuning(fields: &DialogFields) -> Option<DuckingTuning> {
 pub(super) fn show(rows: &mut Vec<Param>, preview: &Preview, fields: &DialogFields, page: usize, time: &impl Fn(Tick) -> String) -> bool {
     let Some((label, (start, end))) = preview.ducking_scope() else { return false };
     rows.push(Param::read_only_text("ducking.target", tl!("Audio clip"), scope(label, start, end, time)));
-    rows.push(Param::content_line("ducking.fades", tl!("Uses sustained activity on either microphone with 200 ms fades.")));
+    let fades = if preview.package_ducking() {
+        tl!("The package shapes microphone weights, gate, reduction and fade times. Adjust detection to change package controls. Reduction sets the maximum.")
+    } else {
+        tl!("Uses sustained activity on either microphone with 200 ms fades.")
+    };
+    rows.push(Param::content_line("ducking.fades", fades));
     rows.push(Param::new(FLOOR, tl!("Activity threshold (dBFS)"), ParamKind::number(Some(-90.0), Some(-6.0), -45.0, 0.5, 1)).not_remembered());
     rows.push(Param::new(REDUCTION, tl!("Volume reduction (dB)"), ParamKind::number(Some(1.0), Some(24.0), 12.0, 0.5, 1)).not_remembered());
     rows.push(Param::read_only_text("ducking.preview", "", "").hide_caption().action("ducking.preview", tl!("Preview Volume keyframes")));

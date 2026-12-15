@@ -103,6 +103,10 @@ impl Preview {
         self.audio.as_ref().map(|audio| (audio.label(), audio.range()))
     }
 
+    pub fn package_ducking(&self) -> bool {
+        self.automation.is_some()
+    }
+
     pub fn ducking_review(&self) -> Option<&DuckingReview> {
         self.ducking.as_ref()
     }
@@ -127,30 +131,56 @@ impl Preview {
             return Err(refuse("Choose a threshold from -90 to -6 dBFS and a reduction from 1 to 24 dB."));
         }
         let cancel = self.grant.as_ref().ok_or_else(stale)?.cancellation();
-        let mut envelope = Vec::new();
-        for [left, right] in self.tracks.levels() {
-            if cancel.is_cancelled() {
-                return Err(refuse("Analysis cancelled."));
+        let mut keys: Vec<DuckingKey> = if let Some(curve) = &self.automation {
+            let from = audio.start - self.target.start;
+            let floor = from.to_units_floor(SR);
+            let first = floor + i64::from(Tick::from_units(floor, SR) < from);
+            let end = (audio.end - self.target.start).to_units_floor(SR);
+            let span = usize::try_from(first).map_err(|_| stale())?..usize::try_from(end).map_err(|_| stale())?;
+            curve
+                .keys(span, tuning.floor_db, tuning.reduction_db as f32, || cancel.is_cancelled())
+                .map_err(refuse)?
+                .into_iter()
+                .map(|key| DuckingKey {
+                    time: self.target.start + Tick::from_units(key.sample as i64, SR),
+                    level_db: (audio.level_db - f64::from(key.reduction_db)).max(-96.0),
+                })
+                .collect()
+        } else {
+            let mut envelope = Vec::new();
+            for [left, right] in self.tracks.levels() {
+                if cancel.is_cancelled() {
+                    return Err(refuse("Analysis cancelled."));
+                }
+                envelope.push(20.0 * left.max(right).max(1e-6).log10());
             }
-            envelope.push(20.0 * left.max(right).max(1e-6).log10());
+            let offset = (audio.start - self.target.start).seconds();
+            let duration = (audio.end - audio.start).seconds();
+            let regions: Vec<_> = activity(&envelope, WINDOW_SECONDS, tuning.floor_db, (WINDOW_SECONDS * 2.0).next_down(), 0.0)
+                .into_iter()
+                .map(|(first, last)| ((first - offset).max(FADE_SECONDS), (last - offset).min(duration - FADE_SECONDS)))
+                .filter(|(first, last)| last - first >= f64::from(WINDOW_SECONDS.next_down()))
+                .collect();
+            duck_keyframes(&regions, 0.0, duration, audio.level_db, tuning.reduction_db, FADE_SECONDS)
+                .into_iter()
+                .map(|(seconds, level_db)| DuckingKey { time: (audio.start + Tick::from_seconds_f64(seconds)).min(audio.end - Tick(1)), level_db })
+                .collect()
+        };
+        if keys.len() > craft_plugin_lab::dialogue::Automation::MAX_KEYS {
+            return Err(refuse("The Volume curve exceeds 2048 keys. Trim the overlap or change the threshold."));
         }
-        let offset = (audio.start - self.target.start).seconds();
-        let duration = (audio.end - audio.start).seconds();
-        let regions: Vec<_> = activity(&envelope, WINDOW_SECONDS, tuning.floor_db, (WINDOW_SECONDS * 2.0).next_down(), 0.0)
-            .into_iter()
-            .map(|(first, last)| ((first - offset).max(FADE_SECONDS), (last - offset).min(duration - FADE_SECONDS)))
-            .filter(|(first, last)| last - first >= f64::from(WINDOW_SECONDS.next_down()))
-            .collect();
-        let mut keys: Vec<_> = duck_keyframes(&regions, 0.0, duration, audio.level_db, tuning.reduction_db, FADE_SECONDS)
-            .into_iter()
-            .map(|(seconds, level_db)| DuckingKey { time: (audio.start + Tick::from_seconds_f64(seconds)).min(audio.end - Tick(1)), level_db })
-            .collect();
+        if cancel.is_cancelled() {
+            return Err(refuse("Analysis cancelled."));
+        }
         let [first, inner @ .., last] = keys.as_mut_slice() else {
             return Err(refuse("No sustained microphone activity fits this audio clip and its fades at the chosen threshold."));
         };
         first.level_db = audio.level_db;
         last.level_db = audio.level_db;
-        if first.time < audio.start || inner.is_empty() || keys.windows(2).any(|pair| pair[0].time >= pair[1].time) {
+        if first.time < audio.start || last.time >= audio.end || !inner.iter().any(|k| k.level_db < audio.level_db) {
+            return Err(refuse("No reduction fits the authorized audio range. Check the threshold, Volume and package controls."));
+        }
+        if keys.windows(2).any(|pair| pair[0].time >= pair[1].time) {
             return Err(refuse("The proposed Volume keys could not be kept inside the reviewed range."));
         }
         self.checked_audio(s)?;
