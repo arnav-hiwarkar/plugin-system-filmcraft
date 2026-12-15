@@ -355,7 +355,9 @@ fn multicam_nodes(app: &FilmcraftApp, label: &str, picked: &[&TrackItem]) -> Nod
     let shown = nests.first().and_then(|it| it.multicam).filter(|m| m.enabled).map(|m| m.angle as usize);
     let row = |cmd: &str, text: &str| plain(cmd, text, format!("timeline.clipMenu.{cmd}")).enabled(app.session.is_enabled(cmd));
     let mut children = vec![Node::from(row("clip.multicamEnable", "Enable").check(enabled)), Node::from(row("clip.multicamFlatten", "Flatten"))];
-    children.push(Node::from(plain("multicam.dialogueDialog", "Dialogue…", "timeline.clipMenu.multicam.dialogue".into()).enabled(enabled)));
+    children.push(Node::from(
+        plain("multicam.dialogueDialog", "Dialogue…", "timeline.clipMenu.multicam.dialogue".into()).enabled(enabled && cfg!(not(target_arch = "wasm32"))),
+    ));
     if enabled && !cameras.is_empty() {
         children.push(Node::Separator);
         let clips: Vec<u64> = nests.iter().map(|it| it.id.0).collect();

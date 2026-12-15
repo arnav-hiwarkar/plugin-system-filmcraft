@@ -1,13 +1,12 @@
-//! Bundled Dialogue plug-in. The lab owns speaker decisions. FilmCraft supplies aligned
-//! microphone windows, then applies only reviewed picture edits.
+use std::path::Path;
+use std::sync::Arc;
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
+use craft_plugin_review::{Grant, Offer, Settings, Status, reference::Reference};
 use filmcraft_audio_dsp::sync::mixdown;
-use filmcraft_project::{ItemId, Track, TrackItem};
+use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{Tick, TimeRange};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::media_pool::PoolProvider;
 use crate::sync::ANALYSIS_RATE;
@@ -15,31 +14,128 @@ use crate::{EngineError, Result, Session};
 
 const SR: i64 = ANALYSIS_RATE as i64;
 const MAX_SECONDS: i64 = 600;
+const MAX_SHOTS: usize = 1200;
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Target {
-    revision: u64,
-    media_revision: u64,
-    sequence: u64,
-    clip: u64,
-    pub start: i64,
-    pub end: i64,
-    pub clip_end: i64,
-    pub angles: [u32; 2],
+#[derive(Clone, Debug)]
+struct ProjectInstance(Arc<()>);
+
+impl PartialEq for ProjectInstance {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    project: ProjectInstance,
+    revision: u64,
+    media_revision: u64,
+    sequence: ItemId,
+    selection: Vec<ClipId>,
+    clip: ClipId,
+    name: String,
+    track: String,
+    start: Tick,
+    end: Tick,
+    clip_end: Tick,
+    angles: [u32; 2],
+}
+
+impl Target {
+    pub fn capture(s: &Session) -> Result<Self> {
+        Ok(input(s)?.target)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn track(&self) -> &str {
+        &self.track
+    }
+
+    pub fn overlap(&self) -> (Tick, Tick) {
+        (self.start, self.end)
+    }
+
+    pub fn check(&self, s: &Session) -> Result<()> {
+        if Arc::ptr_eq(&self.project.0, &s.project_instance)
+            && self.revision == s.revision
+            && self.media_revision == s.media.last_change()
+            && Some(self.sequence) == s.state.active_sequence
+            && self.selection == s.state.selection
+            && !s.mcrec.active()
+            && !s.trim_play.active()
+        {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Shot {
-    pub time: i64,
+    pub time: Tick,
     pub angle: u32,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Review {
-    pub target: Target,
-    pub cameras: [String; 2],
-    pub shots: Vec<Shot>,
+pub struct Preview {
+    grant: Option<Grant<Target>>,
+    target: Target,
+    cameras: [String; 2],
+    shots: Vec<Shot>,
+}
+
+pub struct Consent {
+    offer: Offer,
+    target: Target,
+}
+
+impl Consent {
+    pub fn status(&self) -> &Status {
+        &self.offer.status
+    }
+
+    pub fn permission(&self) -> &'static str {
+        self.offer.permission
+    }
+
+    pub fn enable(self, s: &mut Session) -> Result<Analysis> {
+        self.target.check(s)?;
+        let input = input(s)?;
+        if input.target != self.target {
+            return Err(stale());
+        }
+        let source_start = input.clip.source_time_at(input.target.start);
+        let microphones = input.microphones.map(Clone::clone);
+        let (target, cameras) = (input.target, input.cameras);
+        let grant = s.plugin_review.enable(&self.offer, target.clone()).map_err(|e| refuse(&e))?;
+        let settings = grant.check(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
+        Ok(Analysis {
+            grant,
+            settings,
+            provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording(),
+            source_start,
+            target,
+            cameras,
+            microphones,
+        })
+    }
+}
+
+pub fn import_bundled(s: &mut Session) -> std::result::Result<Status, String> {
+    s.import_plugin_for_review(Reference::Dialogue.bundled())
+}
+
+pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, String> {
+    s.plugin_review.import_file(path)
+}
+
+pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
+    target.check(s)?;
+    let offer = s.plugin_review.offer(Reference::Dialogue).map_err(|e| refuse(&e))?;
+    Ok(Consent { offer, target: target.clone() })
 }
 
 struct Input<'a> {
@@ -52,6 +148,10 @@ struct Input<'a> {
 
 fn refuse(reason: &str) -> EngineError {
     EngineError::Other(format!("Dialogue: {reason}"))
+}
+
+fn stale() -> EngineError {
+    refuse("Selection, media, or project changed. Reopen Dialogue to review the current clip.")
 }
 
 fn normal(item: &TrackItem) -> bool {
@@ -71,6 +171,9 @@ fn single(track: Option<&Track>) -> Result<&TrackItem> {
 fn input(s: &Session) -> Result<Input<'_>> {
     if s.mcrec.active() {
         return Err(refuse("Stop multi-camera recording before reviewing cuts."));
+    }
+    if s.trim_play.active() {
+        return Err(refuse("Finish the active trim before reviewing cuts."));
     }
     let sequence = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
     let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
@@ -113,23 +216,30 @@ fn input(s: &Session) -> Result<Input<'_>> {
     let rate = q.settings.frame_rate;
     let offset = clip.start - clip.source_in;
     let first = overlap.start + offset;
-    let start = if rate.snap(first) < first { rate.tick_of(rate.frame_at(first) + 1) } else { first };
+    let start = rate.snap_nearest(first);
+    let start = if start < first { rate.tick_of(rate.frame_at(start) + 1) } else { start };
     if rate.as_f64() < 2.0 || rate.snap(clip.start) != clip.start || rate.snap(clip.end()) != clip.end() {
         return Err(refuse("Use frame-aligned video at two or more frames per second."));
     }
-    let end = rate.snap(overlap.end() + offset);
+    let last = overlap.end() + offset;
+    let end = rate.snap_nearest(last);
+    let end = if end > last { rate.tick_of(rate.frame_at(end) - 1) } else { end };
     if end - start < Tick::from_units(1, 2) || end - start > Tick::from_units(MAX_SECONDS, 1) {
         return Err(refuse("Trim to between half a second and ten minutes of common camera coverage."));
     }
     Ok(Input {
         target: Target {
+            project: ProjectInstance(s.project_instance.clone()),
             revision: s.revision,
             media_revision: s.media.last_change(),
-            sequence: sequence.0,
-            clip: clip.id.0,
-            start: start.0,
-            end: end.0,
-            clip_end: clip.end().0,
+            sequence,
+            selection: s.state.selection.clone(),
+            clip: clip.id,
+            name: clip.name.clone(),
+            track: track.name.clone(),
+            start,
+            end,
+            clip_end: clip.end(),
             angles: [angles[0] as u32, angles[1] as u32],
         },
         clip,
@@ -139,24 +249,14 @@ fn input(s: &Session) -> Result<Input<'_>> {
     })
 }
 
-/// An immutable snapshot for a cancellable background review or the headless command.
 pub struct Analysis {
+    grant: Grant<Target>,
+    settings: Settings,
     provider: PoolProvider,
     target: Target,
     cameras: [String; 2],
     microphones: [TrackItem; 2],
     source_start: Tick,
-}
-
-pub fn prepare(s: &Session) -> Result<Analysis> {
-    let input = input(s)?;
-    Ok(Analysis {
-        provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording(),
-        source_start: input.clip.source_time_at(Tick(input.target.start)),
-        target: input.target,
-        cameras: input.cameras,
-        microphones: input.microphones.map(Clone::clone),
-    })
 }
 
 fn append_mono(samples: &mut Vec<i16>, pair: [&[f32]; 2], frames: usize) -> Result<()> {
@@ -173,13 +273,19 @@ fn append_mono(samples: &mut Vec<i16>, pair: [&[f32]; 2], frames: usize) -> Resu
 }
 
 impl Analysis {
-    /// Report the percentage read before each block. Returning false cancels the analysis.
-    pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Review> {
-        let Self { provider, target, cameras, microphones, source_start } = self;
-        let q = provider.project.sequence(ItemId(target.sequence)).ok_or(EngineError::NoSequence)?;
+    pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
+        let Self { grant, settings, provider, target, cameras, microphones, source_start } = self;
+        if !keep_reading(0) {
+            return Err(refuse("Analysis cancelled."));
+        }
+        let q = provider.project.sequence(target.sequence).ok_or(EngineError::NoSequence)?;
         // Only complete lab windows vote. The last angle holds through the fractional tail.
-        let count = Tick(target.end - target.start).to_units_floor(SR) as usize / WINDOW * WINDOW;
-        let mut detector = dialogue::Detector::new(count).map_err(|_| refuse("The overlap must be between half a second and ten minutes."))?;
+        let count = (target.end - target.start).to_units_floor(SR) as usize / WINDOW * WINDOW;
+        let Settings::Dialogue { hold_windows, confirm_windows, margin_db } = settings else {
+            return Err(refuse("The package does not provide Dialogue settings."));
+        };
+        let mut detector = dialogue::Detector::configured(count, hold_windows, confirm_windows, margin_db)
+            .map_err(|_| refuse("The overlap or the package's detector settings are out of range."))?;
         let mut signals = [Vec::with_capacity(ANALYSIS_RATE as usize), Vec::with_capacity(ANALYSIS_RATE as usize)];
         let mut sources = Vec::new();
         for mic in &microphones {
@@ -216,77 +322,108 @@ impl Analysis {
             }
             detector.push(&signals[0], &signals[1]).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
         }
+        if !keep_reading(100) {
+            return Err(refuse("Analysis cancelled."));
+        }
         if !provider.offline_used().is_empty() || provider.pool.last_change() != target.media_revision {
             return Err(refuse("Media is offline or changed. Relink and analyze again."));
         }
         let video = detector.finish().map_err(|_| refuse("Analysis ended before the last microphone block."))?;
-        if video.len() < 2 {
+        let mut shots = vec![Shot { time: target.start, angle: target.angles[0] }];
+        for cut in video {
+            let time = q.settings.frame_rate.snap_nearest(target.start + Tick::from_units(cut.sample as i64, SR));
+            if time >= target.end {
+                break;
+            }
+            let angle = target.angles[usize::from(cut.angle == Angle::Right)];
+            if let Some(last) = shots.last_mut().filter(|last| last.time == time) {
+                last.angle = angle;
+            } else {
+                shots.push(Shot { time, angle });
+            }
+        }
+        shots.dedup_by_key(|shot| shot.angle);
+        if shots.iter().all(|shot| shot.angle == target.angles[0]) {
             return Err(refuse("No switches proposed. Check that the two cameras have distinct microphone feeds."));
         }
-        let shots = video
-            .into_iter()
-            .map(|cut| Shot {
-                time: q.settings.frame_rate.snap_nearest(Tick(target.start) + Tick::from_units(cut.sample as i64, SR)).0,
-                angle: target.angles[usize::from(cut.angle == Angle::Right)],
-            })
-            .collect();
-        Ok(Review { target, cameras, shots })
+        if shots.len() > MAX_SHOTS {
+            return Err(refuse("Too many shots to review. Trim the clip to a shorter range."));
+        }
+        Ok(Preview { grant: Some(grant), target, cameras, shots })
     }
 }
 
-pub(super) fn preview(s: &mut Session, _: &Value) -> Result<Value> {
-    Ok(json!(prepare(s)?.run(|_| true)?))
-}
+impl Preview {
+    pub fn shots(&self) -> &[Shot] {
+        &self.shots
+    }
 
-pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
-    let input = input(s)?;
-    let target = input.target;
-    if p.get("target") != Some(&json!(target)) {
-        return Err(refuse("Selection, media or project changed. Analyze again."));
+    pub fn cameras(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.target.angles.into_iter().zip(self.cameras.iter().map(String::as_str))
     }
-    let shots = p["shots"].as_array().filter(|v| !v.is_empty() && v.len() <= 1200).ok_or_else(|| refuse("Missing or oversized shot list."))?;
-    let rate = s.sequence_rate();
-    let mut previous = None;
-    let mut angle = target.angles[0];
-    let mut changes = Vec::new();
-    for row in shots {
-        let shot: Shot = serde_json::from_value(row.clone()).map_err(|_| refuse("Each shot needs a timeline time and angle."))?;
-        if !target.angles.contains(&shot.angle)
-            || shot.time >= target.end
-            || rate.snap(Tick(shot.time)).0 != shot.time
-            || previous.map_or(shot.time != target.start, |t| shot.time <= t)
-        {
-            return Err(refuse("Use the reviewed cameras and increasing frame boundaries within the overlap."));
+
+    pub fn resumes_original_camera(&self) -> bool {
+        self.target.end < self.target.clip_end
+    }
+
+    pub fn check(&self, s: &Session) -> Result<()> {
+        self.target.check(s)?;
+        self.grant
+            .as_ref()
+            .ok_or_else(|| refuse("This review has ended. Reopen Dialogue to start again."))?
+            .check(&s.plugin_review, &self.target)
+            .map_err(|e| refuse(&e))?;
+        Ok(())
+    }
+
+    pub fn apply(&mut self, s: &mut Session, angles: &[u32]) -> Result<usize> {
+        self.check(s)?;
+        let input = input(s)?;
+        let target = input.target;
+        if target != self.target {
+            return Err(stale());
         }
-        previous = Some(shot.time);
-        if shot.angle != angle {
-            angle = shot.angle;
-            changes.push((Tick(shot.time), angle));
+        if angles.len() != self.shots.len() || angles.iter().any(|angle| !target.angles.contains(angle)) {
+            return Err(refuse("Choose one of the reviewed cameras for each shot."));
         }
-    }
-    if changes.is_empty() {
-        return Err(refuse("All shots keep the existing camera. Nothing to apply."));
-    }
-    if angle != target.angles[0] && Tick(target.end) < input.clip.end() {
-        changes.push((Tick(target.end), target.angles[0]));
-    }
-    let (track, clip, start, link) = (input.track.id, input.clip.id, input.clip.start, input.clip.link);
-    let count = s.edit_sequence("Dialogue", |seq, ctx, _| {
-        // Unlike a live recording pass, leave the master completely uncut and don't
-        // heal through edits into adjacent clips. Every piece keeps the original link.
-        let mut links = link.into_iter().map(|id| (id, id)).collect();
-        let mut cuts = 0;
-        for (time, angle) in changes.into_iter().rev() {
-            let id = if time == start {
-                clip
-            } else {
-                cuts += 1;
-                let video = seq.track_mut(track).ok_or_else(|| refuse("Video track unavailable."))?;
-                filmcraft_edit::split_track_at(video, time, ctx, &mut links).ok_or_else(|| refuse("Could not split the selected clip."))?
-            };
-            filmcraft_edit::multicam::set_angle(seq, &[id], angle);
+        let mut current = target.angles[0];
+        let mut changes = Vec::new();
+        for (shot, &angle) in self.shots.iter().zip(angles) {
+            if current != angle {
+                changes.push((shot.time, angle));
+                current = angle;
+            }
         }
-        Ok(cuts)
-    })?;
-    Ok(json!({"clip": clip.0, "cuts": count, "shots": count + 1}))
+        if changes.is_empty() {
+            return Err(refuse("All shots keep the existing camera. Nothing to apply."));
+        }
+        if current != target.angles[0] && target.end < target.clip_end {
+            changes.push((target.end, target.angles[0]));
+        }
+        let (track, clip, start, link) = (input.track.id, input.clip.id, input.clip.start, input.clip.link);
+        let grant = self.grant.take().ok_or_else(|| refuse("This review has ended. Reopen Dialogue to start again."))?;
+        grant.finish(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
+        let media = s.media.clone();
+        let count = s.edit_sequence("Dialogue", |seq, ctx, _| {
+            let mut links = link.into_iter().map(|id| (id, id)).collect();
+            let mut cuts = 0;
+            for (time, angle) in changes.into_iter().rev() {
+                let id = if time == start {
+                    clip
+                } else {
+                    cuts += 1;
+                    let video = seq.track_mut(track).ok_or_else(|| refuse("Video track unavailable."))?;
+                    filmcraft_edit::split_track_at(video, time, ctx, &mut links).ok_or_else(|| refuse("Could not split the selected clip."))?
+                };
+                filmcraft_edit::multicam::set_angle(seq, &[id], angle);
+            }
+            if media.last_change() != target.media_revision {
+                return Err(stale());
+            }
+            Ok(cuts + 1)
+        })?;
+        s.sync_persistence();
+        s.previews.live.publish_project(s.project.clone());
+        Ok(count)
+    }
 }

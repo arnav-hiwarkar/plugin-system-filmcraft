@@ -3,6 +3,7 @@
 //! Automation keys: `program.multicam`, `.angle.<n>`, `.record`, `.pagePrev`, `.pageNext`;
 //! `sync.*`, `merge.*`, `mcam.*`, and `editCameras.{enabled,thumb,name}.<angle>`.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod dialogue;
 
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,10 @@ use crate::panels::command_forms::{self, Accepted, ActionDone, FormOwner};
 /// Menu and shortcut entry points for the dialogs and view toggles.
 pub(crate) fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
     match id {
+        #[cfg(not(target_arch = "wasm32"))]
         "multicam.dialogueDialog" => return Some(dialogue::open(app, ctx)),
+        #[cfg(target_arch = "wasm32")]
+        "multicam.dialogueDialog" => return Some(Err(tl!("Dialogue is available in the desktop app.").into())),
         "multicam.toggleView" => {
             app.ui.program.multicam = params.get("enabled").and_then(Value::as_bool).unwrap_or(!app.ui.program.multicam);
             return Some(Ok(json!({"multicam": app.ui.program.multicam})));

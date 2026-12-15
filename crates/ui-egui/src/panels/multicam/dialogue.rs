@@ -1,95 +1,258 @@
-//! Native shot review for the bundled Dialogue plug-in. No timeline edits until Apply.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use craft::host::{PickRequest, Picked};
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
-use filmcraft_engine::multicam::dialogue::{Review, prepare};
+use filmcraft_engine::PluginReviewStatus;
+use filmcraft_engine::multicam::dialogue::{self, Consent, Preview, Target};
 use filmcraft_time::{Tick, format_timecode_frames};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::FilmcraftApp;
 use crate::panels::command_forms::{self, Accepted, ActionDone, FormOwner};
 
 const PAGE: usize = 8;
 
+enum Stage {
+    Off,
+    Imported(PluginReviewStatus),
+    Offered(Consent),
+    Analyzing,
+    Ready(Preview),
+    Ended,
+}
+
+impl Stage {
+    fn can_import(&self) -> bool {
+        matches!(self, Self::Off | Self::Imported(_) | Self::Offered(_))
+    }
+}
+
 struct Owner {
-    project: Arc<()>,
-    task: Option<JoinHandle<Result<Review, String>>>,
+    ctx: egui::Context,
+    target: Target,
+    stage: Arc<Mutex<Stage>>,
+    pick: Option<Receiver<Picked>>,
+    task: Option<JoinHandle<Result<Preview, String>>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
     shown: usize,
-    review: Arc<OnceLock<Review>>,
 }
 
 pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
-    let analysis = prepare(&app.session).map_err(|e| e.to_string())?;
+    let target = Target::capture(&app.session).map_err(|e| e.to_string())?;
     let sequence = app.session.active_sequence().ok_or(tl!("No active sequence"))?;
     let (rate, drop, origin) = (sequence.settings.frame_rate, sequence.settings.drop_frame, sequence.start_timecode);
-    let tc = move |t| format_timecode_frames(origin.saturating_add(rate.frame_at(Tick(t))), rate, drop);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let stop = cancel.clone();
-    let progress = Arc::new(AtomicUsize::new(0));
-    let percent = progress.clone();
-    let task = std::thread::Builder::new()
-        .name("filmcraft-dialogue".into())
-        .spawn(move || {
-            analysis
-                .run(|n| {
-                    percent.store(n, Ordering::Relaxed);
-                    !stop.load(Ordering::Relaxed)
-                })
-                .map_err(|e| e.to_string())
-        })
-        .map_err(|e| e.to_string())?;
-    let review = Arc::new(OnceLock::<Review>::new());
-    let ready = review.clone();
+    let tc = move |t| format_timecode_frames(origin.saturating_add(rate.frame_at(t)), rate, drop);
+    let (start, end) = target.overlap();
+    let target_label = format!("{} · {} · {}–{}", target.name(), target.track(), tc(start), tc(end));
+    let stage = Arc::new(Mutex::new(Stage::Off));
+    let view = stage.clone();
+    let can_pick = craft::host::Host::try_of_ctx(ctx).is_some_and(|host| host.files().can_pick());
     let mut form = HostedParamDialog::command(ctx, "dialogue", DialogFields::new(), move |fields| {
-        let mut rows = Vec::new();
-        if let Some(plan) = ready.get() {
-            let page = fields.text("page").and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
-            let pages = plan.shots.len().div_ceil(PAGE);
-            if pages > 1 {
-                let ranges = plan
-                    .shots
-                    .chunks(PAGE)
-                    .enumerate()
-                    .map(|(i, shots)| (i.to_string(), format!("{}–{}   ·   {}", i * PAGE + 1, i * PAGE + shots.len(), tc(shots[0].time)).into()))
-                    .collect();
-                rows.push(Param::new("page", tl!("Shots"), ParamKind::choice(ranges, Some("0".into()))).choice_submits_on_enter(false));
-            }
-            let options: Vec<_> =
-                plan.target.angles.iter().zip(&plan.cameras).map(|(angle, name)| (angle.to_string(), format!("{}  ·  {name}", angle + 1).into())).collect();
-            for (i, shot) in plan.shots.iter().enumerate().skip(page.min(pages - 1) * PAGE).take(PAGE) {
-                let label = format!("{}   {}", i + 1, tc(shot.time));
-                let choice = ParamKind::choice(options.clone(), Some(shot.angle.to_string()));
-                rows.push(Param::new(format!("shot.{i}"), label, choice).choice_submits_on_enter(false).not_remembered());
-            }
-            let end = tc(plan.target.end);
-            if plan.target.end < plan.target.clip_end {
-                let camera = &plan.cameras[0];
-                rows.push(Param::read_only_text("end", tl!("After overlap"), tlf!("{end} · Keep {camera}", end, camera)));
-            } else {
-                rows.push(Param::read_only_text("end", tl!("End of overlap"), end));
+        let view = view.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = vec![Param::read_only_text("target", tl!("Selected clip"), target_label.clone())];
+        if view.can_import() {
+            rows.push(Param::read_only_text("state", tl!("Plug-in"), tl!("Off")).action("bundled", tl!("Import bundled Dialogue")));
+            if can_pick {
+                rows.push(Param::read_only_text("file", "", "").hide_caption().action("import", tl!("Import .craftplugin…")));
             }
         }
-        ParamDialog::command("dialogue", tl!("Dialogue · Review camera switches"), rows)
+        let status = match &*view {
+            Stage::Imported(status) => Some(status),
+            Stage::Offered(consent) => Some(consent.status()),
+            _ => None,
+        };
+        if let Some(status) = status {
+            rows.extend([
+                Param::read_only_text("package", tl!("Package ID"), status.id.to_string()),
+                Param::read_only_text("digest", tl!("Digest"), status.digest.to_string()),
+                Param::read_only_text("version", tl!("Version"), format!("{:?}", status.version)),
+            ]);
+        }
+        if let Stage::Offered(consent) = &*view {
+            rows.push(Param::read_only_text("permission", tl!("Permission"), consent.permission()).action("enable", tl!("Enable for this clip")));
+        }
+        if let Stage::Ready(preview) = &*view {
+            rows.extend(shot_rows(preview, fields, &tc, end));
+        }
+        ParamDialog::command("dialogue", tl!("Dialogue"), rows)
             .ok_label(tl!("Apply").into())
-            .ok_enabled(ready.get().is_some())
+            .ok_enabled(matches!(*view, Stage::Ready(_)))
             .values(Bind::bound(fields))
             .shaped(command_forms::width(command_forms::MENU_DIALOG))
     });
-    form.set_notes(vec![tl!("Comparing camera microphones over their shared range…").into()]);
-    let owner = Owner { project: app.session.project_instance.clone(), task: Some(task), cancel, progress, shown: 0, review };
+    form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
+    let owner = Owner {
+        ctx: ctx.clone(),
+        target,
+        stage,
+        pick: None,
+        task: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        shown: 0,
+    };
     command_forms::open(app, ctx, form, Box::new(owner))
 }
 
+fn shot_rows(preview: &Preview, fields: &DialogFields, tc: &impl Fn(Tick) -> String, end: Tick) -> Vec<Param> {
+    let mut rows = Vec::new();
+    let shots = preview.shots();
+    let page = fields.text("page").and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
+    let pages = shots.len().div_ceil(PAGE);
+    if pages > 1 {
+        let ranges = shots
+            .chunks(PAGE)
+            .enumerate()
+            .map(|(i, shots)| (i.to_string(), format!("{}–{}   ·   {}", i * PAGE + 1, i * PAGE + shots.len(), tc(shots[0].time)).into()))
+            .collect();
+        rows.push(Param::new("page", tl!("Shots"), ParamKind::choice(ranges, Some("0".into()))).choice_submits_on_enter(false).not_remembered());
+    }
+    let options: Vec<_> = preview.cameras().map(|(angle, name)| (angle.to_string(), format!("{}  ·  {name}", angle + 1).into())).collect();
+    for (i, shot) in shots.iter().enumerate().skip(page.min(pages.saturating_sub(1)) * PAGE).take(PAGE) {
+        let label = format!("{}   {}", i + 1, tc(shot.time));
+        let choice = ParamKind::choice(options.clone(), Some(shot.angle.to_string()));
+        rows.push(Param::new(format!("shot.{i}"), label, choice).choice_submits_on_enter(false).not_remembered());
+    }
+    let end = tc(end);
+    if preview.resumes_original_camera() {
+        let camera = preview.cameras().next().map_or("", |(_, name)| name);
+        rows.push(Param::read_only_text("end", tl!("After overlap"), tlf!("{end} · Keep {camera}", end, camera)));
+    } else {
+        rows.push(Param::read_only_text("end", tl!("End of overlap"), end));
+    }
+    rows
+}
+
+impl Owner {
+    fn imported(&self, app: &FilmcraftApp, form: &mut HostedParamDialog, result: Result<PluginReviewStatus, String>) {
+        let (stage, note) = match result {
+            Ok(status) => match dialogue::offer(&app.session, &self.target) {
+                Ok(consent) => (Stage::Offered(consent), tl!("Enable to analyze this clip’s microphones and review proposed picture edits.").to_owned()),
+                Err(e) => (Stage::Imported(status), e.to_string()),
+            },
+            Err(e) => (Stage::Off, tlf!("Could not import the Dialogue package: {e}", e)),
+        };
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
+        announce(&self.ctx, note.clone(), Politeness::Polite);
+        form.set_notes(vec![note.into()]);
+    }
+
+    fn start(&mut self, app: &mut FilmcraftApp, form: &mut HostedParamDialog) -> Result<(), String> {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let consent = match std::mem::replace(&mut *stage, Stage::Off) {
+            Stage::Offered(consent) => consent,
+            previous => {
+                *stage = previous;
+                return Err(tl!("Import a Dialogue package first.").into());
+            }
+        };
+        let analysis = consent.enable(&mut app.session).map_err(|e| e.to_string())?;
+        let stop = self.cancel.clone();
+        let percent = self.progress.clone();
+        self.task = Some(
+            std::thread::Builder::new()
+                .name("filmcraft-dialogue".into())
+                .spawn(move || {
+                    analysis
+                        .run(|n| {
+                            percent.store(n, Ordering::Relaxed);
+                            !stop.load(Ordering::Relaxed)
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(|e| tlf!("Could not start microphone analysis: {e}", e))?,
+        );
+        *stage = Stage::Analyzing;
+        form.set_notes(vec![tl!("Comparing camera microphones over their shared range…").into()]);
+        self.ctx.request_repaint();
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.pick = None;
+        self.task = None;
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Ended;
+    }
+}
+
 impl FormOwner for Owner {
+    fn action(&mut self, app: &mut FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> ActionDone {
+        if self.pick.is_some() || !self.stage.lock().unwrap_or_else(|e| e.into_inner()).can_import() {
+            return ActionDone::Stay;
+        }
+        if let Err(e) = self.target.check(&app.session) {
+            self.stop();
+            form.set_notes(vec![e.to_string().into()]);
+            return ActionDone::Stay;
+        }
+        match id {
+            "bundled" => {
+                let result = dialogue::import_bundled(&mut app.session);
+                self.imported(app, form, result);
+            }
+            "import" => {
+                let (send, receive) = mpsc::channel();
+                let pick = PickRequest::open("dialogue").title(tl!("Import Dialogue Package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
+                match app.pick(pick, move |_, picked| {
+                    let _ = send.send(picked);
+                }) {
+                    Ok(_) => {
+                        self.pick = Some(receive);
+                        self.ctx.request_repaint();
+                    }
+                    Err(e) => form.set_notes(vec![e.into()]),
+                }
+            }
+            "enable" => {
+                if let Err(e) = self.start(app, form) {
+                    form.set_notes(vec![e.into()]);
+                }
+            }
+            _ => {}
+        }
+        ActionDone::Stay
+    }
+
     fn each_pass(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, form: &mut HostedParamDialog) -> ActionDone {
-        if !Arc::ptr_eq(&self.project, &app.session.project_instance) {
-            return ActionDone::Close;
+        let current = {
+            let stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+            match &*stage {
+                Stage::Ended => return ActionDone::Stay,
+                Stage::Ready(preview) => preview.check(&app.session),
+                _ => self.target.check(&app.session),
+            }
+        };
+        if let Err(e) = current {
+            self.stop();
+            announce(ctx, e.to_string(), Politeness::Polite);
+            form.set_notes(vec![e.to_string().into()]);
+            return ActionDone::Stay;
+        }
+        if let Some(pick) = &self.pick {
+            match pick.try_recv() {
+                Ok(picked) => {
+                    self.pick = None;
+                    match picked {
+                        Picked::Paths(paths) => {
+                            if let Some(path) = paths.first() {
+                                let result = dialogue::import_file(&mut app.session, path);
+                                self.imported(app, form, result);
+                            }
+                        }
+                        Picked::Cancelled => {}
+                        Picked::Failed(e) | Picked::Unavailable(e) => form.set_notes(vec![e.into()]),
+                        _ => form.set_notes(vec![tl!("Choose a local .craftplugin file.").into()]),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.pick = None,
+                Err(TryRecvError::Empty) => {}
+            }
         }
         let Some(task) = self.task.as_ref() else { return ActionDone::Stay };
         if !task.is_finished() {
@@ -102,44 +265,49 @@ impl FormOwner for Owner {
             return ActionDone::Stay;
         }
         let Some(task) = self.task.take() else { return ActionDone::Stay };
-        let note = match task.join() {
-            Ok(Ok(plan)) => {
+        let result = task.join().unwrap_or_else(|_| Err(tl!("Could not analyze the camera microphones.").into())).and_then(|preview| {
+            preview.check(&app.session).map_err(|e| e.to_string())?;
+            Ok(preview)
+        });
+        let (stage, note) = match result {
+            Ok(preview) => {
                 form.set_field("page", FieldValue::Text("0".into()));
-                for (i, shot) in plan.shots.iter().enumerate() {
+                for (i, shot) in preview.shots().iter().enumerate() {
                     form.set_field(format!("shot.{i}"), FieldValue::Text(shot.angle.to_string()));
                 }
-                let n = plan.shots.len();
-                let _ = self.review.set(plan);
-                tlf!("Review {n} shots by start time. Adjacent shots with the same camera merge. Audio stays intact.", n)
+                let n = preview.shots().len();
+                (Stage::Ready(preview), tlf!("Review {n} shots by start time. Adjacent shots with the same camera merge. Audio stays intact.", n))
             }
-            Ok(Err(reason)) => reason,
-            Err(_) => tl!("Could not analyze the camera microphones.").to_owned(),
+            Err(reason) => (Stage::Ended, reason),
         };
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
         announce(ctx, note.clone(), Politeness::Polite);
         form.set_notes(vec![note.into()]);
         ActionDone::Stay
     }
 
     fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
-        let Some(plan) = self.review.get() else { return Accepted::Refused(tl!("Analysis is not ready.").into()) };
-        let mut shots = plan.shots.clone();
-        for (i, shot) in shots.iter_mut().enumerate() {
-            let Some(angle) = result.fields.text(&format!("shot.{i}")).and_then(|v| v.parse().ok()) else {
-                return Accepted::Refused(tl!("Choose a camera for every shot.").into());
-            };
-            shot.angle = angle;
-        }
-        match app.session.execute("multicam.applyDialogue", json!({"target": plan.target, "shots": shots})) {
-            Ok(value) => {
-                app.ui.status = tlf!("Dialogue applied · {n} video shots. Audio unchanged.", n = value["shots"]);
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let Stage::Ready(preview) = &mut *stage else { return Accepted::Refused(tl!("No current Dialogue preview to apply.").into()) };
+        let angles: Option<Vec<u32>> =
+            (0..preview.shots().len()).map(|i| result.fields.text(&format!("shot.{i}")).and_then(|value| value.parse().ok())).collect();
+        let Some(angles) = angles else { return Accepted::Refused(tl!("Choose a camera for every shot.").into()) };
+        match preview.apply(&mut app.session, &angles) {
+            Ok(n) => {
+                app.ui.status = tlf!("Dialogue applied · {n} video shots. Audio unchanged.", n);
                 announce(ctx, app.ui.status.clone(), Politeness::Polite);
                 Accepted::Close
             }
-            Err(e) => Accepted::Refused(e.to_string()),
+            Err(e) => {
+                if preview.check(&app.session).is_err() {
+                    *stage = Stage::Ended;
+                }
+                Accepted::Refused(e.to_string())
+            }
         }
     }
 
     fn closed(&mut self, _: &mut FilmcraftApp, _: bool) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }

@@ -7,7 +7,6 @@
 //! | `clip.createMulticam` | Clip ▸ Create Multi-Camera Source Sequence… | synchronised cameras → a multi-camera source sequence |
 //! | `clip.multicamEnable` | Clip ▸ Multi-Camera ▸ Enable | toggle multi-camera behaviour of nested clips |
 //! | `clip.multicamFlatten` | Clip ▸ Multi-Camera ▸ Flatten | replace multi-camera clips by the clips their angle shows |
-//! | `multicam.dialogue` / `multicam.applyDialogue` | Clip ▸ Multi-Camera ▸ Dialogue… | review microphone-driven camera switches and apply picture edits together |
 //! | `multicam.switchAngle` | | set the angle of clips (keys 1–9 when stopped, clicking an angle) |
 //! | `multicam.recordStart` / `multicam.cut` / `multicam.recordStop` | | live switching while playing: one undo step per pass (`hold`: playback stopped by itself, and the camera keys pressed before the stop showed still cut in this pass) |
 //! | `multicam.selectCamera1`…`9` | keys 1–9 | while recording: cut to camera N; stopped: switch the clip at the playhead |
@@ -25,6 +24,7 @@
 //!
 //! Sync methods are described in [`crate::sync`].
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod dialogue;
 
 use std::collections::HashMap;
@@ -168,16 +168,6 @@ fn base_commands() -> Vec<CommandSpec> {
             true,
         ),
         spec("clip.multicamEnable", "Enable", &["Clip", "Multi-Camera"], r#"{"clips":[id]?,"enabled":bool?}"#, has_nested_selection, enable, true),
-        spec("multicam.dialogue", "Propose Dialogue Cuts", &[], "{}", has_seq, dialogue::preview, false),
-        spec(
-            "multicam.applyDialogue",
-            "Apply Dialogue Cuts",
-            &[],
-            r#"{"target":from multicam.dialogue,"shots":[{"time":ticks,"angle":0-based}]}"#,
-            has_seq,
-            dialogue::apply,
-            true,
-        ),
         spec("clip.multicamFlatten", "Flatten", &["Clip", "Multi-Camera"], r#"{"clips":[id]?}"#, has_multicam_selection, flatten, true),
         spec(
             "multicam.switchAngle",

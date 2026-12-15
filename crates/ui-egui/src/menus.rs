@@ -523,7 +523,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         "transcript.generate" => crate::panels::text::transcript::filmcraft_speech_available(app),
         // the clip the Color Grading panel shows, with its grade on: what Export .cube… exports
         "lumetri.exportCube" => crate::panels::lumetri::graded_clip(app).is_some(),
-        "multicam.dialogueDialog" => app.session.is_enabled("multicam.dialogue"),
+        "multicam.dialogueDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "file.clearRecent" => !app.session.prefs.general.recent_projects.is_empty(),
         _ if id.starts_with("view.") => crate::panels::monitor_view::enabled(app, id),
         // The Script panel copies its selected rows as a section and pastes text or a section (`route`); the engine's
