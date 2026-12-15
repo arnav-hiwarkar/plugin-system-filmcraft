@@ -434,3 +434,7 @@ section shows the available neighbors for the review frame and identifies unavai
 cuts and trim edges.
 
 Only programs declaring these measurements request the additional analysis. The kit computes the statistics during the same pass over the scaled picture and reuses the selected clip’s readings for neighbors. No audio, full frames or media handles enter the program.
+
+### Authored microphone ranges
+
+Minutes uses optional recipe API 1.23 Regions defaults. Its reviewed floor, overlap difference and minimum duration seed the first region scan. Recalculating regions keeps the last edited values. The artist still chooses Review microphone regions and then Add Region Markers. Neither the declaration nor a camera-cut command grants marker access.

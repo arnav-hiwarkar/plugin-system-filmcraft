@@ -396,7 +396,7 @@ impl Owner {
                 return Ok(ready_note(preview));
             }
             ("regions", Review::Shots) => {
-                let tuning = preview.region_review().map_or_else(RegionTuning::default, |result| result.tuning);
+                let tuning = preview.region_review().map_or_else(|| preview.region_defaults(), |result| result.tuning);
                 form.set_field("region.floor", FieldValue::Number(f64::from(tuning.floor_db)));
                 form.set_field("region.overlap", FieldValue::Number(f64::from(tuning.overlap_db)));
                 form.set_field("region.minimum", FieldValue::Number(tuning.min_windows as f64));

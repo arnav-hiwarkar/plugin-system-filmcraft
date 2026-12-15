@@ -105,6 +105,7 @@ pub struct Preview {
     rate: FrameRate,
     tracks: dialogue::Tracks,
     regions: Option<RegionReview>,
+    region_defaults: RegionTuning,
     controls: Vec<Control>,
     variations: Vec<VariationChoice>,
     tuning: Tuning,
@@ -151,7 +152,14 @@ impl Consent {
             return Err(refuse("The package does not provide Dialogue settings."));
         };
         let field = grant.field_with(&s.plugin_review, &target, values).map_err(|e| refuse(&e))?;
+        let region_defaults = match self.offer.tool {
+            Some(craft_plugin_review::recipe::ToolDefaults::Regions { floor_db, overlap_db, min_windows }) => {
+                RegionTuning { floor_db, overlap_db, min_windows }
+            }
+            _ => RegionTuning::default(),
+        };
         Ok(Analysis {
+            region_defaults,
             field,
             grant,
             controls: self.offer.controls,
@@ -176,7 +184,7 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV2).map_err(|e| refuse(&e))?;
+    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV3).map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
 
@@ -299,6 +307,7 @@ pub struct Analysis {
     variations: Vec<VariationChoice>,
     tuning: Tuning,
     provider: PoolProvider,
+    region_defaults: RegionTuning,
     target: Target,
     cameras: [String; 2],
     microphones: [TrackItem; 2],
@@ -311,7 +320,7 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let Self { field, grant, controls, variations, tuning, provider, target, cameras, microphones, source_start } = self;
+        let Self { field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
         let cancel = grant.cancellation();
         if cancel.is_cancelled() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
@@ -373,7 +382,7 @@ impl Analysis {
         }
         let rate = q.settings.frame_rate;
         let shots = propose(&tracks, &target, rate, &tuning, field.as_ref(), &cancel)?;
-        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, regions: None, controls, variations, tuning })
+        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, regions: None, region_defaults, controls, variations, tuning })
     }
 }
 
@@ -400,6 +409,10 @@ fn propose(tracks: &dialogue::Tracks, target: &Target, rate: FrameRate, tuning: 
 }
 
 impl Preview {
+    pub fn region_defaults(&self) -> RegionTuning {
+        self.region_defaults
+    }
+
     pub fn tuning(&self) -> &Tuning {
         &self.tuning
     }
