@@ -7,7 +7,7 @@ use std::{
 };
 
 use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
-pub use craft_plugin_review::{Control, PreviewTask, Settings};
+pub use craft_plugin_review::{Control, PreviewTask, Settings, control_widget};
 use filmcraft_color::WorkingSpace;
 use filmcraft_project::{ClipId, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
 use filmcraft_time::Tick;
@@ -113,7 +113,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV2)?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV3)?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
         }

@@ -6,7 +6,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use filmcraft_engine::PluginReviewStatus;
-use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Control, Preview, PreviewTask, Target, Tuning};
+use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Control, ControlKind, Preview, PreviewTask, Target, Tuning};
 use filmcraft_time::{Tick, format_timecode_frames};
 use serde_json::Value;
 
@@ -102,10 +102,40 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
 
 fn control_rows(rows: &mut Vec<Param>, controls: &[Control]) {
     for (i, control) in controls.iter().enumerate() {
-        let (min, max) = (f64::from(control.min), f64::from(control.max));
-        let kind = ParamKind::number(Some(min), Some(max), f64::from(control.default), (max - min) / 100.0, 4);
-        rows.push(Param::new(format!("custom.{i}"), control.label.clone(), kind).not_remembered());
+        let (min, max, v) = (f64::from(control.min), f64::from(control.max), f64::from(control.default));
+        let kind = match &control.kind {
+            ControlKind::Continuous => ParamKind::number(Some(min), Some(max), v, (max - min) / 100.0, 4),
+            ControlKind::Integer => ParamKind::number(Some(min), Some(max), v, 1.0, 0),
+            ControlKind::Choice(names) => {
+                ParamKind::choice(names.iter().enumerate().map(|(i, name)| (i.to_string(), name.clone().into())).collect(), Some(v.to_string()))
+            }
+            ControlKind::Toggle => ParamKind::choice(vec![("0".into(), tl!("Off").into()), ("1".into(), tl!("On").into())], Some(v.to_string())),
+        };
+        rows.push(Param::new(format!("custom.{i}"), control.label.clone(), kind).choice_submits_on_enter(false).not_remembered());
     }
+}
+
+fn set_custom(form: &mut HostedParamDialog, i: usize, control: &Control, value: f32) {
+    let field = match &control.kind {
+        ControlKind::Toggle | ControlKind::Choice(_) => FieldValue::Text((value as usize).to_string()),
+        _ => FieldValue::Number(f64::from(value)),
+    };
+    form.set_field(format!("custom.{i}"), field);
+}
+
+fn custom_values(fields: &DialogFields, controls: &[Control]) -> Result<Vec<f32>, String> {
+    controls
+        .iter()
+        .enumerate()
+        .map(|(i, control)| {
+            let key = format!("custom.{i}");
+            let value = match &control.kind {
+                ControlKind::Toggle | ControlKind::Choice(_) => fields.text(&key).and_then(|s| s.parse().ok()),
+                _ => fields.number(&key).map(|v| v as f32),
+            };
+            value.filter(|&v| control.kind.accepts(control.min, control.max, v)).ok_or_else(|| tlf!("Check the value for {name}.", name = control.label))
+        })
+        .collect()
 }
 
 fn tune_rows(rows: &mut Vec<Param>, preview: &Preview) {
@@ -180,7 +210,7 @@ impl Owner {
         };
         if let Stage::Offered(consent) = &stage {
             for (i, control) in consent.controls().iter().enumerate() {
-                form.set_field(format!("custom.{i}"), FieldValue::Number(f64::from(control.default)));
+                set_custom(form, i, control, control.default);
             }
         }
         *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
@@ -190,6 +220,10 @@ impl Owner {
 
     fn start(&mut self, app: &mut FilmcraftApp, form: &mut HostedParamDialog) -> Result<(), String> {
         let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let Stage::Offered(current) = &*stage else {
+            return Err(tl!("Import a Dialogue package first.").into());
+        };
+        let values = custom_values(form.fields(), current.controls())?;
         let consent = match std::mem::replace(&mut *stage, Stage::Off) {
             Stage::Offered(consent) => consent,
             previous => {
@@ -197,12 +231,6 @@ impl Owner {
                 return Err(tl!("Import a Dialogue package first.").into());
             }
         };
-        let values: Vec<_> = consent
-            .controls()
-            .iter()
-            .enumerate()
-            .map(|(i, control)| form.fields().number(&format!("custom.{i}")).map_or(control.default, |v| v as f32))
-            .collect();
         let analysis = consent.enable_with(&mut app.session, &values).map_err(|e| e.to_string())?;
         self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
@@ -237,7 +265,7 @@ impl Owner {
                 form.set_field("confirm", FieldValue::Number(p.confirm_windows as f64));
                 form.set_field("margin", FieldValue::Number(f64::from(p.margin_db)));
                 for (i, &v) in p.custom.iter().enumerate() {
-                    form.set_field(format!("custom.{i}"), FieldValue::Number(f64::from(v)));
+                    set_custom(form, i, &preview.controls()[i], v);
                 }
                 *tuning = true;
                 return Ok(
@@ -251,7 +279,7 @@ impl Owner {
                     .and_then(|i| preview.variations().get(i))
                     .ok_or_else(|| tl!("Choose a variation from this package.").to_owned())?;
                 for (i, &value) in choice.values().iter().enumerate() {
-                    form.set_field(format!("custom.{i}"), FieldValue::Number(f64::from(value)));
+                    set_custom(form, i, &preview.controls()[i], value);
                 }
                 return Ok(tl!("Review the new values. Recalculate replaces manual camera choices. Keep existing shots discards the change.").into());
             }
@@ -261,7 +289,7 @@ impl Owner {
                     hold_windows: fields.number("hold").unwrap_or(p.hold_windows as f64).round() as usize,
                     confirm_windows: fields.number("confirm").unwrap_or(p.confirm_windows as f64).round() as usize,
                     margin_db: fields.number("margin").map_or(p.margin_db, |v| v as f32),
-                    custom: p.custom.iter().enumerate().map(|(i, &v)| fields.number(&format!("custom.{i}")).map_or(v, |n| n as f32)).collect(),
+                    custom: custom_values(fields, preview.controls())?,
                 };
                 if next.confirm_windows > next.hold_windows {
                     return Err(tl!("Confirmation must fit within the minimum shot.").into());

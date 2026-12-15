@@ -96,7 +96,7 @@ impl GradeDialog {
                     .inner
                 });
                 for (control, value) in enabled.controls().iter().zip(&mut self.values) {
-                    dirty |= ui.add(egui::Slider::new(value, control.min..=control.max).text(control.label.as_str())).changed();
+                    dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
                 }
                 if ui.button(tl!("Preview")).clicked() {
                     self.action = Some(Action::Preview);
