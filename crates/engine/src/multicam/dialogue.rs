@@ -111,6 +111,7 @@ pub struct Preview {
     audio: Option<AudioTarget>,
     ducking: Option<DuckingReview>,
     automation: Option<dialogue::Automation>,
+    votes: dialogue::Votes,
     region_defaults: RegionTuning,
     controls: Vec<Control>,
     variations: Vec<VariationChoice>,
@@ -440,7 +441,7 @@ impl Analysis {
             return Err(refuse("Media is offline or changed. Relink and analyze again."));
         }
         let rate = q.settings.frame_rate;
-        let (shots, automation) = propose(&tracks, &target, rate, &tuning, field.as_ref(), audio.is_some(), &cancel)?;
+        let (shots, automation, votes) = propose(&tracks, &target, rate, &tuning, field.as_ref(), audio.is_some(), &cancel)?;
         Ok(Preview {
             grant: Some(grant),
             target,
@@ -452,6 +453,7 @@ impl Analysis {
             audio,
             ducking: None,
             automation,
+            votes,
             region_defaults,
             controls,
             variations,
@@ -468,9 +470,14 @@ fn propose(
     field: Option<&Field>,
     capture_volume: bool,
     cancel: &Cancellation,
-) -> Result<(Vec<Shot>, Option<dialogue::Automation>)> {
-    let dialogue::Analysis { cuts: video, automation } =
-        tracks.analyze(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, capture_volume, || cancel.is_cancelled()).map_err(refuse)?;
+) -> Result<(Vec<Shot>, Option<dialogue::Automation>, dialogue::Votes)> {
+    let (dialogue::Analysis { cuts: video, automation }, votes) = tracks
+        .analyze_for_review(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, capture_volume, || cancel.is_cancelled())
+        .map_err(refuse)?;
+    Ok((snap_shots(target, rate, tuning, video)?, automation, votes))
+}
+
+fn snap_shots(target: &Target, rate: FrameRate, tuning: &Tuning, video: Vec<dialogue::Cut>) -> Result<Vec<Shot>> {
     let minimum = Tick::from_units((WINDOW * tuning.hold_windows) as i64, SR);
     let latest = rate.snap(target.end - minimum);
     let mut current = target.angles[0];
@@ -499,7 +506,7 @@ fn propose(
     if shots.len() > MAX_SHOTS {
         return Err(refuse("Too many shots to review. Trim the clip to a shorter range."));
     }
-    Ok((shots, automation))
+    Ok(shots)
 }
 
 impl Preview {
@@ -522,11 +529,21 @@ impl Preview {
     pub fn retune(&mut self, s: &Session, next: Tuning) -> Result<()> {
         self.check(s)?;
         let grant = self.grant.as_ref().ok_or_else(stale)?;
-        let field = grant.field_with(&s.plugin_review, &self.target, &next.custom).map_err(|e| refuse(&e))?;
-        let (shots, automation) = propose(&self.tracks, &self.target, self.rate, &next, field.as_ref(), self.audio.is_some(), &grant.cancellation())?;
-        self.check(s)?;
-        self.shots = shots;
-        self.automation = automation;
+        let cancel = grant.cancellation();
+        let unchanged = self.tuning.custom.iter().map(|v| v.to_bits()).eq(next.custom.iter().map(|v| v.to_bits()));
+        if unchanged {
+            let video = self.votes.retune(next.hold_windows, next.confirm_windows, next.margin_db, || cancel.is_cancelled()).map_err(refuse)?;
+            let shots = snap_shots(&self.target, self.rate, &next, video)?;
+            self.check(s)?;
+            self.shots = shots;
+        } else {
+            let field = grant.field_with(&s.plugin_review, &self.target, &next.custom).map_err(|e| refuse(&e))?;
+            let (shots, automation, votes) = propose(&self.tracks, &self.target, self.rate, &next, field.as_ref(), self.audio.is_some(), &cancel)?;
+            self.check(s)?;
+            self.shots = shots;
+            self.automation = automation;
+            self.votes = votes;
+        }
         self.ducking = None;
         self.tuning = next;
         Ok(())
