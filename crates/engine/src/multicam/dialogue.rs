@@ -147,8 +147,10 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer =
-        s.plugin_review.offer_with(Reference::Dialogue, Capabilities { field_v1: true, sliders: true, ..Default::default() }).map_err(|e| refuse(&e))?;
+    let offer = s
+        .plugin_review
+        .offer_with(Reference::Dialogue, Capabilities { field_v1: true, field_v2: true, sliders: true, ..Default::default() })
+        .map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
 

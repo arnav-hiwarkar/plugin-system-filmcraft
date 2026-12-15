@@ -105,8 +105,9 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer =
-            s.plugin_review.offer_one_of(&[Reference::Grade, Reference::Pulse], Capabilities { field_v1: true, sliders: true, ..Default::default() })?;
+        let offer = s
+            .plugin_review
+            .offer_one_of(&[Reference::Grade, Reference::Pulse], Capabilities { field_v1: true, field_v2: true, sliders: true, ..Default::default() })?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
         }
