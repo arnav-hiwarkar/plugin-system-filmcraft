@@ -2,6 +2,7 @@ mod pulse;
 pub use craft_plugin_lab::pulse::{Channel, Curve};
 use craft_plugin_lab::pulse::{Pulse, Reading};
 use std::{
+    ops::RangeInclusive,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -26,6 +27,7 @@ pub struct Target {
     media: u64,
     sequence: ItemId,
     clip: ClipId,
+    source: ItemId,
     time: Tick,
     scale: f32,
     pub label: String,
@@ -41,6 +43,7 @@ impl PartialEq for Target {
             && self.media == other.media
             && self.sequence == other.sequence
             && self.clip == other.clip
+            && self.source == other.source
             && self.time == other.time
     }
 }
@@ -74,6 +77,7 @@ impl Target {
             media: s.media.last_change(),
             sequence,
             clip: item.id,
+            source: item.item,
             time,
             scale,
             label: format!("{} · {}", track.name, item.name),
@@ -113,7 +117,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV5)?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV6)?;
         let pulse = if matches!(offer.settings, Settings::Pulse { .. }) { Some(pulse::plan(&s.project, self)?.range(self.time)) } else { None };
         Ok(Consent { target: self.clone(), offer, pulse })
     }
@@ -124,6 +128,24 @@ pub struct PulseRange {
     pub first: i64,
     pub last: i64,
     pub playhead: i64,
+}
+
+impl PulseRange {
+    pub fn shot_at(self, frame: i64, curve: &Curve) -> (usize, RangeInclusive<i64>) {
+        let index = (frame.clamp(self.first, self.last) - self.first) as usize;
+        let shot = curve.boundaries.partition_point(|&boundary| boundary <= index);
+        let first = shot.checked_sub(1).map_or(self.first, |previous| self.first + curve.boundaries[previous] as i64);
+        let last = curve.boundaries.get(shot).map_or(self.last, |&end| self.first + end as i64 - 1);
+        (shot, first..=last)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PulseAccess {
+    pub measure: bool,
+    pub signals: bool,
+    pub neighbors: bool,
+    pub filmstrip: bool,
 }
 
 pub struct Consent {
@@ -141,16 +163,35 @@ impl Consent {
         self.pulse
     }
 
-    pub fn enable(self, s: &Session, allow_neighbors: bool) -> Result<Enabled, String> {
+    pub fn check_access(&self, access: PulseAccess) -> Result<(), &'static str> {
+        if self.pulse.is_some() && !access.measure {
+            return Err("Allow measurements of this selected clip before enabling Pulse.");
+        }
+        if self.pulse.is_some() && (self.offer.required.frame_signals || self.offer.required.neighbors) && !access.signals {
+            return Err("Allow color, tone and shot measurements for this Pulse package before enabling.");
+        }
+        if self.offer.required.neighbors && (!access.neighbors || self.pulse.is_none()) {
+            return Err("Allow adjacent frame measurements for this Pulse package before enabling.");
+        }
+        Ok(())
+    }
+
+    pub fn enable(self, s: &Session, access: PulseAccess) -> Result<Enabled, String> {
         self.target.check(s)?;
         if Target::capture(s)? != self.target {
             return Err(STALE.into());
         }
-        if self.offer.required.neighbors && (!allow_neighbors || self.pulse.is_none()) {
-            return Err("Allow adjacent frame measurements for this Pulse package before enabling.".into());
-        }
+        self.check_access(access)?;
         let grant = s.plugin_review.enable(&self.offer, self.target.clone())?;
-        Ok(Enabled { grant, target: self.target, offer: self.offer, pulse: self.pulse, request: None, metered: Arc::new(OnceLock::new()) })
+        Ok(Enabled {
+            grant,
+            target: self.target,
+            offer: self.offer,
+            pulse: self.pulse,
+            filmstrip: self.pulse.is_some() && access.filmstrip,
+            request: None,
+            metered: Arc::new(OnceLock::new()),
+        })
     }
 }
 
@@ -159,6 +200,7 @@ pub struct Enabled {
     target: Target,
     offer: Offer,
     pulse: Option<PulseRange>,
+    filmstrip: bool,
     request: Option<Arc<()>>,
     metered: Arc<OnceLock<Vec<Reading>>>,
 }
@@ -175,6 +217,14 @@ pub struct Preview {
     pub sequence_frame: Option<i64>,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+    pub comparison: Vec<FrameComparison>,
+}
+
+pub struct FrameComparison {
+    pub frame: i64,
+    pub size: [usize; 2],
+    pub original: Vec<u8>,
+    pub proposed: Vec<u8>,
 }
 
 impl Preview {
@@ -226,7 +276,11 @@ impl Enabled {
     ) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
-        let sequence_frame = self.pulse.map(|range| review_frame.clamp(range.first, range.last));
+        let sequence_frame = match self.pulse {
+            Some(range) if (range.first..=range.last).contains(&review_frame) => Some(review_frame),
+            Some(_) => return Err("Choose a review frame inside the selected clip.".into()),
+            None => None,
+        };
         let time = sequence_frame.map_or(self.target.time, |frame| s.sequence_rate().tick_of(frame));
         let settings = match self.offer.settings {
             Settings::Grade { contrast, saturation, .. } => Settings::Grade { contrast, saturation, strength },
@@ -239,9 +293,12 @@ impl Enabled {
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
         let name = self.offer.status.id.clone();
+        let range = self.pulse;
+        let filmstrip = self.filmstrip;
         let request = Arc::new(());
         self.request = Some(request.clone());
-        let mut provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording();
+        let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).recording();
+        let mut provider = if range.is_some() { provider.private_sources([target.source]) } else { provider.own_sources() };
         PreviewTask::start(
             move || {
                 if cancelled.is_cancelled() {
@@ -260,19 +317,41 @@ impl Enabled {
                     }
                     _ => return Err("Choose a Grade or Pulse package.".into()),
                 };
+                let mut original = Vec::new();
+                if let (true, Some(range), Some(frame), Proposal::Exposure(curve)) = (filmstrip, range, sequence_frame, &proposal) {
+                    let (_, shot) = range.shot_at(frame, curve);
+                    let first = frame.saturating_sub(1).max(*shot.start());
+                    let last = frame.saturating_add(1).min(*shot.end());
+                    for frame in first..=last {
+                        original.push((frame, pulse::thumbnail(&provider, &target, frame, &cancelled)?));
+                    }
+                }
                 attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
                 if cancelled.is_cancelled() {
                     return Err("Preview cancelled.".into());
                 }
                 let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
-                let (w, h, rgba) = filmcraft_render::render_sequence_rgba8(&provider.project, target.sequence, time, opts, &provider);
+                let (size, rgba) = if sequence_frame.is_some() {
+                    pulse::clip_image(&provider, &target, time, target.scale, &cancelled)?
+                } else {
+                    let (w, h, rgba) = filmcraft_render::render_sequence_rgba8(&provider.project, target.sequence, time, opts, &provider);
+                    ([w, h], rgba)
+                };
+                let mut comparison = Vec::with_capacity(original.len());
+                for (frame, (size, original)) in original {
+                    let (proposed_size, proposed) = pulse::thumbnail(&provider, &target, frame, &cancelled)?;
+                    if size != proposed_size {
+                        return Err("The Pulse comparison frames have different sizes.".into());
+                    }
+                    comparison.push(FrameComparison { frame, size, original, proposed });
+                }
                 if cancelled.is_cancelled() || provider.pool.last_change() != target.media {
                     return Err(STALE.into());
                 }
                 if !provider.offline_used().is_empty() {
                     return Err("Relink offline media before previewing a grade.".into());
                 }
-                Ok(Preview { request, proposal, metered, sequence_frame, size: [w, h], rgba })
+                Ok(Preview { request, proposal, metered, sequence_frame, size, rgba, comparison })
             },
             wake,
         )

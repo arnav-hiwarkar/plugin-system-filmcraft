@@ -5,6 +5,8 @@ use craft_plugin_review::Cancellation;
 use filmcraft_project::{ItemKind, ParamValue, Project};
 use filmcraft_time::{FrameRate, Tick};
 
+const THUMBNAIL_SIDE: f32 = 144.0;
+
 pub(super) struct Plan {
     first: i64,
     count: usize,
@@ -90,6 +92,25 @@ pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Canc
         return Err("Media changed or is offline. Reopen and review again.".into());
     }
     Ok(frames)
+}
+
+pub(super) fn clip_image(provider: &PoolProvider, target: &Target, time: Tick, scale: f32, cancelled: &Cancellation) -> Result<([usize; 2], Vec<u8>), String> {
+    if cancelled.is_cancelled() {
+        return Err("Preview cancelled.".into());
+    }
+    if provider.pool.last_change() != target.media {
+        return Err(STALE.into());
+    }
+    let opts = filmcraft_render::RenderOptions { scale, ..Default::default() };
+    let image = filmcraft_render::render_clip(&provider.project, target.sequence, target.clip, time, opts, provider)
+        .ok_or("A Pulse preview frame could not be read.")?;
+    Ok(([image.w, image.h], image.over_black_rgba8()))
+}
+
+pub(super) fn thumbnail(provider: &PoolProvider, target: &Target, frame: i64, cancelled: &Cancellation) -> Result<([usize; 2], Vec<u8>), String> {
+    let sequence = provider.project.sequence(target.sequence).ok_or(STALE)?;
+    let scale = (THUMBNAIL_SIDE / sequence.settings.width.max(sequence.settings.height).max(1) as f32).min(1.0);
+    clip_image(provider, target, sequence.settings.frame_rate.tick_of(frame), scale, cancelled)
 }
 
 pub(super) fn keys(project: &Project, target: &Target, curve: &Curve, effect: &mut filmcraft_project::EffectInstance) -> Result<(), String> {

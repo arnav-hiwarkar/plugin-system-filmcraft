@@ -36,9 +36,10 @@ pub(super) fn show(ui: &mut egui::Ui, preview: &Preview, selected: &mut Channel,
         slider.request_focus();
     }
     let index = (*frame - range.first).clamp(0, values.len() as i64 - 1) as usize;
-    let shot = curve.boundaries.partition_point(|&boundary| boundary <= index);
-    let shot_first = shot.checked_sub(1).map_or(0, |previous| curve.boundaries[previous]);
-    let shot_end = curve.boundaries.get(shot).copied().unwrap_or(values.len());
+    let (shot, shot_range) = range.shot_at(*frame, curve);
+    let (shot_start, shot_last) = shot_range.into_inner();
+    let shot_first = (shot_start - range.first) as usize;
+    let shot_end = (shot_last - range.first) as usize + 1;
     let cursor = rect.left() + step * (index as f32 + 0.5);
     let ink = ui.visuals().text_color();
     let accent = ui.visuals().selection.stroke.color;
@@ -86,8 +87,6 @@ pub(super) fn show(ui: &mut egui::Ui, preview: &Preview, selected: &mut Channel,
         strip.on_hover_text(text);
     }
     ui.label(summary);
-    let shot_start = range.first + shot_first as i64;
-    let shot_last = range.first + shot_end as i64 - 1;
     let shot_number = shot + 1;
     ui.label(tlf!("Shot {shot_number} · frames {shot_start}–{shot_last}", shot_number, shot_start, shot_last));
     if let Some(summary) = curve.meter_summary(index) {
