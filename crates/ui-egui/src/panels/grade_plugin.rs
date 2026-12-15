@@ -37,6 +37,7 @@ struct GradeDialog {
     channel: Channel,
     review_frame: i64,
     compare_sdr: bool,
+    compare_optics: bool,
     pulse_access: PulseAccess,
     task: Option<PreviewTask<Preview>>,
     discard_preview: bool,
@@ -129,6 +130,7 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
         channel: Channel::Exposure,
         review_frame: 0,
         compare_sdr: false,
+        compare_optics: false,
         pulse_access: PulseAccess::default(),
         task: None,
         discard_preview: false,
@@ -190,6 +192,7 @@ impl GradeDialog {
                     ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).on_hover_text(tl!("Scales the grading output.")).changed()
                 };
                 if !self.values.is_empty() && ui.button(tl!("Reset package controls")).clicked() {
+                    self.compare_optics = false;
                     self.values = enabled.package().defaults();
                     dirty = true;
                 }
@@ -222,6 +225,9 @@ impl GradeDialog {
                     };
                     dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
                 }
+                if enabled.is_optics() && GPU_SDR_SAMPLE_ENABLED {
+                    dirty |= ui.checkbox(&mut self.compare_optics, tl!("Compare GPU with CPU on this preview")).changed();
+                }
                 if !enabled.is_pulse() && !enabled.is_optics() {
                     let label = if GPU_SDR_SAMPLE_ENABLED { tl!("Compare SDR sample (try GPU)") } else { tl!("Compare SDR sample") };
                     dirty |= ui.checkbox(&mut self.compare_sdr, label).on_hover_text(tl!("Compare the look on 8-bit reference ramps.")).changed();
@@ -229,6 +235,9 @@ impl GradeDialog {
                 if dirty {
                     self.preview = None;
                     self.discard_preview |= self.task.is_some();
+                }
+                if let Some(report) = self.preview.as_ref().and_then(|p| p.gpu_report.as_deref()) {
+                    ui.weak(report);
                 }
                 if let Some(preview) = &self.preview
                     && let Some(range) = enabled.pulse_range()
@@ -394,6 +403,7 @@ impl GradeDialog {
                     _ => return Err("Choose a Grade or Pulse package.".into()),
                 };
                 let enabled = consent.enable(&app.session, self.pulse_access)?;
+                self.compare_optics = false;
                 self.values = enabled.package().defaults();
                 self.strength = strength;
                 self.strength_keys.clear();
@@ -405,7 +415,7 @@ impl GradeDialog {
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
                 let view = if enabled.is_optics() {
-                    PreviewView::Optics { frame: self.review_frame, keys: self.strength_keys.clone() }
+                    PreviewView::Optics { frame: self.review_frame, keys: self.strength_keys.clone(), compare_gpu: self.compare_optics }
                 } else if enabled.is_pulse() {
                     PreviewView::Pulse { frame: self.review_frame }
                 } else {

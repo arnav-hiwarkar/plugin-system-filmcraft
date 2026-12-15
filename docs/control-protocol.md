@@ -518,3 +518,7 @@ Only programs declaring these measurements request the additional analysis. The 
 ### Authored microphone ranges
 
 Minutes uses optional recipe API 1.23 Regions defaults. Its reviewed floor, overlap difference and minimum duration seed the first region scan. **Preview Regions** scans with the values currently in the form. The artist opens **Review microphone regions…**, picks ranges, and confirms **Add Region Markers**.
+
+### Compare an optical proposal on the GPU
+
+In a desktop build with `gpu-grade-sample`, enable the optical clip, turn on **Compare GPU with CPU on this preview** and preview the review frame. The comparison applies to the proposed pass chain inside the clip render. It reports bitwise agreement before Strength, or the number of different pixels and the peak linear error. CPU output wins on any difference. Scaled CRT, work limits and an unavailable device also keep CPU. This diagnostic does not change Strength keys, playback or export.

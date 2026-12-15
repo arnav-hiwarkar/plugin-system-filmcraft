@@ -42,7 +42,7 @@ use std::sync::Arc;
 use filmcraft_frame::{PixelData, VideoFrame, pool};
 use filmcraft_geom::{Affine, Vec2};
 use filmcraft_media::{FrameRequest, MediaError, MediaSource, SharedSource};
-use filmcraft_project::{ClipId, EffectInstance, ItemId, ItemKind, ParamValue, Project, Sequence, TrackItem};
+use filmcraft_project::{ClipId, ItemId, ItemKind, ParamValue, Project, Sequence, TrackItem};
 use filmcraft_time::{Tick, TimeDisplay, format_time};
 
 pub use blend::Blend;
@@ -621,7 +621,7 @@ pub(crate) fn item_layer_ex(
 struct LayerRequest<'a> {
     opts: RenderOptions,
     want: LayerWant<'a>,
-    review: Option<&'a EffectInstance>,
+    review: Option<optics::Review<'a>>,
 }
 
 fn item_layer_with_review(
@@ -735,7 +735,7 @@ fn item_layer_with_review(
             }
         }
         if let Some(effect) = review {
-            optics::apply_clip_effect(&mut layer, effect, &cx, &seq.settings.color)?;
+            optics::apply_reviewed(&mut layer, effect, &cx, &seq.settings.color)?;
         }
     }
     mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);

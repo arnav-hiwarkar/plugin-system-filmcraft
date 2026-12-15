@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-craft-field = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "a9ae333c87815967b9d0f9696e42fd05f111e553" }
+craft-field = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e06793f9e33691f6670fa2583693ac2696c9b36a" }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }

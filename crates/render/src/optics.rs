@@ -1,4 +1,11 @@
+pub use craft_field::optics::Comparison;
 use craft_field::optics::{Primaries, Stack};
+
+#[derive(Clone, Copy)]
+pub struct Review<'a> {
+    pub effect: &'a EffectInstance,
+    pub comparison: Option<&'a Comparison>,
+}
 use filmcraft_color::{ColorPipeline, Gamut};
 use filmcraft_media::cancel::cancelled;
 use filmcraft_project::{
@@ -53,8 +60,9 @@ pub fn preview(
     time: Tick,
     scale: f32,
     sources: &dyn SourceProvider,
-    effect: &EffectInstance,
+    review: Review<'_>,
 ) -> Result<Image, String> {
+    let effect = review.effect;
     if effect.effect != OPTICAL_STACK || !effect.enabled {
         return Err("Preview needs an enabled optical stack.".into());
     }
@@ -72,7 +80,7 @@ pub fn preview(
     let tc = format_time(time, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
     let opts = RenderOptions { scale, ..Default::default() };
     let (w, h) = crate::output_size(seq, scale);
-    let request = LayerRequest { opts, want: LayerWant { tc: &tc, allow_region: false }, review: Some(effect) };
+    let request = LayerRequest { opts, want: LayerWant { tc: &tc, allow_region: false }, review: Some(review) };
     let layer = crate::item_layer_with_review(project, seq, item, time, sources, request)?;
     if cancelled() {
         return Err("Preview cancelled.".into());
@@ -87,6 +95,11 @@ pub fn preview(
 }
 
 pub(crate) fn apply_clip_effect(img: &mut Image, e: &EffectInstance, cx: &FxCtx, pipe: &ColorPipeline) -> Result<(), &'static str> {
+    apply_reviewed(img, Review { effect: e, comparison: None }, cx, pipe)
+}
+
+pub(crate) fn apply_reviewed(img: &mut Image, review: Review<'_>, cx: &FxCtx, pipe: &ColorPipeline) -> Result<(), &'static str> {
+    let e = review.effect;
     if e.effect != OPTICAL_STACK {
         crate::mask::apply_effect(img, e, cx);
         return Ok(());
@@ -111,7 +124,7 @@ pub(crate) fn apply_clip_effect(img: &mut Image, e: &EffectInstance, cx: &FxCtx,
     if !trailing.is_empty() || img.w.checked_mul(img.h) != Some(source.len()) {
         return Err("Invalid optical clip buffer.");
     }
-    let pixels = stack.render(img.w, img.h, cx.px_scale, primaries, |i| source[i], cancelled)?;
+    let pixels = stack.render_checked([img.w, img.h], cx.px_scale, primaries, |i| source[i], cancelled, review.comparison)?;
     let mut proposed = Image { w: img.w, h: img.h, px: pixels.into_flattened() };
     if let Some(cov) = crate::mask::effect_coverage(&e.masks, cx.t, cx.mask_scale, img.w, img.h) {
         crate::mask::mix(&mut proposed, img, &cov);

@@ -277,6 +277,7 @@ pub struct Preview {
     media: Option<Arc<pulse::MediaSnapshot>>,
     pub sequence_frame: Option<i64>,
     pub optical_strength: Option<f64>,
+    pub gpu_report: Option<String>,
     pub size: [usize; 2],
     pub rgba: Arc<[u8]>,
     pub comparison: Vec<FrameComparison>,
@@ -286,7 +287,7 @@ pub struct Preview {
 pub enum PreviewView {
     Program { compare_sdr: bool },
     Pulse { frame: i64 },
-    Optics { frame: i64, keys: BTreeMap<i64, f64> },
+    Optics { frame: i64, keys: BTreeMap<i64, f64>, compare_gpu: bool },
 }
 
 pub struct FrameComparison {
@@ -381,10 +382,11 @@ impl Enabled {
     ) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
+        let compare_gpu = matches!(&view, PreviewView::Optics { compare_gpu: true, .. });
         let (sequence_frame, compare_sdr, optical_keys) = match (&self.recipe, view) {
             (ClipRecipe::Pulse(range), PreviewView::Pulse { frame }) if (range.first..=range.last).contains(&frame) => (Some(frame), false, None),
             (ClipRecipe::Grade, PreviewView::Program { compare_sdr }) => (None, compare_sdr, None),
-            (ClipRecipe::Optics(source), PreviewView::Optics { frame, keys }) if (source.range.first..=source.range.last).contains(&frame) => {
+            (ClipRecipe::Optics(source), PreviewView::Optics { frame, keys, .. }) if (source.range.first..=source.range.last).contains(&frame) => {
                 (Some(frame), false, Some(keys))
             }
             _ => return Err("Choose a preview for the enabled package and clip range.".into()),
@@ -428,6 +430,7 @@ impl Enabled {
                         source.check(&provider.pool, &*provider.services).inspect_err(|_| cancelled.cancel())?;
                     }
                     let mut sdr_sample = None;
+                    let mut gpu_report = None;
                     let proposal = match (&recipe, settings) {
                         (ClipRecipe::Optics(_), Settings::Grade { .. }) => {
                             let stack = program.optics().ok_or("The enabled package has no optical stack.")?;
@@ -490,6 +493,13 @@ impl Enabled {
                             let (image, comparison) = pulse_cache.render(&mut provider, &target, review, curve, &name, &cancelled)?;
                             (image.size, image.rgba, comparison)
                         } else if let Proposal::Optics(optical) = &proposal {
+                            #[cfg(all(feature = "gpu-grade-sample", not(target_arch = "wasm32")))]
+                            let gpu = compare_gpu.then(craft_pixel_gpu::Gpu::comparison);
+                            #[cfg(not(all(feature = "gpu-grade-sample", not(target_arch = "wasm32"))))]
+                            let gpu: Option<filmcraft_render::optics::Comparison> = {
+                                let _ = compare_gpu;
+                                None
+                            };
                             let img = filmcraft_render::optics::preview(
                                 &provider.project,
                                 target.sequence,
@@ -497,8 +507,9 @@ impl Enabled {
                                 optical.time,
                                 target.scale,
                                 &provider,
-                                &optical.effect,
+                                filmcraft_render::optics::Review { effect: &optical.effect, comparison: gpu.as_ref() },
                             )?;
+                            gpu_report = gpu.map(|c| c.report());
                             ([img.w, img.h], img.over_black_rgba8().into(), Vec::new())
                         } else {
                             let snapshot = grade_snapshot.as_mut().ok_or(STALE)?;
@@ -531,6 +542,7 @@ impl Enabled {
                         media,
                         sequence_frame,
                         optical_strength,
+                        gpu_report,
                         size,
                         rgba,
                         comparison,
