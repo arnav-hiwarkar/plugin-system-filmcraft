@@ -1030,7 +1030,8 @@ impl MediaPool {
         } else {
             let reader = services.reader(&file)?.ok()?;
             let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
-            filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, 0).ok()?
+            let whole = if private && m.info.kind == filmcraft_media::MediaKind::Still { PROBE_WHOLE_FILE_MAX } else { 0 };
+            filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, whole).ok()?
         };
         let (source, state, _) = self.unsupported_as_slate(item, path, with_item_raw_settings(src, m, path));
         state.bound.store(seen, Ordering::Relaxed);

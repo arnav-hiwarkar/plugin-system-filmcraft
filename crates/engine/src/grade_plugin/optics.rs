@@ -61,6 +61,9 @@ impl Source {
         let range = OpticalRange { first, last, playhead };
         let path = s.media.follow(stored_path).map_err(|_| "Relink the selected clip before reviewing optics.")?;
         let stamp = s.services.file_stamp(&path).ok().flatten().ok_or("The selected media could not be identified. Relink the clip and review again.")?;
+        if media.info.kind == MediaKind::Still && stamp.size > crate::media_pool::PROBE_WHOLE_FILE_MAX {
+            return Err("Choose a still of at most 64 MiB for private optical review.".into());
+        }
         Ok(Self { item, stored_path: stored_path.clone(), path, stamp, range })
     }
 
