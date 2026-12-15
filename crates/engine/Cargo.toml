@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 default = []
+gpu-grade-sample = ["dep:craft-pixel-gpu"]
 # Speech-to-text with Whisper (candle, CPU). Off by default and in wasm builds.
 whisper = ["craft-asr/candle"]
 # Speech-model downloads over HTTPS.
@@ -57,6 +58,7 @@ web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "849ded557fb7dffde59032e6acbcbdd4bfba1cc2", optional = true }
 dirs = "7"
 
 [dev-dependencies]

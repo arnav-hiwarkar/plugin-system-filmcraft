@@ -6,7 +6,9 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::grade_plugin::{Channel, Consent, Enabled, Preview, PreviewTask, PulseAccess, PulseRange, Settings, Target};
+use filmcraft_engine::grade_plugin::{
+    Channel, Consent, Enabled, GPU_SDR_SAMPLE_ENABLED, Preview, PreviewTask, PreviewView, PulseAccess, PulseRange, SampleBackend, Settings, Target,
+};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -28,11 +30,13 @@ struct GradeDialog {
     strength: f32,
     channel: Channel,
     review_frame: i64,
+    compare_sdr: bool,
     pulse_access: PulseAccess,
     task: Option<PreviewTask<Preview>>,
     preview: Option<Preview>,
     image: Option<egui::TextureHandle>,
     comparison: Vec<ComparisonTextures>,
+    sdr_sample: Option<SdrTextures>,
     action: Option<Action>,
     error: Option<String>,
 }
@@ -41,6 +45,28 @@ struct ComparisonTextures {
     frame: i64,
     original: egui::TextureHandle,
     proposed: egui::TextureHandle,
+}
+
+struct SdrTextures {
+    original: egui::TextureHandle,
+    proposed: egui::TextureHandle,
+    backend: SampleBackend,
+}
+
+fn show_sdr_sample(ui: &mut egui::Ui, sample: &SdrTextures) {
+    ui.label(match sample.backend {
+        SampleBackend::Cpu => tl!("SDR reference sample · CPU"),
+        SampleBackend::Gpu => tl!("SDR reference sample · GPU"),
+    });
+    ui.columns(2, |columns| {
+        for (ui, (texture, label, alt)) in columns.iter_mut().zip([
+            (&sample.original, tl!("Original"), tl!("Original SDR reference ramps")),
+            (&sample.proposed, tl!("Proposed"), tl!("Graded SDR reference ramps")),
+        ]) {
+            ui.label(label);
+            ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(ui.available_width(), 64.0)).alt_text(alt));
+        }
+    });
 }
 
 fn show_comparison(ui: &mut egui::Ui, comparison: &[ComparisonTextures]) {
@@ -72,11 +98,13 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
         strength: 1.0,
         channel: Channel::Exposure,
         review_frame: 0,
+        compare_sdr: false,
         pulse_access: PulseAccess::default(),
         task: None,
         preview: None,
         image: None,
         comparison: Vec::new(),
+        sdr_sample: None,
         action: None,
         error: None,
     };
@@ -92,6 +120,7 @@ impl GradeDialog {
     fn clear_images(&mut self) {
         self.image = None;
         self.comparison.clear();
+        self.sdr_sample = None;
     }
 
     fn ready(&self) -> bool {
@@ -146,6 +175,10 @@ impl GradeDialog {
                 for (control, value) in enabled.controls().iter().zip(&mut self.values) {
                     dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
                 }
+                if !enabled.is_pulse() {
+                    let label = if GPU_SDR_SAMPLE_ENABLED { tl!("Compare SDR sample (try GPU)") } else { tl!("Compare SDR sample") };
+                    dirty |= ui.checkbox(&mut self.compare_sdr, label).on_hover_text(tl!("Compare the look on 8-bit reference ramps.")).changed();
+                }
                 if dirty {
                     self.preview = None;
                     clear_images = true;
@@ -171,6 +204,8 @@ impl GradeDialog {
                 {
                     if let Some(frame) = self.preview.as_ref().and_then(|p| p.sequence_frame) {
                         ui.label(tlf!("Private clip preview · frame {frame}", frame));
+                    } else {
+                        ui.label(tl!("Program-frame grade · native float rendering"));
                     }
                     if self.comparison.is_empty() {
                         ui.add(egui::Image::from_texture(image).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
@@ -179,6 +214,9 @@ impl GradeDialog {
                         egui::CollapsingHeader::new(tl!("Larger view of the graded frame")).show(ui, |ui| {
                             ui.add(egui::Image::from_texture(image).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
                         });
+                    }
+                    if let Some(sample) = &self.sdr_sample {
+                        show_sdr_sample(ui, sample);
                     }
                 }
             }
@@ -288,6 +326,17 @@ impl GradeDialog {
                     ),
                 })
                 .collect();
+            self.sdr_sample = preview.sdr_sample.take().map(|sample| {
+                let load = |name: &'static str, rgba: &[u8]| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(sample.size, rgba);
+                    ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+                };
+                SdrTextures {
+                    original: load("grade-sdr-original", sample.original.as_flattened()),
+                    proposed: load("grade-sdr-proposed", &sample.proposed),
+                    backend: sample.backend,
+                }
+            });
             self.preview = Some(preview);
         }
         let Some(action) = self.action.take() else { return Ok(()) };
@@ -334,8 +383,10 @@ impl GradeDialog {
             }
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
+                let view =
+                    if enabled.is_pulse() { PreviewView::Pulse { frame: self.review_frame } } else { PreviewView::Program { compare_sdr: self.compare_sdr } };
                 let wake = ctx.clone();
-                self.task = Some(enabled.preview(&app.session, &self.values, self.strength, self.review_frame, move || wake.request_repaint())?);
+                self.task = Some(enabled.preview(&app.session, &self.values, self.strength, view, move || wake.request_repaint())?);
             }
         }
         Ok(())

@@ -1,4 +1,5 @@
 mod pulse;
+mod sample;
 pub use craft_plugin_lab::pulse::{Channel, Curve};
 use craft_plugin_lab::pulse::{Pulse, Reading};
 use std::{
@@ -14,8 +15,10 @@ use filmcraft_project::{ClipId, ItemId, Param, ParamValue, Project, ProjectLut, 
 use filmcraft_time::Tick;
 
 use crate::{EngineError, Session};
+pub use sample::{SampleBackend, SdrSample};
 
 const STALE: &str = "The clip, playhead, project or media changed. Reopen Color Grade and review again.";
+pub const GPU_SDR_SAMPLE_ENABLED: bool = cfg!(all(feature = "gpu-grade-sample", not(target_arch = "wasm32")));
 
 #[derive(Clone)]
 pub struct Target {
@@ -218,6 +221,12 @@ pub struct Preview {
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
     pub comparison: Vec<FrameComparison>,
+    pub sdr_sample: Option<SdrSample>,
+}
+
+pub enum PreviewView {
+    Program { compare_sdr: bool },
+    Pulse { frame: i64 },
 }
 
 pub struct FrameComparison {
@@ -271,15 +280,15 @@ impl Enabled {
         s: &Session,
         values: &[f32],
         strength: f32,
-        review_frame: i64,
+        view: PreviewView,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
-        let sequence_frame = match self.pulse {
-            Some(range) if (range.first..=range.last).contains(&review_frame) => Some(review_frame),
-            Some(_) => return Err("Choose a review frame inside the selected clip.".into()),
-            None => None,
+        let (sequence_frame, compare_sdr) = match (self.pulse, view) {
+            (Some(range), PreviewView::Pulse { frame }) if (range.first..=range.last).contains(&frame) => (Some(frame), false),
+            (None, PreviewView::Program { compare_sdr }) => (None, compare_sdr),
+            _ => return Err("Choose a preview for the enabled package and clip range.".into()),
         };
         let time = sequence_frame.map_or(self.target.time, |frame| s.sequence_rate().tick_of(frame));
         let settings = match self.offer.settings {
@@ -299,59 +308,92 @@ impl Enabled {
         self.request = Some(request.clone());
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).recording();
         let mut provider = if range.is_some() { provider.private_sources([target.source]) } else { provider.own_sources() };
-        PreviewTask::start(
-            move || {
-                if cancelled.is_cancelled() {
-                    return Err("Preview cancelled.".into());
-                }
-                let proposal = match settings {
-                    Settings::Grade { .. } => Proposal::Table(program.grade()?.cube().into()),
-                    Settings::Pulse { radius, max_stops, cut, .. } => {
-                        if metered.get().is_none() {
-                            let readings = pulse::measure(&provider, &target, &cancelled, signals)?;
-                            let _ = metered.set(readings);
+        PreviewTask::start_interruptible(
+            move |interrupt| {
+                filmcraft_media::cancel::with_cancel(&interrupt, || {
+                    let stop = || cancelled.is_cancelled() || filmcraft_media::cancel::cancelled();
+                    if stop() {
+                        return Err("Preview cancelled.".into());
+                    }
+                    let mut sdr_sample = None;
+                    let proposal = match settings {
+                        Settings::Grade { .. } => {
+                            let grade = program.grade()?;
+                            if compare_sdr {
+                                sdr_sample = Some(sample::render(
+                                    |[r, g, b, a]| {
+                                        let [r, g, b] = grade.rgb8([r, g, b]);
+                                        [r, g, b, a]
+                                    },
+                                    |source, stop| {
+                                        #[cfg(all(feature = "gpu-grade-sample", not(target_arch = "wasm32")))]
+                                        {
+                                            use craft_plugin_lab::portrait::{PixelAccelerator, PixelInputs};
+                                            let [w, h] = sample::SIZE;
+                                            let plan = grade.rgba8_compute(w, h)?;
+                                            let selection = vec![255; source.len()];
+                                            let input = PixelInputs { source, selection: &selection, brush: None, reference: None, second_reference: None };
+                                            craft_pixel_gpu::Gpu.preview(&plan, input, stop)
+                                        }
+                                        #[cfg(not(all(feature = "gpu-grade-sample", not(target_arch = "wasm32"))))]
+                                        {
+                                            let _ = (source, stop);
+                                            None
+                                        }
+                                    },
+                                    &stop,
+                                )?);
+                            }
+                            Proposal::Table(grade.cube().into())
                         }
-                        let readings = metered.get().ok_or("Meter the clip again.")?;
-                        let curve = Pulse { radius, max_stops, cut, strength }.correct(readings, program.field())?;
-                        Proposal::Exposure(curve)
+                        Settings::Pulse { radius, max_stops, cut, .. } => {
+                            if metered.get().is_none() {
+                                let readings = pulse::measure(&provider, &target, &cancelled, signals)?;
+                                let _ = metered.set(readings);
+                            }
+                            let readings = metered.get().ok_or("Meter the clip again.")?;
+                            let curve = Pulse { radius, max_stops, cut, strength }.correct(readings, program.field())?;
+                            Proposal::Exposure(curve)
+                        }
+                        _ => return Err("Choose a Grade or Pulse package.".into()),
+                    };
+                    let mut original = Vec::new();
+                    if let (true, Some(range), Some(frame), Proposal::Exposure(curve)) = (filmstrip, range, sequence_frame, &proposal) {
+                        let (_, shot) = range.shot_at(frame, curve);
+                        let first = frame.saturating_sub(1).max(*shot.start());
+                        let last = frame.saturating_add(1).min(*shot.end());
+                        for frame in first..=last {
+                            original.push((frame, pulse::thumbnail(&provider, &target, frame, &cancelled)?));
+                        }
                     }
-                    _ => return Err("Choose a Grade or Pulse package.".into()),
-                };
-                let mut original = Vec::new();
-                if let (true, Some(range), Some(frame), Proposal::Exposure(curve)) = (filmstrip, range, sequence_frame, &proposal) {
-                    let (_, shot) = range.shot_at(frame, curve);
-                    let first = frame.saturating_sub(1).max(*shot.start());
-                    let last = frame.saturating_add(1).min(*shot.end());
-                    for frame in first..=last {
-                        original.push((frame, pulse::thumbnail(&provider, &target, frame, &cancelled)?));
+                    attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
+                    if stop() {
+                        return Err("Preview cancelled.".into());
                     }
-                }
-                attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
-                if cancelled.is_cancelled() {
-                    return Err("Preview cancelled.".into());
-                }
-                let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
-                let (size, rgba) = if sequence_frame.is_some() {
-                    pulse::clip_image(&provider, &target, time, target.scale, &cancelled)?
-                } else {
-                    let (w, h, rgba) = filmcraft_render::render_sequence_rgba8(&provider.project, target.sequence, time, opts, &provider);
-                    ([w, h], rgba)
-                };
-                let mut comparison = Vec::with_capacity(original.len());
-                for (frame, (size, original)) in original {
-                    let (proposed_size, proposed) = pulse::thumbnail(&provider, &target, frame, &cancelled)?;
-                    if size != proposed_size {
-                        return Err("The Pulse comparison frames have different sizes.".into());
+                    let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
+                    let (size, rgba) = if sequence_frame.is_some() {
+                        pulse::clip_image(&provider, &target, time, target.scale, &cancelled)?
+                    } else {
+                        let (w, h, rgba) =
+                            filmcraft_render::try_monitor_rgba8(&provider.project, target.sequence, time, opts, &provider).ok_or("Preview cancelled.")?;
+                        ([w, h], rgba)
+                    };
+                    let mut comparison = Vec::with_capacity(original.len());
+                    for (frame, (size, original)) in original {
+                        let (proposed_size, proposed) = pulse::thumbnail(&provider, &target, frame, &cancelled)?;
+                        if size != proposed_size {
+                            return Err("The Pulse comparison frames have different sizes.".into());
+                        }
+                        comparison.push(FrameComparison { frame, size, original, proposed });
                     }
-                    comparison.push(FrameComparison { frame, size, original, proposed });
-                }
-                if cancelled.is_cancelled() || provider.pool.last_change() != target.media {
-                    return Err(STALE.into());
-                }
-                if !provider.offline_used().is_empty() {
-                    return Err("Relink offline media before previewing a grade.".into());
-                }
-                Ok(Preview { request, proposal, metered, sequence_frame, size, rgba, comparison })
+                    if stop() || provider.pool.last_change() != target.media {
+                        return Err(STALE.into());
+                    }
+                    if !provider.offline_used().is_empty() {
+                        return Err("Relink offline media before previewing a grade.".into());
+                    }
+                    Ok(Preview { request, proposal, metered, sequence_frame, size, rgba, comparison, sdr_sample })
+                })
             },
             wake,
         )
