@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
 pub use craft_plugin_review::{Cancellation, PreviewTask};
-use craft_plugin_review::{Grant, Offer, Settings, Status, reference::Reference};
+use craft_plugin_review::{Capabilities, Grant, Offer, Settings, Status, recipe::Field, reference::Reference};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{Tick, TimeRange};
@@ -114,7 +114,9 @@ impl Consent {
         let (target, cameras) = (input.target, input.cameras);
         let grant = s.plugin_review.enable(&self.offer, target.clone()).map_err(|e| refuse(&e))?;
         let settings = grant.check(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
+        let field = grant.field(&s.plugin_review, &target).map_err(|e| refuse(&e))?.cloned();
         Ok(Analysis {
+            field,
             grant,
             settings,
             provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording(),
@@ -136,7 +138,7 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer = s.plugin_review.offer(Reference::Dialogue).map_err(|e| refuse(&e))?;
+    let offer = s.plugin_review.offer_with(Reference::Dialogue, Capabilities { field_v1: true, ..Default::default() }).map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
 
@@ -253,6 +255,7 @@ fn input(s: &Session) -> Result<Input<'_>> {
 }
 
 pub struct Analysis {
+    field: Option<Field>,
     grant: Grant<Target>,
     settings: Settings,
     provider: PoolProvider,
@@ -268,7 +271,7 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let Self { grant, settings, provider, target, cameras, microphones, source_start } = self;
+        let Self { field, grant, settings, provider, target, cameras, microphones, source_start } = self;
         if !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
         }
@@ -280,6 +283,7 @@ impl Analysis {
         };
         let mut detector = dialogue::Detector::configured(count, hold_windows, confirm_windows, margin_db)
             .map_err(|_| refuse("The overlap or the package's detector settings are out of range."))?;
+        let mut weights = field.as_ref().map(dialogue::Weights::prepare).transpose().map_err(refuse)?;
         let cancel = grant.cancellation();
         let mut sources = Vec::new();
         for mic in &microphones {
@@ -315,7 +319,7 @@ impl Analysis {
                 *signal = dialogue::Levels::read([&buf.channels[l], &buf.channels[r]], n)
                     .map_err(|_| refuse("The microphone block ended early or contains invalid samples."))?;
             }
-            detector.push_levels(signals).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
+            detector.push_weighted(signals, weights.as_mut()).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
         }
         if cancel.is_cancelled() || !keep_reading(100) {
             return Err(refuse("Analysis cancelled."));

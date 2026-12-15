@@ -145,7 +145,10 @@ angle, each with a continuous picture and an embedded mono or stereo microphone 
 Open **Clip → Multi-Camera → Dialogue…** (`multicam.dialogueDialog`) and choose **Import bundled Dialogue**
 or **Import .craftplugin…**. Review the package ID, digest, version, and permission while the plug-in is
 off. **Enable for this clip** lets the package compare microphones over their common range
-(0.5 seconds to 10 minutes) with its packaged detector settings.
+(0.5 seconds to 10 minutes, at least the requested shot length). A package like Interview
+can weight the two microphone levels and inhibit cuts at particular times. Only normalized
+levels and elapsed fraction are available to its field. The minimum shot length and the
+confirmation period still apply.
 
 Review the timecodes and choose a camera for each proposed shot. **Apply** joins adjacent choices of
 the same camera and edits only the picture in one undo step. Cancel or Escape discards the review.
