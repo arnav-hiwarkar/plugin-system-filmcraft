@@ -546,6 +546,63 @@ fn mc_session(audio: &str) -> (Session, Vec<ItemId>, ItemId, ItemId) {
     (s, items, src, edit)
 }
 
+#[test]
+fn dialogue_review_separates_microphone_access_from_volume_edits() {
+    use crate::multicam::dialogue::{self, DuckingTuning, Target};
+    let (mut s, items, src, _) = mc_session("camera1");
+    s.execute("multicam.editCameras", json!({"sequence":src.0,"cameras":[{"angle":2,"enabled":false}]})).unwrap();
+    // One independent source on A2 is the only permitted Volume destination.
+    s.execute("timeline.place", json!({"item":items[2].0,"track":"A2","seconds":0.0})).unwrap();
+    let q = s.active_sequence().unwrap();
+    let selected = [q.video_tracks[0].items[0].id.0, q.audio_tracks[1].items[0].id.0];
+    s.execute("timeline.select", json!({"clips":selected,"linked":false})).unwrap();
+    assert_eq!(s.state.selection.len(), 2);
+    let target = Target::capture(&s).unwrap();
+    assert!(!dialogue::import_bundled(&mut s).unwrap().enabled);
+    let mut incomplete = dialogue::offer(&s, &target).unwrap();
+    assert!(incomplete.microphones().all(|(_, allowed)| !allowed));
+    incomplete.toggle_microphone(0);
+    assert!(!incomplete.can_enable());
+    assert!(incomplete.enable_with(&s, &[]).is_err());
+    let consent = |s: &Session| {
+        let mut offer = dialogue::offer(s, &target).unwrap();
+        offer.toggle_microphone(0);
+        offer.toggle_microphone(1);
+        assert!(offer.can_enable());
+        assert!(!offer.ducking_scope().unwrap().2);
+        offer
+    };
+    let original = s.project.clone();
+    let tune = DuckingTuning { floor_db: -85.0, reduction_db: 8.0 };
+    let cancelled = consent(&s).enable_with(&s, &[]).unwrap();
+    assert!(cancelled.run(|_| false).is_err());
+    let mut read_only = consent(&s).enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
+    assert!(read_only.review_ducking(&s, tune).is_err());
+    let settings = read_only.region_defaults();
+    read_only.review_regions(&s, settings).unwrap();
+    assert_eq!(read_only.toggle_region(&s, settings, 0).unwrap(), 1);
+    assert!(std::sync::Arc::ptr_eq(&s.project, &original));
+    drop(read_only);
+    let mut offer = consent(&s);
+    offer.toggle_ducking();
+    let mut preview = offer.enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
+    assert!(preview.apply_ducking(&mut s, tune).is_err(), "a grant cannot replace the preview");
+    preview.review_ducking(&s, tune).unwrap();
+    let keys = preview.ducking_review().unwrap().keys().len();
+    assert!((3..=2048).contains(&keys));
+    assert!(std::sync::Arc::ptr_eq(&s.project, &original));
+    assert_eq!(preview.apply_ducking(&mut s, tune).unwrap(), keys);
+    let old = original.sequence(s.state.active_sequence.unwrap()).unwrap();
+    let now = s.active_sequence().unwrap();
+    assert_eq!(now.video_tracks, old.video_tracks);
+    assert_eq!(now.audio_tracks[0], old.audio_tracks[0]);
+    assert_ne!(now.audio_tracks[1], old.audio_tracks[1]);
+    assert!(preview.check(&s).is_err());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().audio_tracks, old.audio_tracks);
+    assert!(target.check(&s).is_err(), "undo must not restore the grant");
+}
+
 fn v1(s: &Session) -> Vec<(i64, u32)> {
     let q = s.active_sequence().unwrap();
     let rate = q.settings.frame_rate;

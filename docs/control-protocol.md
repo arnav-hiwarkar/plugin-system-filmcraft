@@ -200,7 +200,9 @@ Choose **Import bundled Pulse** or the Lantern package and allow measurements of
 enabling. Recipes that use color, tone and shot inputs or adjacent measurements require separate
 choices. Metering reads the clip at up to 192 pixels on the long side from original media. An image
 sequence also reads its first file to open the source. Later previews reuse the 8 × 6 measurements
-for this grant when rendering the selected clip at the requested frame.
+for this grant when rendering the selected clip at the requested frame. FilmCraft checks source
+file sizes and modification times again before showing a cached result and inside Apply. If the
+media changes during review, reopen the package on the new media.
 
 Click or drag across the Pulse strip, or use the **Review sequence frame** slider. The cursor reads
 the proposed setting and measured brightness for that sequence frame. The upper line shows measured
@@ -257,7 +259,9 @@ all-duplicate proposal creates no undo step. Camera picks, audio and clip timing
 interaction with the desktop dialog.
 
 To lower a separate background clip during microphone activity, select it alongside the multicamera
-picture before opening Dialogue. Select exactly one online, enabled, normal-speed audio clip on an
+picture before opening Dialogue. Turn off linked selection if clicking the picture also selects its
+original audio. With the control protocol use `timeline.select` with `linked: false` and the two clip
+IDs. Select exactly one online, enabled, normal-speed audio clip on an
 unlocked and unmuted track. Its native Volume level must be active and static, and the clip needs
 overlap with the complete microphone analysis windows. Review the track, clip and overlapping time
 range while Dialogue is Off. Choose **Allow Volume keyframes** to give FilmCraft permission to propose
