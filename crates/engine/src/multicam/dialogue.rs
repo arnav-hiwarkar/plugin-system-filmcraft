@@ -184,7 +184,7 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV3).map_err(|e| refuse(&e))?;
+    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV4).map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
 

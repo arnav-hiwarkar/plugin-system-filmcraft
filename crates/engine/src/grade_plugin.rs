@@ -113,7 +113,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV4)?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV5)?;
         let pulse = if matches!(offer.settings, Settings::Pulse { .. }) { Some(pulse::plan(&s.project, self)?.range(self.time)) } else { None };
         Ok(Consent { target: self.clone(), offer, pulse })
     }
