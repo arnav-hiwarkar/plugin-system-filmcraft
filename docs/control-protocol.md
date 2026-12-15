@@ -408,3 +408,9 @@ constant tracks as single controls. One Undo removes the effect.
 ### Named plugin variations
 
 With Panel enabled, use **Adjust detection… → Use** beside a variation. Check the new values before **Recalculate and reset cameras**. Recalculation replaces manual choices using the existing microphone measurements. **Keep existing shots** discards the proposed changes. In the grade dialog, Duet's **Variations** change the package controls as a group. Preview again before Apply.
+
+### Color and shot measurements in Pulse
+
+Select a normal-speed Rec.709 clip of 3–360 whole frames under the playhead. Open **Clip → Color Grade Plugin…** and choose **Cast**, **Rangefinder** or **Refrain**. Review the measurement permission and enable for this clip. Hover the proposed grading tracks to see the frame number, mean linear RGB, shares of dark and bright cells, tonal range and position within the shot. Changing the mix reuses the same readings for this grant. Check frames on both sides of a cut before applying. Cancel discards the proposal. Apply adds a single editable Color Grading effect in one undo step.
+
+Only programs declaring these measurements request the additional analysis. The kit computes the statistics during the same pass over the scaled picture. No audio, full frames or media handles enter the program.

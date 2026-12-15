@@ -60,7 +60,7 @@ pub(super) fn plan(project: &Project, target: &Target) -> Result<Plan, String> {
     Ok(Plan { first: rate.frame_at(item.start), count: count as usize, rate, scale })
 }
 
-pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Cancellation) -> Result<Vec<Reading>, String> {
+pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Cancellation, signals: bool) -> Result<Vec<Reading>, String> {
     let plan = plan(&provider.project, target)?;
     let mut frames = Vec::with_capacity(plan.count);
     for i in 0..plan.count {
@@ -74,7 +74,8 @@ pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Canc
         let opts = filmcraft_render::RenderOptions { scale: plan.scale, working_output: true, effects: false, ..Default::default() };
         let picture = filmcraft_render::render_clip(&provider.project, target.sequence, target.clip, time, opts, provider)
             .ok_or("A frame could not be read. No exposure keys were prepared.")?;
-        frames.push(Reading::measure(picture.w, picture.h, &picture.px)?);
+        let reading = if signals { Reading::measure_signals(picture.w, picture.h, &picture.px)? } else { Reading::measure(picture.w, picture.h, &picture.px)? };
+        frames.push(reading);
     }
     if provider.pool.last_change() != target.media || !provider.offline_used().is_empty() {
         return Err("Media changed or is offline. Reopen and review again.".into());

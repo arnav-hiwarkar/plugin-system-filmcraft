@@ -113,7 +113,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV1)?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV2)?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
         }
@@ -196,6 +196,7 @@ impl Enabled {
             _ => return Err("Choose a Grade or Pulse package.".into()),
         };
         let metered = self.metered.clone();
+        let signals = self.offer.required.frame_signals;
         let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
@@ -212,7 +213,7 @@ impl Enabled {
                     Settings::Grade { .. } => Proposal::Table(program.grade()?.cube().into()),
                     Settings::Pulse { radius, max_stops, cut, .. } => {
                         if metered.get().is_none() {
-                            let readings = pulse::measure(&provider, &target, &cancelled)?;
+                            let readings = pulse::measure(&provider, &target, &cancelled, signals)?;
                             let _ = metered.set(readings);
                         }
                         let readings = metered.get().ok_or("Meter the clip again.")?;

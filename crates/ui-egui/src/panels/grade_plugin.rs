@@ -144,6 +144,9 @@ impl GradeDialog {
                 }
                 if let Settings::Pulse { radius, max_stops, .. } = consent.offer.settings {
                     ui.label(format!("{} ±{} · {} ±{:.2} EV", tl!("Window in frames"), radius, tl!("Exposure limit"), max_stops));
+                    if consent.offer.required.frame_signals {
+                        ui.label(tl!("Hover a track to inspect color, tonal range and progress within each shot."));
+                    }
                     if consent.offer.required.outputs {
                         ui.label(tl!("Review the seven grading tracks before applying. Constant settings stay editable without extra keys."));
                     } else {
@@ -286,9 +289,14 @@ fn track_graph(ui: &mut egui::Ui, curve: &Curve, selected: &mut Channel) {
         ui.painter().vline(rect.left() + step * i as f32, rect.y_range(), (1.0, ink));
     }
     if let Some(at) = hover.hover_pos() {
-        let i = ((at.x - rect.left()) / step.max(0.001)) as usize;
+        let i = (((at.x - rect.left()) / step.max(0.001)) as usize).min(values.len().saturating_sub(1));
         if let Some(value) = values.get(i) {
-            hover.on_hover_text(format!("{} {} · {} {:.3}{unit}", tl!("Frame"), i + 1, crate::i18n::t(channel.label()), value));
+            let mut note = format!("{} {} · {} {:.3}{unit}", tl!("Frame"), i + 1, crate::i18n::t(channel.label()), value);
+            if let Some(meter) = curve.meter_summary(i) {
+                note.push('\n');
+                note.push_str(&meter);
+            }
+            hover.on_hover_text(note);
         }
     }
 }
