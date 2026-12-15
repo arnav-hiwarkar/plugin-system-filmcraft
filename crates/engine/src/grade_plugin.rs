@@ -105,9 +105,10 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s
-            .plugin_review
-            .offer_one_of(&[Reference::Grade, Reference::Pulse], Capabilities { field_v1: true, field_v2: true, sliders: true, ..Default::default() })?;
+        let offer = s.plugin_review.offer_one_of(
+            &[Reference::Grade, Reference::Pulse],
+            Capabilities { field_v1: true, field_v2: true, sliders: true, colors: true, ..Default::default() },
+        )?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
         }
@@ -171,6 +172,10 @@ impl Enabled {
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.target.check(s).inspect_err(|_| self.grant.cancel())?;
         self.grant.check(&s.plugin_review, &self.target).map(drop)
+    }
+
+    pub fn package(&self) -> &Offer {
+        &self.offer
     }
 
     pub fn controls(&self) -> &[Control] {

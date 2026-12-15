@@ -69,6 +69,14 @@ impl GradeDialog {
                 }
             } else {
                 let mut dirty = ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).changed();
+                dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
+                    ui.horizontal(|ui| {
+                        let changed = ui.color_edit_button_srgb(rgb).changed();
+                        ui.label(label);
+                        changed
+                    })
+                    .inner
+                });
                 for (control, value) in enabled.controls().iter().zip(&mut self.values) {
                     dirty |= ui.add(egui::Slider::new(value, control.min..=control.max).text(control.label.as_str())).changed();
                 }
@@ -192,7 +200,7 @@ impl GradeDialog {
                     _ => return Err("Choose a Grade or Pulse package.".into()),
                 };
                 let enabled = consent.enable(&app.session)?;
-                self.values = enabled.controls().iter().map(|c| c.default).collect();
+                self.values = enabled.package().defaults();
                 self.strength = strength;
                 self.enabled = Some(enabled);
                 self.action = Some(Action::Preview);
