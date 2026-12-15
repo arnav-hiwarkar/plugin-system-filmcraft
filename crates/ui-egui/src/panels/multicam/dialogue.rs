@@ -182,6 +182,10 @@ impl Drop for Owner {
 
 impl FormOwner for Owner {
     fn action(&mut self, app: &mut FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> ActionDone {
+        if app.synthetic_pass {
+            form.set_notes(vec![tl!("Review and enable Dialogue yourself in this window.").into()]);
+            return ActionDone::Stay;
+        }
         if self.pick.is_some() || !self.stage.lock().unwrap_or_else(|e| e.into_inner()).can_import() {
             return ActionDone::Stay;
         }
@@ -286,6 +290,9 @@ impl FormOwner for Owner {
     }
 
     fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
+        if app.synthetic_pass {
+            return Accepted::Refused(tl!("Apply the reviewed shots yourself in this window.").into());
+        }
         let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
         let Stage::Ready(preview) = &mut *stage else { return Accepted::Refused(tl!("No current Dialogue preview to apply.").into()) };
         let angles: Option<Vec<u32>> =

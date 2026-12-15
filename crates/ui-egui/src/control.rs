@@ -632,6 +632,14 @@ fn framework_method(ctx: &egui::Context, method: &str, p: &Value) -> Option<Repl
     if let Some(result) = craft::automation::access::access_method(method, p, &host, ViewportId::ROOT) {
         return Some(Reply::from_result(result));
     }
+    if matches!(method, "ui.dialog.set" | "ui.dialog.confirm")
+        && crate::panels::dialogs::host(ctx).with(|dialogs| {
+            craft::automation::dialogs::dialog_id(dialogs, p)
+                .is_ok_and(|id| dialogs.open_dialogs().iter().any(|dialog| dialog.id == id && dialog.key.as_deref() == Some("dialogue")))
+        })
+    {
+        return Some(err("Review and apply Dialogue in the editor window."));
+    }
     if let Some(result) = crate::panels::dialogs::host(ctx).with(|dialogs| craft::automation::dialogs::dialog_method(dialogs, ctx, method, p)) {
         return Some(Reply::from_result(result));
     }
