@@ -367,7 +367,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         match a {
             Action::New => {
                 let keep = (app.ui.tts.language.clone(), app.ui.tts.voice.clone(), app.ui.tts.pitch, app.ui.tts.pace);
-                app.session.state.selection.clear();
+                app.session.replace_timeline_selection(Vec::new());
                 let dl = app.ui.tts.download_job;
                 app.ui.tts = TtsDraft { language: keep.0, voice: keep.1, pitch: keep.2, pace: keep.3, download_job: dl, ..Default::default() };
             }

@@ -627,6 +627,7 @@ pub enum Event {
 pub struct Session {
     plugin_review: craft_plugin_review::Review,
     plugin_selection: Arc<()>,
+    plugin_frame_epoch: u64,
     pub project: Arc<Project>,
     /// Runtime identity of the opened project, stable across edits/undo and renewed on replacement.
     pub project_instance: Arc<()>,
@@ -839,6 +840,7 @@ impl Session {
         Self {
             plugin_review: Default::default(),
             plugin_selection: Arc::new(()),
+            plugin_frame_epoch: 0,
             project: Arc::new(Project::new("Untitled")),
             project_instance: Arc::new(()),
             history: History { limit: 200, ..Default::default() },
@@ -1166,7 +1168,7 @@ impl Session {
         if let Some((sequence, clips)) = observed
             && (sequence != self.state.active_sequence || clips != self.state.selection)
         {
-            self.plugin_selection = Arc::new(());
+            self.advance_plugin_selection();
         }
         self.exec_depth -= 1;
         if outermost {
@@ -1285,7 +1287,11 @@ impl Session {
             }
         }
         if !open.is_empty() {
-            self.state.active_sequence = view.active_sequence.filter(|id| open.contains(id)).or(open.first().copied());
+            let active = view.active_sequence.filter(|id| open.contains(id)).or(open.first().copied());
+            if active != self.state.active_sequence {
+                self.advance_plugin_selection();
+            }
+            self.state.active_sequence = active;
             self.state.open_sequences = open;
         }
         self.state.timeline_views =
@@ -1293,7 +1299,7 @@ impl Session {
         for (id, t) in view.playheads {
             if let Some(seq) = self.project.sequence(id) {
                 let t = t.clamp(Tick::ZERO, filmcraft_project::ProjectView::MAX_PLAYHEAD);
-                self.state.playheads.insert(id, seq.settings.frame_rate.snap(t));
+                self.set_sequence_time(id, seq.settings.frame_rate.snap(t));
             }
         }
     }
@@ -1726,10 +1732,30 @@ impl Session {
         self.state.active_sequence.and_then(|s| self.state.playheads.get(&s).copied()).unwrap_or_default()
     }
 
+    fn advance_plugin_selection(&mut self) {
+        if Arc::strong_count(&self.plugin_selection) > 1 {
+            self.plugin_selection = Arc::new(());
+        }
+    }
+
+    pub fn replace_timeline_selection(&mut self, clips: Vec<ClipId>) {
+        if self.state.selection != clips {
+            self.advance_plugin_selection();
+            self.state.selection = clips;
+        }
+    }
+
+    fn set_sequence_time(&mut self, sequence: ItemId, time: Tick) {
+        let previous = self.state.playheads.insert(sequence, time).unwrap_or(Tick::ZERO);
+        if self.state.active_sequence == Some(sequence) && time != previous {
+            self.plugin_frame_epoch = self.plugin_frame_epoch.wrapping_add(1);
+        }
+    }
+
     pub fn set_playhead(&mut self, t: Tick) {
         if let Some(s) = self.state.active_sequence {
             let rate = self.active_sequence().map(|s| s.settings.frame_rate).unwrap_or_default();
-            self.state.playheads.insert(s, rate.snap(t.max(Tick::ZERO)));
+            self.set_sequence_time(s, rate.snap(t.max(Tick::ZERO)));
             if self.state.selection_follows_playhead {
                 sequence_tools::select_under_playhead(self);
             }

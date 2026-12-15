@@ -19,6 +19,8 @@ const STALE: &str = "The clip, playhead, project or media changed. Reopen Color 
 pub struct Target {
     project: Arc<()>,
     selection: Arc<()>,
+    frame_epoch: u64,
+    clips: Vec<ClipId>,
     revision: u64,
     media: u64,
     sequence: ItemId,
@@ -32,6 +34,8 @@ impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.project, &other.project)
             && Arc::ptr_eq(&self.selection, &other.selection)
+            && self.frame_epoch == other.frame_epoch
+            && self.clips == other.clips
             && self.revision == other.revision
             && self.media == other.media
             && self.sequence == other.sequence
@@ -63,6 +67,8 @@ impl Target {
         Ok(Self {
             project: s.project_instance.clone(),
             selection: s.plugin_selection.clone(),
+            frame_epoch: s.plugin_frame_epoch,
+            clips: s.state.selection.clone(),
             revision: s.revision,
             media: s.media.last_change(),
             sequence,
@@ -79,7 +85,8 @@ impl Target {
             || !Arc::ptr_eq(&self.project, &s.project_instance)
             || !Arc::ptr_eq(&self.selection, &s.plugin_selection)
             || s.state.active_sequence != Some(self.sequence)
-            || !s.state.selection.contains(&self.clip)
+            || self.frame_epoch != s.plugin_frame_epoch
+            || self.clips != s.state.selection
             || s.sequence_rate().snap(s.playhead()) != self.time
             || s.mcrec.active()
             || s.trim_play.active()
