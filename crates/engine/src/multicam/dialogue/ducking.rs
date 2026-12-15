@@ -126,7 +126,7 @@ impl Preview {
 
     pub fn review_ducking(&mut self, s: &Session, tuning: DuckingTuning) -> Result<()> {
         self.clear_ducking_review();
-        let audio = self.checked_audio(s)?;
+        let audio = self.checked_audio(s)?.clone();
         if !(-90.0..=-6.0).contains(&tuning.floor_db) || !(1.0..=24.0).contains(&tuning.reduction_db) {
             return Err(refuse("Choose a threshold from -90 to -6 dBFS and a reduction from 1 to 24 dB."));
         }
@@ -147,16 +147,20 @@ impl Preview {
                 })
                 .collect()
         } else {
-            let mut envelope = Vec::new();
-            for [left, right] in self.tracks.levels() {
-                if cancel.is_cancelled() {
-                    return Err(refuse("Analysis cancelled."));
+            if self.ducking_envelope.is_none() {
+                let mut envelope = Vec::with_capacity(self.target.measured_samples() / WINDOW);
+                for [left, right] in self.tracks.levels() {
+                    if cancel.is_cancelled() {
+                        return Err(refuse("Analysis cancelled."));
+                    }
+                    envelope.push(20.0 * left.max(right).max(1e-6).log10());
                 }
-                envelope.push(20.0 * left.max(right).max(1e-6).log10());
+                self.ducking_envelope = Some(envelope);
             }
             let offset = (audio.start - self.target.start).seconds();
             let duration = (audio.end - audio.start).seconds();
-            let regions: Vec<_> = activity(&envelope, WINDOW_SECONDS, tuning.floor_db, (WINDOW_SECONDS * 2.0).next_down(), 0.0)
+            let envelope = self.ducking_envelope.as_deref().ok_or_else(stale)?;
+            let regions: Vec<_> = activity(envelope, WINDOW_SECONDS, tuning.floor_db, (WINDOW_SECONDS * 2.0).next_down(), 0.0)
                 .into_iter()
                 .map(|(first, last)| ((first - offset).max(FADE_SECONDS), (last - offset).min(duration - FADE_SECONDS)))
                 .filter(|(first, last)| last - first >= f64::from(WINDOW_SECONDS.next_down()))

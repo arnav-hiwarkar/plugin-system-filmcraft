@@ -9,7 +9,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use filmcraft_engine::PluginReviewStatus;
-use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Control, ControlKind, Preview, PreviewTask, Target, Tuning};
+use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Control, ControlKind, Preview, PreviewTask, Retuned, Target, Tuning};
 use filmcraft_time::{Tick, format_timecode_frames};
 use serde_json::Value;
 
@@ -31,6 +31,7 @@ enum Stage {
 enum Review {
     Shots,
     Detection,
+    Recalculating,
     Regions { page: usize },
     Ducking { page: usize },
 }
@@ -47,6 +48,7 @@ struct Owner {
     stage: Arc<Mutex<Stage>>,
     pick: Option<Receiver<Picked>>,
     task: Option<PreviewTask<Preview>>,
+    retune: Option<PreviewTask<Retuned>>,
     cancel: Option<Cancellation>,
     progress: Arc<AtomicUsize>,
     shown: usize,
@@ -115,6 +117,10 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
                 tune_rows(&mut rows, preview);
                 (tl!("Apply Camera Cuts"), false)
             }
+            Stage::Ready { review: Review::Recalculating, .. } => {
+                rows.push(Param::read_only_text("recalculating", "", "").hide_caption().action("keep", tl!("Keep existing shots")));
+                (tl!("Apply Camera Cuts"), false)
+            }
             Stage::Ready { preview, review: Review::Regions { page } } => {
                 let can_apply = regions::show(&mut rows, preview, fields, *page, &region_time);
                 (tl!("Add Region Markers"), can_apply)
@@ -131,7 +137,8 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             .shaped(command_forms::width(command_forms::MENU_DIALOG))
     });
     form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
-    let owner = Owner { ctx: ctx.clone(), target, stage, pick: None, task: None, cancel: None, progress: Arc::new(AtomicUsize::new(0)), shown: 0 };
+    let owner =
+        Owner { ctx: ctx.clone(), target, stage, pick: None, task: None, retune: None, cancel: None, progress: Arc::new(AtomicUsize::new(0)), shown: 0 };
     command_forms::open(app, ctx, form, Box::new(owner))
 }
 
@@ -304,7 +311,7 @@ impl Owner {
         Ok(())
     }
 
-    fn tune(&self, app: &FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> Result<String, String> {
+    fn tune(&mut self, app: &FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> Result<String, String> {
         let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
         let Stage::Ready { preview, review } = &mut *stage else {
             return Err(tl!("Analyze microphones before adjusting detection.").into());
@@ -346,10 +353,12 @@ impl Owner {
                 if next.confirm_windows > next.hold_windows {
                     return Err(tl!("Confirmation must fit within the minimum shot.").into());
                 }
-                preview.retune(&app.session, next).map_err(|e| e.to_string())?;
-                set_shots(form, preview);
+                let wake = self.ctx.clone();
+                self.retune = Some(preview.preview_retune(&app.session, next, move || wake.request_repaint())?);
+                *review = Review::Recalculating;
+                return Ok(tl!("Recalculating shots from the measured microphone levels…").into());
             }
-            "keep" if *review == Review::Detection => {}
+            "keep" if matches!(*review, Review::Detection | Review::Recalculating) => self.retune = None,
             _ => return Err(tl!("Choose an action for the current Dialogue stage.").into()),
         }
         *review = Review::Shots;
@@ -402,6 +411,7 @@ impl Owner {
         }
         self.pick = None;
         self.task = None;
+        self.retune = None;
         *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Ended;
     }
 }
@@ -563,6 +573,32 @@ impl FormOwner for Owner {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if self.retune.is_some() {
+            while let Some(id) = form.take_action() {
+                if self.action(app, form, &id) == ActionDone::Close {
+                    return ActionDone::Close;
+                }
+            }
+            let Some(result) = self.retune.as_ref().and_then(PreviewTask::poll) else { return ActionDone::Stay };
+            self.retune = None;
+            let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+            if let Stage::Ready { preview, review: review @ Review::Recalculating } = &mut *stage {
+                let note = match result.and_then(|result| preview.accept_retune(&app.session, result).map_err(|e| e.to_string())) {
+                    Ok(()) => {
+                        set_shots(form, preview);
+                        *review = Review::Shots;
+                        ready_note(preview)
+                    }
+                    Err(e) => {
+                        *review = Review::Detection;
+                        e
+                    }
+                };
+                announce(ctx, note.clone(), Politeness::Polite);
+                form.set_notes(vec![note.into()]);
+            }
+            return ActionDone::Stay;
+        }
         let Some(task) = self.task.as_ref() else { return ActionDone::Stay };
         let Some(outcome) = task.poll() else {
             let n = self.progress.load(Ordering::Relaxed);
@@ -609,7 +645,7 @@ impl FormOwner for Owner {
                 let Some(tuning) = regions::tuning(&result.fields) else { return Accepted::Refused(tl!("Check the three region settings.").into()) };
                 preview.apply_region_markers(&mut app.session, tuning).map(|n| tlf!("Added {n} Dialogue region markers.", n))
             }
-            Review::Detection => return Accepted::Refused(tl!("Finish adjusting detection before applying edits.").into()),
+            Review::Detection | Review::Recalculating => return Accepted::Refused(tl!("Finish adjusting detection before applying edits.").into()),
             Review::Ducking { .. } => {
                 let Some(tuning) = ducking::tuning(&result.fields) else { return Accepted::Refused(tl!("Check the ducking settings.").into()) };
                 preview.apply_ducking(&mut app.session, tuning).map(|n| tlf!("Added {n} Volume keyframes to the selected audio clip.", n))

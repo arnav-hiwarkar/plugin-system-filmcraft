@@ -2,13 +2,15 @@ mod ducking;
 mod regions;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
 use craft_plugin_review::{Adapter, Grant, Offer, Settings, Status, VariationChoice, recipe::Field, reference::Reference};
 pub use craft_plugin_review::{Cancellation, Control, ControlKind, PreviewTask};
 use ducking::AudioTarget;
 pub use ducking::{DuckingKey, DuckingReview, DuckingTuning};
+use filmcraft_frame::AudioBuffer;
+use filmcraft_media::SharedSource;
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
@@ -106,16 +108,18 @@ pub struct Preview {
     cameras: [String; 2],
     shots: Vec<Shot>,
     rate: FrameRate,
-    tracks: dialogue::Tracks,
+    tracks: Arc<dialogue::Tracks>,
     regions: Option<RegionReview>,
     audio: Option<AudioTarget>,
     ducking: Option<DuckingReview>,
+    ducking_envelope: Option<Vec<f32>>,
     automation: Option<dialogue::Automation>,
-    votes: dialogue::Votes,
+    votes: Arc<dialogue::Votes>,
     region_defaults: RegionTuning,
     controls: Vec<Control>,
     variations: Vec<VariationChoice>,
     tuning: Tuning,
+    retune_request: Option<Arc<()>>,
 }
 
 pub struct Consent {
@@ -371,25 +375,73 @@ pub struct Analysis {
     source_start: Tick,
 }
 
+struct Microphone<'a> {
+    item: &'a TrackItem,
+    source: SharedSource,
+    first: i64,
+}
+
+impl<'a> Microphone<'a> {
+    fn open(item: &'a TrackItem, provider: &PoolProvider, source_start: Tick) -> Result<Self> {
+        let source = provider
+            .source(item.item)
+            .filter(|src| !src.is_offline_slate() && src.info().has_video() && src.info().has_audio())
+            .ok_or_else(|| refuse("Relink both cameras with readable picture and sound."))?;
+        let channels = source.info().audio_streams.get(item.audio_stream).map_or(0, |stream| stream.channels);
+        if channels == 0
+            || (item.source_channels.is_empty() && channels > 2)
+            || item.source_channels.len() > 2
+            || item.source_channels.iter().any(|&c| u32::from(c) >= channels)
+        {
+            return Err(refuse("Choose a mono or stereo microphone feed for each camera in Audio Channels."));
+        }
+        Ok(Self { item, source, first: item.source_time_at(source_start).to_units_floor(SR) })
+    }
+
+    fn same_input(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source) && self.item.audio_stream == other.item.audio_stream && self.first == other.first
+    }
+
+    fn read(&self, offset: usize, count: usize) -> Result<AudioBuffer> {
+        let buf = self.source.audio_stream(self.item.audio_stream, self.first + offset as i64, count, ANALYSIS_RATE).map_err(|e| match e {
+            filmcraft_media::MediaError::Cancelled => refuse("Analysis cancelled."),
+            _ => refuse(&format!("Cannot read {}: {e}", self.item.name)),
+        })?;
+        if buf.channels.is_empty() || buf.sample_rate != ANALYSIS_RATE {
+            return Err(refuse("No 48 kHz microphone signal available."));
+        }
+        Ok(buf)
+    }
+}
+
+fn levels(buf: &AudioBuffer, (left, right): (usize, usize), count: usize) -> Result<dialogue::Levels> {
+    dialogue::Levels::read([&buf.channels[left], &buf.channels[right]], count)
+        .map_err(|_| refuse("The microphone block ended early or contains invalid samples."))
+}
+
 impl Analysis {
     pub fn cancellation(&self) -> Cancellation {
         self.grant.cancellation()
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let cancel = self.grant.cancellation();
+        let cancel = self.cancellation();
         self.run_with(cancel, keep_reading)
     }
 
-    pub fn run_interruptible(self, stop: Arc<std::sync::atomic::AtomicBool>, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
+    pub fn run_interruptible(self, stop: Arc<AtomicBool>, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
         let cancel = self.grant.cancellation().for_request(stop.clone()).map_err(|e| refuse(&e))?;
         filmcraft_media::cancel::with_cancel(&stop, || self.run_with(cancel, keep_reading))
     }
 
     fn run_with(self, cancel: Cancellation, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
         let Self { audio, field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
-        if cancel.is_cancelled() || !keep_reading(0) {
+        let stop = || cancel.is_cancelled() || filmcraft_media::cancel::cancelled();
+        if stop() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
+        }
+        if provider.pool.last_change() != target.media_revision {
+            return Err(stale());
         }
         let q = provider.project.sequence(target.sequence).ok_or(EngineError::NoSequence)?;
         // Only complete lab windows vote. The last angle holds through the fractional tail.
@@ -398,52 +450,37 @@ impl Analysis {
         if count / WINDOW < tuning.hold_windows {
             return Err(refuse("The overlap is shorter than the minimum shot length in this package."));
         }
-        let mut sources = Vec::new();
-        for mic in &microphones {
-            if cancel.is_cancelled() {
-                return Err(refuse("Analysis cancelled."));
-            }
-            let src = provider
-                .source(mic.item)
-                .filter(|src| !src.is_offline_slate() && src.info().has_video() && src.info().has_audio())
-                .ok_or_else(|| refuse("Relink both cameras with readable picture and sound."))?;
-            let channels = src.info().audio_streams.get(mic.audio_stream).map_or(0, |stream| stream.channels);
-            if channels == 0
-                || (mic.source_channels.is_empty() && channels > 2)
-                || mic.source_channels.len() > 2
-                || mic.source_channels.iter().any(|&c| u32::from(c) >= channels)
-            {
-                return Err(refuse("Choose a mono or stereo microphone feed for each camera in Audio Channels."));
-            }
-            sources.push(src);
+        let left = Microphone::open(&microphones[0], &provider, source_start)?;
+        if stop() {
+            return Err(refuse("Analysis cancelled."));
         }
+        let right = Microphone::open(&microphones[1], &provider, source_start)?;
+        let shared = left.same_input(&right);
         for offset in (0..count).step_by(ANALYSIS_RATE as usize) {
-            if cancel.is_cancelled() || !keep_reading(100 * offset / count) {
+            if stop() || !keep_reading(100 * offset / count) {
                 return Err(refuse("Analysis cancelled."));
             }
             if provider.pool.last_change() != target.media_revision {
                 return Err(stale());
             }
             let n = (count - offset).min(ANALYSIS_RATE as usize);
-            let mut signals = [dialogue::Levels::default(), dialogue::Levels::default()];
-            for ((mic, src), signal) in microphones.iter().zip(&sources).zip(&mut signals) {
-                if cancel.is_cancelled() {
-                    return Err(refuse("Analysis cancelled."));
-                }
-                let first = mic.source_time_at(source_start).to_units_floor(SR);
-                let buf = src
-                    .audio_stream(mic.audio_stream, first + offset as i64, n, ANALYSIS_RATE)
-                    .map_err(|e| refuse(&format!("Cannot read {}: {e}", mic.name)))?;
-                if buf.channels.is_empty() || buf.sample_rate != ANALYSIS_RATE {
-                    return Err(refuse("No 48 kHz microphone signal available."));
-                }
-                let (l, r) = audio::source_pair(mic, buf.channels.len());
-                *signal = dialogue::Levels::read([&buf.channels[l], &buf.channels[r]], n)
-                    .map_err(|_| refuse("The microphone block ended early or contains invalid samples."))?;
+            let buf = left.read(offset, n)?;
+            let pair = audio::source_pair(left.item, buf.channels.len());
+            let a = levels(&buf, pair, n)?;
+            if stop() {
+                return Err(refuse("Analysis cancelled."));
             }
-            tracks.append(signals).map_err(refuse)?;
+            let b = if shared {
+                let other = audio::source_pair(right.item, buf.channels.len());
+                if pair == other { a } else { levels(&buf, other, n)? }
+            } else {
+                drop(buf);
+                let buf = right.read(offset, n)?;
+                levels(&buf, audio::source_pair(right.item, buf.channels.len()), n)?
+            };
+            tracks.append([a, b]).map_err(refuse)?;
         }
-        if cancel.is_cancelled() || !keep_reading(100) {
+        if stop() || !keep_reading(100) {
             return Err(refuse("Analysis cancelled."));
         }
         if !provider.offline_used().is_empty() || provider.pool.last_change() != target.media_revision {
@@ -451,22 +488,30 @@ impl Analysis {
         }
         let rate = q.settings.frame_rate;
         let (shots, automation, votes) = propose(&tracks, &target, rate, &tuning, field.as_ref(), audio.is_some(), &cancel)?;
+        if stop() {
+            return Err(refuse("Analysis cancelled."));
+        }
+        if provider.pool.last_change() != target.media_revision {
+            return Err(stale());
+        }
         Ok(Preview {
             grant: Some(grant),
             target,
             cameras,
             shots,
             rate,
-            tracks,
+            tracks: Arc::new(tracks),
             regions: None,
             audio,
             ducking: None,
+            ducking_envelope: None,
             automation,
-            votes,
+            votes: Arc::new(votes),
             region_defaults,
             controls,
             variations,
             tuning,
+            retune_request: None,
         })
     }
 }
@@ -481,7 +526,9 @@ fn propose(
     cancel: &Cancellation,
 ) -> Result<(Vec<Shot>, Option<dialogue::Automation>, dialogue::Votes)> {
     let (dialogue::Analysis { cuts: video, automation }, votes) = tracks
-        .analyze_for_review(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, capture_volume, || cancel.is_cancelled())
+        .analyze_for_review(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, capture_volume, || {
+            cancel.is_cancelled() || filmcraft_media::cancel::cancelled()
+        })
         .map_err(refuse)?;
     Ok((snap_shots(target, rate, tuning, video)?, automation, votes))
 }
@@ -518,6 +565,51 @@ fn snap_shots(target: &Target, rate: FrameRate, tuning: &Tuning, video: Vec<dial
     Ok(shots)
 }
 
+enum RetuneInput {
+    Votes(Arc<dialogue::Votes>),
+    Package { tracks: Arc<dialogue::Tracks>, field: Option<Field>, capture_volume: bool },
+}
+
+struct Retune {
+    request: Arc<()>,
+    input: RetuneInput,
+    cancel: Cancellation,
+    target: Target,
+    rate: FrameRate,
+    tuning: Tuning,
+}
+
+pub struct Retuned {
+    request: Arc<()>,
+    shots: Vec<Shot>,
+    tuning: Tuning,
+    package: Option<(Option<dialogue::Automation>, Arc<dialogue::Votes>)>,
+}
+
+impl Retune {
+    fn run(self, stop: Option<Arc<AtomicBool>>) -> Result<Retuned> {
+        let Self { request, input, cancel, target, rate, tuning } = self;
+        let cancel = match stop {
+            Some(stop) => cancel.for_request(stop).map_err(|e| refuse(&e))?,
+            None => cancel,
+        };
+        let (shots, package) = match input {
+            RetuneInput::Votes(votes) => {
+                let video = votes.retune(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, || cancel.is_cancelled()).map_err(refuse)?;
+                (snap_shots(&target, rate, &tuning, video)?, None)
+            }
+            RetuneInput::Package { tracks, field, capture_volume } => {
+                let (shots, automation, votes) = propose(&tracks, &target, rate, &tuning, field.as_ref(), capture_volume, &cancel)?;
+                (shots, Some((automation, Arc::new(votes))))
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(refuse("Analysis cancelled."));
+        }
+        Ok(Retuned { request, shots, tuning, package })
+    }
+}
+
 impl Preview {
     pub fn region_defaults(&self) -> RegionTuning {
         self.region_defaults
@@ -536,25 +628,44 @@ impl Preview {
     }
 
     pub fn retune(&mut self, s: &Session, next: Tuning) -> Result<()> {
+        let result = self.prepare_retune(s, next)?.run(None)?;
+        self.accept_retune(s, result)
+    }
+
+    pub fn preview_retune(&mut self, s: &Session, next: Tuning, wake: impl FnOnce() + Send + 'static) -> std::result::Result<PreviewTask<Retuned>, String> {
+        let work = self.prepare_retune(s, next).map_err(|e| e.to_string())?;
+        PreviewTask::start_interruptible(move |stop| work.run(Some(stop)).map_err(|e| e.to_string()), wake)
+    }
+
+    fn prepare_retune(&mut self, s: &Session, next: Tuning) -> Result<Retune> {
+        self.retune_request = None;
         self.check(s)?;
         let grant = self.grant.as_ref().ok_or_else(stale)?;
-        let cancel = grant.cancellation();
         let unchanged = self.tuning.custom.iter().map(|v| v.to_bits()).eq(next.custom.iter().map(|v| v.to_bits()));
-        if unchanged {
-            let video = self.votes.retune(next.hold_windows, next.confirm_windows, next.margin_db, || cancel.is_cancelled()).map_err(refuse)?;
-            let shots = snap_shots(&self.target, self.rate, &next, video)?;
-            self.check(s)?;
-            self.shots = shots;
+        let input = if unchanged {
+            RetuneInput::Votes(self.votes.clone())
         } else {
             let field = grant.field_with(&s.plugin_review, &self.target, &next.custom).map_err(|e| refuse(&e))?;
-            let (shots, automation, votes) = propose(&self.tracks, &self.target, self.rate, &next, field.as_ref(), self.audio.is_some(), &cancel)?;
-            self.check(s)?;
-            self.shots = shots;
+            RetuneInput::Package { tracks: self.tracks.clone(), field, capture_volume: self.audio.is_some() }
+        };
+        let request = Arc::new(());
+        self.retune_request = Some(request.clone());
+        Ok(Retune { request, input, cancel: grant.cancellation(), target: self.target.clone(), rate: self.rate, tuning: next })
+    }
+
+    pub fn accept_retune(&mut self, s: &Session, result: Retuned) -> Result<()> {
+        self.check(s)?;
+        if !self.retune_request.as_ref().is_some_and(|request| Arc::ptr_eq(request, &result.request)) {
+            return Err(refuse("Recalculate with the current detection settings."));
+        }
+        self.retune_request = None;
+        self.shots = result.shots;
+        if let Some((automation, votes)) = result.package {
             self.automation = automation;
             self.votes = votes;
         }
         self.ducking = None;
-        self.tuning = next;
+        self.tuning = result.tuning;
         Ok(())
     }
 
