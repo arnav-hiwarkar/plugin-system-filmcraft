@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
+use craft_plugin_review::{Adapter, Grant, Offer, Settings, Status, VariationChoice, recipe::Field, reference::Reference};
 pub use craft_plugin_review::{Cancellation, Control, PreviewTask};
-use craft_plugin_review::{Capabilities, Grant, Offer, Settings, Status, VariationChoice, recipe::Field, reference::Reference};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
@@ -168,10 +168,7 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer = s
-        .plugin_review
-        .offer_with(Reference::Dialogue, Capabilities { field_v1: true, field_v2: true, field_v3: true, variations: true, sliders: true, ..Default::default() })
-        .map_err(|e| refuse(&e))?;
+    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV1).map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
 

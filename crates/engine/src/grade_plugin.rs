@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use craft_plugin_review::{Capabilities, Grant, Offer, reference::Reference};
+use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
 use filmcraft_color::WorkingSpace;
 use filmcraft_project::{ClipId, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
@@ -113,20 +113,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_one_of(
-            &[Reference::Grade, Reference::Pulse],
-            Capabilities {
-                field_v1: true,
-                field_v2: true,
-                field_v3: true,
-                variations: true,
-                outputs: true,
-                sliders: true,
-                colors: true,
-                lut: true,
-                ..Default::default()
-            },
-        )?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV1)?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
         }
