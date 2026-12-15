@@ -272,7 +272,8 @@ impl Analysis {
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
         let Self { field, grant, settings, provider, target, cameras, microphones, source_start } = self;
-        if !keep_reading(0) {
+        let cancel = grant.cancellation();
+        if cancel.is_cancelled() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
         }
         let q = provider.project.sequence(target.sequence).ok_or(EngineError::NoSequence)?;
@@ -284,9 +285,11 @@ impl Analysis {
         let mut detector = dialogue::Detector::configured(count, hold_windows, confirm_windows, margin_db)
             .map_err(|_| refuse("The overlap or the package's detector settings are out of range."))?;
         let mut weights = field.as_ref().map(dialogue::Weights::prepare).transpose().map_err(refuse)?;
-        let cancel = grant.cancellation();
         let mut sources = Vec::new();
         for mic in &microphones {
+            if cancel.is_cancelled() {
+                return Err(refuse("Analysis cancelled."));
+            }
             let src = provider
                 .source(mic.item)
                 .filter(|src| !src.is_offline_slate() && src.info().has_video() && src.info().has_audio())
@@ -308,6 +311,9 @@ impl Analysis {
             let n = (count - offset).min(ANALYSIS_RATE as usize);
             let mut signals = [dialogue::Levels::default(), dialogue::Levels::default()];
             for ((mic, src), signal) in microphones.iter().zip(&sources).zip(&mut signals) {
+                if cancel.is_cancelled() {
+                    return Err(refuse("Analysis cancelled."));
+                }
                 let first = mic.source_time_at(source_start).to_units_floor(SR);
                 let buf = src
                     .audio_stream(mic.audio_stream, first + offset as i64, n, ANALYSIS_RATE)
@@ -399,27 +405,39 @@ impl Preview {
         if current != target.angles[0] && target.end < target.clip_end {
             changes.push((target.end, target.angles[0]));
         }
-        let (track, clip, start, link) = (input.track.id, input.clip.id, input.clip.start, input.clip.link);
+        let (track, clip) = (input.track.id, input.clip.id);
+        if changes[0].0 > input.clip.start {
+            changes.insert(0, (input.clip.start, target.angles[0]));
+        }
         let grant = self.grant.take().ok_or_else(|| refuse("This review has ended. Reopen Dialogue to start again."))?;
         grant.finish(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
         let media = s.media.clone();
         let count = s.edit_sequence("Dialogue", |seq, ctx, _| {
-            let mut links = link.into_iter().map(|id| (id, id)).collect();
-            let mut cuts = 0;
-            for (time, angle) in changes.into_iter().rev() {
-                let id = if time == start {
-                    clip
-                } else {
-                    cuts += 1;
-                    let video = seq.track_mut(track).ok_or_else(|| refuse("Video track unavailable."))?;
-                    filmcraft_edit::split_track_at(video, time, ctx, &mut links).ok_or_else(|| refuse("Could not split the selected clip."))?
-                };
-                filmcraft_edit::multicam::set_angle(seq, &[id], angle);
+            let video = seq.track_mut(track).ok_or_else(|| refuse("Video track unavailable."))?;
+            let index = video.items.iter().position(|item| item.id == clip).ok_or_else(stale)?;
+            let original = &video.items[index];
+            let end = original.end();
+            let mut pieces = Vec::with_capacity(changes.len());
+            for (i, &(start, angle)) in changes.iter().enumerate() {
+                let stop = changes.get(i + 1).map_or(end, |next| next.0);
+                if start < original.start || start >= stop || stop > end {
+                    return Err(refuse("A shot is outside the selected clip."));
+                }
+                let mut piece = original.clone();
+                if i != 0 {
+                    piece.id = ClipId(ctx.alloc());
+                }
+                piece.start = start;
+                piece.source_in += start - original.start;
+                piece.duration = stop - start;
+                piece.multicam.as_mut().ok_or_else(stale)?.angle = angle;
+                pieces.push(piece);
             }
+            video.items.splice(index..=index, pieces);
             if media.last_change() != target.media_revision {
                 return Err(stale());
             }
-            Ok(cuts + 1)
+            Ok(changes.len())
         })?;
         s.sync_persistence();
         s.previews.live.publish_project(s.project.clone());
