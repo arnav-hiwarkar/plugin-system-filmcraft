@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
 pub use craft_plugin_review::{Cancellation, Control, PreviewTask};
-use craft_plugin_review::{Capabilities, Grant, Offer, Settings, Status, recipe::Field, reference::Reference};
+use craft_plugin_review::{Capabilities, Grant, Offer, Settings, Status, VariationChoice, recipe::Field, reference::Reference};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
@@ -98,6 +98,7 @@ pub struct Preview {
     rate: FrameRate,
     tracks: dialogue::Tracks,
     controls: Vec<Control>,
+    variations: Vec<VariationChoice>,
     tuning: Tuning,
 }
 
@@ -146,6 +147,7 @@ impl Consent {
             field,
             grant,
             controls: self.offer.controls,
+            variations: self.offer.variations,
             tuning: Tuning { hold_windows, confirm_windows, margin_db, custom: values.to_vec() },
             provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording(),
             source_start,
@@ -168,7 +170,7 @@ pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
     let offer = s
         .plugin_review
-        .offer_with(Reference::Dialogue, Capabilities { field_v1: true, field_v2: true, field_v3: true, sliders: true, ..Default::default() })
+        .offer_with(Reference::Dialogue, Capabilities { field_v1: true, field_v2: true, field_v3: true, variations: true, sliders: true, ..Default::default() })
         .map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }
@@ -289,6 +291,7 @@ pub struct Analysis {
     field: Option<Field>,
     grant: Grant<Target>,
     controls: Vec<Control>,
+    variations: Vec<VariationChoice>,
     tuning: Tuning,
     provider: PoolProvider,
     target: Target,
@@ -303,7 +306,7 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let Self { field, grant, controls, tuning, provider, target, cameras, microphones, source_start } = self;
+        let Self { field, grant, controls, variations, tuning, provider, target, cameras, microphones, source_start } = self;
         let cancel = grant.cancellation();
         if cancel.is_cancelled() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
@@ -365,7 +368,7 @@ impl Analysis {
         }
         let rate = q.settings.frame_rate;
         let shots = propose(&tracks, &target, rate, &tuning, field.as_ref(), &cancel)?;
-        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, controls, tuning })
+        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, controls, variations, tuning })
     }
 }
 
@@ -398,6 +401,10 @@ impl Preview {
 
     pub fn controls(&self) -> &[Control] {
         &self.controls
+    }
+
+    pub fn variations(&self) -> &[VariationChoice] {
+        &self.variations
     }
 
     pub fn retune(&mut self, s: &Session, next: Tuning) -> Result<()> {

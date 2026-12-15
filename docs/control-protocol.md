@@ -404,3 +404,7 @@ The center line represents the neutral value, 100% for saturation and zero elsew
 Hover a bar to read the exact setting. Changing the displayed track keeps the preview.
 Changing a slider requires a new preview. Apply stores varying tracks as native keys,
 constant tracks as single controls. One Undo removes the effect.
+
+### Named plugin variations
+
+With Panel enabled, use **Adjust detection… → Use** beside a variation. Check the new values before **Recalculate and reset cameras**. Recalculation replaces manual choices using the existing microphone measurements. **Keep existing shots** discards the proposed changes. In the grade dialog, Duet's **Variations** change the package controls as a group. Preview again before Apply.

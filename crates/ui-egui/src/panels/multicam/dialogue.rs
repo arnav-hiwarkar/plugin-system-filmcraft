@@ -117,6 +117,9 @@ fn tune_rows(rows: &mut Vec<Param>, preview: &Preview) {
     ] {
         rows.push(Param::new(key, label, ParamKind::number(Some(min), Some(max), value, step, decimals)).not_remembered());
     }
+    for (i, v) in preview.variations().iter().enumerate() {
+        rows.push(Param::read_only_text(format!("variation.{i}"), tl!("Variation"), v.name.clone()).action(format!("choose.{i}"), tl!("Use")));
+    }
     control_rows(rows, preview.controls());
     rows.push(Param::read_only_text("reset", "", "").hide_caption().action("recalculate", tl!("Recalculate and reset cameras")));
     rows.push(Param::read_only_text("back", "", "").hide_caption().action("keep", tl!("Keep existing shots")));
@@ -241,6 +244,17 @@ impl Owner {
                     tl!("Recalculate reuses microphone levels and replaces manual camera choices. Keep existing shots to discard these adjustments.").into()
                 );
             }
+            key if *tuning && key.starts_with("choose.") => {
+                let choice = key
+                    .strip_prefix("choose.")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|i| preview.variations().get(i))
+                    .ok_or_else(|| tl!("Choose a variation from this package.").to_owned())?;
+                for (i, &value) in choice.values().iter().enumerate() {
+                    form.set_field(format!("custom.{i}"), FieldValue::Number(f64::from(value)));
+                }
+                return Ok(tl!("Review the new values. Recalculate replaces manual camera choices. Keep existing shots discards the change.").into());
+            }
             "recalculate" if *tuning => {
                 let fields = form.fields();
                 let next = Tuning {
@@ -286,7 +300,7 @@ impl FormOwner for Owner {
             form.set_notes(vec![tl!("Review and enable Dialogue yourself in this window.").into()]);
             return ActionDone::Stay;
         }
-        if matches!(id, "tune" | "recalculate" | "keep") {
+        if matches!(id, "tune" | "recalculate" | "keep") || id.starts_with("choose.") {
             let note = self.tune(app, form, id).unwrap_or_else(|e| e);
             announce(&self.ctx, note.clone(), Politeness::Polite);
             form.set_notes(vec![note.into()]);

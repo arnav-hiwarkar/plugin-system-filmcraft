@@ -71,6 +71,22 @@ impl GradeDialog {
                 }
             } else {
                 let mut dirty = ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).changed();
+                if !enabled.package().variations.is_empty() {
+                    egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tl!("Variations"));
+                            if ui.button(tl!("Reset controls")).clicked() {
+                                self.values = enabled.package().defaults();
+                                dirty = true;
+                            }
+                            for choice in &enabled.package().variations {
+                                if ui.add_enabled(choice.values() != self.values.as_slice(), egui::Button::new(choice.name.as_str())).clicked() {
+                                    dirty |= choice.select(&mut self.values);
+                                }
+                            }
+                        });
+                    });
+                }
                 dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
                     ui.horizontal(|ui| {
                         let changed = ui.color_edit_button_srgb(rgb).changed();
