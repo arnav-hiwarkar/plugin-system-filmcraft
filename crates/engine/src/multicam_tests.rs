@@ -530,6 +530,10 @@ fn mc_session(audio: &str) -> (Session, Vec<ItemId>, ItemId, ItemId) {
     for (f, sc) in files.iter().zip([DemoScene::OceanSunset, DemoScene::CityNight, DemoScene::Aurora]) {
         make_movie(f, sc, W, H, 96);
     }
+    mc_session_from(audio, &files)
+}
+
+fn mc_session_from(audio: &str, files: &[PathBuf]) -> (Session, Vec<ItemId>, ItemId, ItemId) {
     let mut s = Session::default();
     let refs: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
     let items = import(&mut s, &refs);
@@ -1405,4 +1409,59 @@ fn audio_sync_against_a_long_stereo_clip() {
     // the excerpt's media 0 lines up with the long clip's media 100 s: the long clip starts 100 s earlier
     let dt = (a[1].anchor - a[0].anchor).0 as f64 / TICKS_PER_SECOND as f64;
     assert!((dt + 100.0).abs() < 0.05, "{dt}");
+}
+
+#[test]
+fn plugin_review_runs_every_dialogue_template_with_two_microphones() {
+    use crate::multicam::dialogue::{self, Target};
+    use craft_plugin_review::{Template, reference::Reference};
+    let tmp = tempfile::tempdir().unwrap();
+    let package = tmp.path().join("dialogue.craftplugin");
+    let files = [tmp.path().join("left.mov"), tmp.path().join("right.mov")];
+    for (path, scene, active) in [(&files[0], DemoScene::OceanSunset, 0..96), (&files[1], DemoScene::CityNight, 96..192)] {
+        crate::media_test_util::movie_fixture(path, scene, (W, H), FrameRate::FPS_24, 192, 0, crate::media_test_util::Signal::Microphone(active));
+    }
+    let mut count = 0;
+    for item in Template::search("", Some("FilmCraft")).filter(|t| t.template.operation == Reference::Dialogue) {
+        let name = item.template.name;
+        eprintln!("FilmCraft Dialogue fixture {name}");
+        let recipe = item.template.create("org.example.fixture").unwrap().recipe().unwrap();
+        std::fs::write(&package, recipe.pack().unwrap()).unwrap();
+        let (mut s, _, _, edit) = mc_session_from("camera1", &files);
+        let id = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+        s.execute("timeline.select", json!({"clips":[id.0],"linked":false})).unwrap();
+        let target = Target::capture(&s).unwrap();
+        assert!(!dialogue::import_file(&mut s, &package).unwrap().enabled);
+        let before = s.project.clone();
+        let mut consent = dialogue::offer(&s, &target).unwrap();
+        assert!(!consent.can_enable());
+        consent.toggle_microphone(0);
+        consent.toggle_microphone(1);
+        let values: Vec<_> = consent.controls().iter().map(|c| c.default).collect();
+        let mut preview = consent.enable_with(&s, &values).unwrap().run(|_| true).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+        let angles: Vec<_> = preview.shots().iter().map(|shot| shot.angle).collect();
+        assert!(preview.has_switches(), "{name}: {angles:?}");
+        let original = v1(&s);
+        let sound = a1(&s);
+        preview.apply(&mut s, &angles).unwrap();
+        let edited = v1(&s);
+        assert_ne!(original, edited, "{name}");
+        assert_eq!(sound, a1(&s));
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(v1(&s), original);
+        s.execute("edit.redo", json!({})).unwrap();
+        let path = tmp.path().join(format!("{name}.fcproj"));
+        s.execute("file.saveAs", json!({"path":path})).unwrap();
+        let mut fresh = Session::default();
+        fresh.execute("file.open", json!({"path":path})).unwrap();
+        // Opening may select the nested camera sequence. Inspect the saved edit by ID.
+        fresh.state.active_sequence = Some(edit);
+        assert_eq!(v1(&fresh), edited);
+        assert_eq!(a1(&fresh), sound);
+        assert!(fresh.plugin_review_status().is_none());
+        count += 1;
+    }
+    eprintln!("FilmCraft completed {count} Dialogue fixtures");
+    assert!(count >= 10);
 }

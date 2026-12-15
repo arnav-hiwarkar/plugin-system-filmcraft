@@ -408,4 +408,91 @@ mod tests {
         assert!(enabled.apply(&mut s, end).is_err());
         assert!(Arc::ptr_eq(&before, &s.project));
     }
+
+    #[test]
+    fn plugin_review_runs_every_clip_template_on_native_media() {
+        use craft_plugin_review::{Template, reference::Reference};
+        let tmp = tempfile::tempdir().unwrap();
+        let movie = tmp.path().join("motion.mov");
+        make_movie(&movie, DemoScene::OceanSunset, 128, 72, 18);
+        let dip = tmp.path().join("dip.mov");
+        use crate::media_test_util::{Signal, movie_fixture};
+        movie_fixture(&dip, DemoScene::OceanSunset, (128, 72), filmcraft_time::FrameRate::FPS_24, 18, 0, Signal::ExposureDip(8));
+        let package = tmp.path().join("fixture.craftplugin");
+        let mut count = 0;
+        for item in Template::search("", Some("FilmCraft")).filter(|t| t.template.operation != Reference::Dialogue) {
+            let name = item.template.name;
+            eprintln!("FilmCraft clip fixture {name}");
+            let recipe = item.template.create("org.example.fixture").unwrap().recipe().unwrap();
+            std::fs::write(&package, recipe.pack().unwrap()).unwrap();
+            let spike_filter = matches!(name, "Outlier" | "Blink");
+            for movie in std::iter::once(&movie).chain(spike_filter.then_some(&dip)) {
+                let mut s = Session::default();
+                s.execute("file.newSequence", json!({"width":128,"height":72,"fps":24})).unwrap();
+                let id = s.execute("file.import", json!({"paths":[movie]})).unwrap()["items"][0].as_u64().unwrap();
+                s.execute("timeline.place", json!({"item":id,"track":"V1","seconds":0.0})).unwrap();
+                let clip = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+                s.execute("timeline.select", json!({"clips":[clip.0]})).unwrap();
+                s.set_playhead(filmcraft_time::Tick::ZERO);
+                let before = s.project.clone();
+                let effects = |s: &Session| s.active_sequence().unwrap().video_tracks[0].items[0].effects.clone();
+                let original = effects(&s);
+                let consent = Target::capture(&s).unwrap().import(&mut s, Some(&package)).unwrap();
+                let required = &consent.package().required;
+                let permissions = PulseAccess {
+                    measure: consent.pulse_range().is_some(),
+                    signals: required.neighbors || required.frame_signals,
+                    neighbors: required.neighbors,
+                    filmstrip: false,
+                };
+                assert!(!consent.package().status.enabled);
+                let mut enabled = consent.enable(&s, permissions).unwrap();
+                let view = if let Some(range) = enabled.pulse_range() {
+                    PreviewView::Pulse { frame: range.first }
+                } else if let Some(range) = enabled.optical_range() {
+                    PreviewView::Optics { frame: range.first, keys: Default::default(), compare_gpu: false }
+                } else {
+                    PreviewView::Program { compare_sdr: false }
+                };
+                let controls = enabled.package().defaults();
+                let (tx, rx) = mpsc::channel();
+                let job = enabled
+                    .preview(&s, &controls, 1., view, move || {
+                        let _ = tx.send(());
+                    })
+                    .unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                let mut preview = job.poll().unwrap().unwrap_or_else(|e| panic!("{name}: {e}"));
+                enabled.accept_preview(&s, &mut preview).unwrap();
+                assert!(!preview.rgba.is_empty());
+                assert!(Arc::ptr_eq(&s.project, &before));
+                if spike_filter {
+                    assert_eq!(preview.has_changes(), movie == &dip, "{name} on {movie:?}");
+                }
+                if !preview.has_changes() {
+                    assert_eq!(item.template.operation, Reference::Pulse);
+                    assert!(enabled.apply(&mut s, preview).is_err());
+                    assert!(Arc::ptr_eq(&s.project, &before));
+                    eprintln!("{name} kept this shot unchanged");
+                } else {
+                    enabled.apply(&mut s, preview).unwrap();
+                    let applied = effects(&s);
+                    assert_ne!(original, applied, "{name}");
+                    s.execute("edit.undo", json!({})).unwrap();
+                    assert_eq!(effects(&s), original);
+                    s.execute("edit.redo", json!({})).unwrap();
+                    assert_eq!(effects(&s), applied);
+                    let path = tmp.path().join(format!("{name}.fcproj"));
+                    s.execute("file.saveAs", json!({"path":path})).unwrap();
+                    let mut fresh = Session::default();
+                    fresh.execute("file.open", json!({"path":path})).unwrap();
+                    assert_eq!(effects(&fresh), applied, "{name}");
+                    assert!(fresh.plugin_review_status().is_none());
+                }
+            }
+            count += 1;
+        }
+        eprintln!("FilmCraft completed {count} clip fixtures");
+        assert!(count >= 48);
+    }
 }

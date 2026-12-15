@@ -27,7 +27,7 @@ fn plugin_review_is_session_local_and_stays_disabled_after_a_match() {
 
 #[test]
 fn optical_scrub_preserves_playhead_and_applies_one_native_keyed_effect() {
-    for version in [1, 3, 4] {
+    for version in [1, 3, 4, 5] {
         check_keyed_optics(version);
     }
 }
@@ -49,7 +49,9 @@ fn check_keyed_optics(version: u8) {
     image::RgbaImage::from_pixel(96, 64, image::Rgba([202, 111, 42, 255])).save(&file).unwrap();
     let path = dir.path().join("grid.craftplugin");
     let mut recipe = Recipe::new("org.example.grid", [1, 0, 0], Settings::Grade { contrast: 1.0, saturation: 1.0, strength: 1.0 }).unwrap();
-    let passes = if version == 4 {
+    let passes = if version == 5 {
+        vec![Pass::Lens { bend: 0.16, fringe: 0.31, shade: 0.4 }, Pass::Grain { amount: 0.02, chroma: 0.3, cell: 3, seed: 132 }]
+    } else if version == 4 {
         vec![Pass::Diffusion { radius: 8, threshold: 0.2, knee: 0.01, gain: 1.2, tint: [1.0, 0.75, 0.3], perceptual: true }]
     } else if version == 3 {
         vec![

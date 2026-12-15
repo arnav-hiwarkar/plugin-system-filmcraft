@@ -160,6 +160,8 @@ pixels on this clip and choose **Enable for this clip**. FilmCraft previews the 
 in isolation. Turn off existing effects that read other frames or tracks before reviewing.
 The source must fit within 4096 × 2304 pixels total, with at most 16384 pixels on either side.
 
+The v14 clip adapter accepts API 1.34 Lens and Grain. Try **Glasshouse** for a curved CRT or **Darkroom** for diffusion and fixed grain. The grain repeats across frames. Key Strength to mix the whole look with the source. The lens samples the selected clip, keeps the original alpha and leaves the track below untouched.
+
 The v12 clip adapter accepts API 1.32 diffusion. Try **Aureole** for a perceptual threshold in the clip's working primaries or **Firelight** for two linear passes. Scrub the approved trim, set Strength keys and review before Apply. The effect stores its numeric passes with the keys.
 
 The v10 clip adapter also accepts API 1.30 soft glow and line screens. Try **Twilight** for a

@@ -28,6 +28,17 @@ pub fn make_movie(path: &Path, scene: DemoScene, w: u32, h: u32, frames: i64) {
 /// [`make_movie`] at `rate`, whose first frame is at timecode `start_tc` (frames at `rate`). Only
 /// `.mxf` (OP1a, ProRes + PCM) records it: MOV and MP4 exports write no timecode track.
 pub fn make_movie_at(path: &Path, scene: DemoScene, w: u32, h: u32, rate: FrameRate, frames: i64, start_tc: i64) {
+    movie_fixture(path, scene, (w, h), rate, frames, start_tc, Signal::Microphone(0..frames));
+}
+
+pub enum Signal {
+    /// Full picture with one active microphone interval and silence elsewhere.
+    Microphone(std::ops::Range<i64>),
+    /// Dim one picture before encoding so the meter sees a genuine change in source pixels.
+    ExposureDip(i64),
+}
+
+pub fn movie_fixture(path: &Path, scene: DemoScene, (w, h): (u32, u32), rate: FrameRate, frames: i64, start_tc: i64, signal: Signal) {
     let dur = rate.tick_of(frames);
     let src = GeneratorSource::new(Generator::Demo(scene), w, h, rate, dur);
     let info = src.info().clone();
@@ -52,7 +63,17 @@ pub fn make_movie_at(path: &Path, scene: DemoScene, w: u32, h: u32, rate: FrameR
     for e in &mut v.effects {
         filmcraft_project::resolve_auto_points(e, (w, h), (w, h));
     }
-    let a = p.make_track_item(item, TrackKind::Audio, Tick::ZERO, r, rate).unwrap();
+    let sound = match signal {
+        Signal::Microphone(sound) => TimeRange::new(rate.tick_of(sound.start), rate.tick_of(sound.end) - rate.tick_of(sound.start)),
+        Signal::ExposureDip(frame) => {
+            let opacity = v.effect_mut("opacity").unwrap().param_mut("opacity").unwrap();
+            for (index, value) in [(frame - 1, 100.0), (frame, 75.0), (frame + 1, 100.0)] {
+                opacity.put_keyframe(rate.tick_of(index), filmcraft_project::ParamValue::Float(value));
+            }
+            r
+        }
+    };
+    let a = p.make_track_item(item, TrackKind::Audio, sound.start, sound, rate).unwrap();
     let q = p.sequence_mut(seq).unwrap();
     q.video_tracks[0].items.push(v);
     q.audio_tracks[0].items.push(a);
