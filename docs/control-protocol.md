@@ -164,16 +164,28 @@ The stack renders before Motion and compositing, on premultiplied linear pixels 
 Rec. 709 or Rec. 2020 working primaries. HDR PQ and HLG previews use the Program monitor's SDR
 display conversion. Color table and Pulse packages still require standard Rec. 709.
 
-Adjust the package controls and Strength, then preview the result before applying. Apply saves
-the bound passes in one native Optical Stack effect and opens Effect Controls. The saved project
-renders with the embedded stack after reopening. In **Effect Controls → Optical Stack**,
-use the **Strength** stopwatch to add a key at the playhead. Move the playhead in the
-effect's keyframe lane and change Strength to add another key. The lane supports the usual
-keyframe navigation and interpolation controls. One Undo removes the adoption.
+Use **Review sequence frame** to scrub within the clip trim. Release the slider or select a
+keyframe's **Frame** button to render that frame privately. The editor playhead stays put.
+Set a constant **Strength**, or choose **Add Strength keyframe here** at up to 64 distinct
+frames. Edit or remove individual keys in the list. Strength is 0–100%, interpolates linearly
+in native effect time, and holds the nearest key outside the keyed span. Removing every key
+restores the constant Strength. Frames that map to the same effect time cannot hold separate
+keys. This can happen with Hold Filters enabled.
+
+After changing the package controls or keys, choose **Preview review frame**. Apply requires a
+successful preview of the current frame and settings. Apply saves the bound passes and every
+Strength key in one native Optical Stack effect and opens **Effect Controls → Optical Stack**.
+The native keyframe lane supports further edits and interpolation changes. One Undo removes the
+adoption, including its keys. The saved project renders the embedded stack after reopening.
+
+Review shows a reduced-resolution clip over black in SDR. The isolated view excludes other tracks
+and transitions. Fine detail can vary at full resolution. Program frame and sequence exports
+report optical rendering errors with the affected clip. During playback FilmCraft logs optical
+errors. Relink offline media before reviewing or exporting a clip with an enabled Optical Stack.
 
 If the selected clip, playhead, project or media changes during review, reopen the dialog and
-review again. Relink missing media before previewing. Optical Stack is a native project effect.
-To use the same package on another clip, import and enable it for that clip.
+review again. Cancel discards the private review and pending keys. To use the same package on
+another clip, import and enable it for that clip.
 
 **Pulse** shares **Clip → Color Grade Plugin…**. Select an online movie or image sequence
 with 3–360 complete frames at the sequence rate. Use a plain single-camera clip with no

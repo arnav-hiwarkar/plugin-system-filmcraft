@@ -1,5 +1,6 @@
 mod strip;
 
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     mpsc::{Receiver, TryRecvError, channel},
@@ -10,7 +11,8 @@ use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::grade_plugin::{
-    Channel, Consent, Enabled, GPU_SDR_SAMPLE_ENABLED, Preview, PreviewTask, PreviewView, PulseAccess, PulseRange, SampleBackend, Settings, Target,
+    Channel, Consent, Enabled, GPU_SDR_SAMPLE_ENABLED, MAX_STRENGTH_KEYS, OpticalRange, Preview, PreviewTask, PreviewView, PulseAccess, PulseRange,
+    SampleBackend, Settings, Target,
 };
 use serde_json::{Value, json};
 
@@ -31,11 +33,13 @@ struct GradeDialog {
     enabled: Option<Enabled>,
     values: Vec<f32>,
     strength: f32,
+    strength_keys: BTreeMap<i64, f64>,
     channel: Channel,
     review_frame: i64,
     compare_sdr: bool,
     pulse_access: PulseAccess,
     task: Option<PreviewTask<Preview>>,
+    discard_preview: bool,
     preview: Option<Preview>,
     image: Option<PreviewTexture>,
     comparison: Vec<ComparisonTextures>,
@@ -121,11 +125,13 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
         enabled: None,
         values: Vec::new(),
         strength: 1.0,
+        strength_keys: BTreeMap::new(),
         channel: Channel::Exposure,
         review_frame: 0,
         compare_sdr: false,
         pulse_access: PulseAccess::default(),
         task: None,
+        discard_preview: false,
         preview: None,
         image: None,
         comparison: Vec::new(),
@@ -149,7 +155,9 @@ impl GradeDialog {
     }
 
     fn ready(&self) -> bool {
-        self.preview.as_ref().is_some_and(|preview| preview.has_changes() && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame))
+        self.task.is_none()
+            && self.action.is_none()
+            && self.preview.as_ref().is_some_and(|preview| preview.has_changes() && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame))
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -167,11 +175,20 @@ impl GradeDialog {
                 if enabled.is_pulse() {
                     ui.label(tl!("Preparing the private Pulse preview… Cancel to discard."));
                 } else {
-                    ui.label(tl!("Rendering the private program frame…"));
+                    ui.label(if enabled.is_optics() { tl!("Rendering the private clip frame…") } else { tl!("Rendering the private program frame…") });
                 }
-            } else {
-                let mut dirty =
-                    ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).on_hover_text(tl!("Scales the grading output.")).changed();
+            }
+            if self.task.is_none() || enabled.is_optics() {
+                let mut dirty = if let Some(range) = enabled.optical_range() {
+                    let sampled = self.preview.as_ref().filter(|p| p.sequence_frame == Some(self.review_frame)).and_then(|p| p.optical_strength);
+                    let edit = optical_envelope(ui, range, &mut self.review_frame, &mut self.strength, &mut self.strength_keys, sampled);
+                    if edit.seek {
+                        self.action = Some(Action::Preview);
+                    }
+                    edit.changed
+                } else {
+                    ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).on_hover_text(tl!("Scales the grading output.")).changed()
+                };
                 if !self.values.is_empty() && ui.button(tl!("Reset package controls")).clicked() {
                     self.values = enabled.package().defaults();
                     dirty = true;
@@ -211,6 +228,7 @@ impl GradeDialog {
                 }
                 if dirty {
                     self.preview = None;
+                    self.discard_preview |= self.task.is_some();
                 }
                 if let Some(preview) = &self.preview
                     && let Some(range) = enabled.pulse_range()
@@ -220,19 +238,20 @@ impl GradeDialog {
                         ui.label(tl!("No grading change. Adjust the controls or cancel."));
                     }
                 }
-                let preview_label = if enabled.is_pulse() { tl!("Preview review frame") } else { tl!("Preview") };
+                let preview_label = if enabled.is_pulse() || enabled.is_optics() { tl!("Preview review frame") } else { tl!("Preview") };
                 if ui.button(preview_label).clicked() {
                     self.action = Some(Action::Preview);
                     self.preview = None;
+                    self.discard_preview |= self.task.is_some();
                 }
                 if let Some(preview) = &self.preview
                     && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame)
                     && let Some(image) = &self.image
                 {
-                    if let Some(frame) = preview.sequence_frame {
+                    if let Some(frame) = preview.sequence_frame.filter(|_| enabled.is_optics()) {
+                        ui.label(tlf!("Private clip preview · frame {frame} · SDR", frame));
+                    } else if let Some(frame) = preview.sequence_frame {
                         ui.label(tlf!("Private clip preview · frame {frame}", frame));
-                    } else if enabled.is_optics() {
-                        ui.label(tl!("Private preview of the selected clip"));
                     } else {
                         ui.label(tl!("Program-frame grade · native float rendering"));
                     }
@@ -296,7 +315,7 @@ impl GradeDialog {
                     ui.checkbox(&mut self.pulse_access.filmstrip, tl!("Allow a private before-and-after filmstrip"));
                     ui.label(tl!("FilmCraft renders the review frame and available neighbors within the same detected shot and clip trim."));
                 } else if package.required.optics {
-                    ui.label(tl!("Apply saves one Optical Stack on this clip. Animate Strength in Effect Controls."));
+                    ui.label(tl!("Review Strength keyframes on this clip before applying one Optical Stack."));
                 } else {
                     ui.label(tl!("Apply embeds a color table and adds Color Grading to this clip. Audio remains unchanged."));
                 }
@@ -335,47 +354,9 @@ impl GradeDialog {
             let Some(result) = task.poll() else { return Ok(()) };
             self.task = None;
             ctx.request_repaint();
-            let mut preview = result?;
-            if preview.sequence_frame.is_some_and(|frame| frame != self.review_frame) {
-                return Err(tl!("Preview the current grade first.").into());
+            if !std::mem::take(&mut self.discard_preview) {
+                self.finish_preview(app, ctx, result?)?;
             }
-            self.enabled.as_mut().ok_or("Enable this package first.")?.accept_preview(&app.session, &mut preview)?;
-            self.image = Some(PreviewTexture::load(
-                ctx,
-                "grade-preview",
-                preview.size,
-                std::mem::take(&mut preview.rgba),
-                egui::ColorImage::from_rgba_premultiplied,
-                self.image.take(),
-            ));
-            let mut previous = std::mem::take(&mut self.comparison);
-            self.comparison = std::mem::take(&mut preview.comparison)
-                .into_iter()
-                .map(|pair| {
-                    let (original, proposed) = previous
-                        .iter()
-                        .position(|textures| textures.frame == pair.frame)
-                        .map(|index| previous.swap_remove(index))
-                        .map_or((None, None), |textures| (Some(textures.original), Some(textures.proposed)));
-                    ComparisonTextures {
-                        frame: pair.frame,
-                        original: PreviewTexture::load(ctx, "pulse-original", pair.size, pair.original, egui::ColorImage::from_rgba_unmultiplied, original),
-                        proposed: PreviewTexture::load(ctx, "pulse-proposed", pair.size, pair.proposed, egui::ColorImage::from_rgba_unmultiplied, proposed),
-                    }
-                })
-                .collect();
-            self.sdr_sample = preview.sdr_sample.take().map(|sample| {
-                let load = |name: &'static str, rgba: &[u8]| {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(sample.size, rgba);
-                    ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
-                };
-                SdrTextures {
-                    original: load("grade-sdr-original", sample.original.as_flattened()),
-                    proposed: load("grade-sdr-proposed", &sample.proposed),
-                    backend: sample.backend,
-                }
-            });
-            self.preview = Some(preview);
         }
         let Some(action) = self.action.take() else { return Ok(()) };
         if app.synthetic_pass {
@@ -415,14 +396,16 @@ impl GradeDialog {
                 let enabled = consent.enable(&app.session, self.pulse_access)?;
                 self.values = enabled.package().defaults();
                 self.strength = strength;
-                self.review_frame = enabled.pulse_range().map_or(0, |range| range.playhead);
+                self.strength_keys.clear();
+                self.review_frame =
+                    enabled.optical_range().map(|range| range.playhead).or_else(|| enabled.pulse_range().map(|range| range.playhead)).unwrap_or(0);
                 self.enabled = Some(enabled);
                 self.action = Some(Action::Preview);
             }
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
                 let view = if enabled.is_optics() {
-                    PreviewView::Optics
+                    PreviewView::Optics { frame: self.review_frame, keys: self.strength_keys.clone() }
                 } else if enabled.is_pulse() {
                     PreviewView::Pulse { frame: self.review_frame }
                 } else {
@@ -434,6 +417,116 @@ impl GradeDialog {
         }
         Ok(())
     }
+
+    fn finish_preview(&mut self, app: &FilmcraftApp, ctx: &egui::Context, mut preview: Preview) -> Result<(), String> {
+        if preview.sequence_frame.is_some_and(|frame| frame != self.review_frame) {
+            return Err(tl!("Preview the current grade first.").into());
+        }
+        self.enabled.as_mut().ok_or("Enable this package first.")?.accept_preview(&app.session, &mut preview)?;
+        self.image = Some(PreviewTexture::load(
+            ctx,
+            "grade-preview",
+            preview.size,
+            std::mem::take(&mut preview.rgba),
+            egui::ColorImage::from_rgba_premultiplied,
+            self.image.take(),
+        ));
+        let mut previous = std::mem::take(&mut self.comparison);
+        self.comparison = std::mem::take(&mut preview.comparison)
+            .into_iter()
+            .map(|pair| {
+                let (original, proposed) = previous
+                    .iter()
+                    .position(|textures| textures.frame == pair.frame)
+                    .map(|index| previous.swap_remove(index))
+                    .map_or((None, None), |textures| (Some(textures.original), Some(textures.proposed)));
+                ComparisonTextures {
+                    frame: pair.frame,
+                    original: PreviewTexture::load(ctx, "pulse-original", pair.size, pair.original, egui::ColorImage::from_rgba_unmultiplied, original),
+                    proposed: PreviewTexture::load(ctx, "pulse-proposed", pair.size, pair.proposed, egui::ColorImage::from_rgba_unmultiplied, proposed),
+                }
+            })
+            .collect();
+        self.sdr_sample = preview.sdr_sample.take().map(|sample| {
+            let load = |name: &'static str, rgba: &[u8]| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(sample.size, rgba);
+                ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+            };
+            SdrTextures {
+                original: load("grade-sdr-original", sample.original.as_flattened()),
+                proposed: load("grade-sdr-proposed", &sample.proposed),
+                backend: sample.backend,
+            }
+        });
+        self.preview = Some(preview);
+        Ok(())
+    }
+}
+
+struct EnvelopeEdit {
+    changed: bool,
+    seek: bool,
+}
+
+fn optical_envelope(
+    ui: &mut egui::Ui,
+    range: OpticalRange,
+    frame: &mut i64,
+    strength: &mut f32,
+    keys: &mut BTreeMap<i64, f64>,
+    sampled: Option<f64>,
+) -> EnvelopeEdit {
+    let before = *frame;
+    let scrub = ui.add(egui::Slider::new(frame, range.first..=range.last).text(tl!("Review sequence frame")).step_by(1.0));
+    let mut seek = scrub.drag_stopped() || (scrub.changed() && !scrub.dragged());
+    let mut changed = *frame != before;
+    let sampled = sampled.filter(|_| !changed);
+    let mut percent = f64::from(*strength) * 100.0;
+    if keys.is_empty() && ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).text(tl!("Strength")).suffix("%").fixed_decimals(1)).changed() {
+        *strength = (percent / 100.0) as f32;
+        changed = true;
+    }
+    ui.horizontal(|ui| {
+        let can_add = keys.len() < MAX_STRENGTH_KEYS && !keys.contains_key(frame);
+        if ui.add_enabled(can_add, egui::Button::new(tl!("Add Strength keyframe here"))).clicked() {
+            keys.insert(*frame, sampled.unwrap_or(percent));
+            changed = true;
+        }
+        if keys.len() == MAX_STRENGTH_KEYS {
+            ui.label(tlf!("{limit} keyframe limit", limit = MAX_STRENGTH_KEYS));
+        } else if !keys.is_empty()
+            && let Some(value) = sampled
+        {
+            let value = format!("{value:.1}");
+            ui.label(tlf!("Strength at review frame · {value}%", value));
+        }
+    });
+    if !keys.is_empty() {
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt("optical-strength-keys").max_height(110.0).show(ui, |ui| {
+            for (&at, value) in keys.iter_mut() {
+                ui.push_id(at, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(*frame == at, tlf!("Frame {at}", at)).clicked() && *frame != at {
+                            *frame = at;
+                            seek = true;
+                            changed = true;
+                        }
+                        changed |=
+                            ui.add(egui::Slider::new(value, 0.0..=100.0).text(tlf!("Strength at frame {at}", at)).suffix("%").fixed_decimals(1)).changed();
+                        if ui.button(tlf!("Remove key at {at}", at)).clicked() {
+                            remove = Some(at);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(at) = remove {
+            keys.remove(&at);
+            changed = true;
+        }
+    }
+    EnvelopeEdit { changed, seek }
 }
 
 fn frame_range(range: PulseRange) -> String {
@@ -490,7 +583,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 match enabled.apply(&mut app.session, preview) {
                     Ok(()) if optics => {
                         app.show_panel(crate::dock::PanelKind::EffectControls);
-                        tl!("Added Optical Stack. Animate Strength in Effect Controls.").to_owned()
+                        tl!("Added Optical Stack. Undo removes the effect and its Strength keyframes.").to_owned()
                     }
                     Ok(()) => tl!("Added Color Grading. Undo removes the edit.").to_owned(),
                     Err(e) => e,
@@ -510,6 +603,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 dialog.preview = None;
                 dialog.clear_images();
                 dialog.task = None;
+                dialog.discard_preview = false;
                 dialog.action = None;
             }
             if dialog.error.as_ref() != Some(&error) {
