@@ -21,6 +21,8 @@ pub mod eyedropper;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod folder_recovery;
 pub mod frame_export;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod grade_plugin;
 pub mod graphics;
 pub mod graphics_templates;
 pub mod home;

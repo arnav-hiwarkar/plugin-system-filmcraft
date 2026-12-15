@@ -139,6 +139,14 @@ the other value commands do. `ui.menu.invoke` of `clip.synchronize`, `clip.merge
 `clip.createMulticam` replies `{"dialog": "synchronize"|"merge"|"multicam"}`; of `mixer.showHideTracks`,
 `{"dialog": "showHideTracks", "popover": "showHideTracks"}`.
 
+**Color Grade Plugin** lives under **Clip → Color Grade Plugin…** on desktop. Select a single enabled
+video clip on an unlocked visible track and park the playhead over it in a standard Rec. 709 sequence.
+Import the bundled Grade or choose a `.craftplugin` such as Harbor. Review the identity and target.
+**Enable for this clip** starts a private program-frame preview. Adjust strength and any author controls,
+then Preview again. Apply adds a native Color Grading effect and stores its 17³ table in the project
+in the same undo step. Identical tables share a library entry. The audio and original effects stay
+intact. Moving the playhead or editing the project requires a fresh review. Cancel drops the proposal.
+
 **Dialogue** is available in desktop FilmCraft. In a 48 kHz editing sequence, select one normal-speed
 multi-camera video clip without transitions. Show two synchronized cameras including the current
 angle, each with a continuous picture and an embedded mono or stereo microphone feed.

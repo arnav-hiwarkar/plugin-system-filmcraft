@@ -148,6 +148,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.boostQuietWaveforms", "Boost Quiet Audio Waveforms", ["View"], None),
     uic!("multicam.toggleView", "Multi-Camera View", ["View"], Some("Shift+0")),
     uic!("multicam.recordToggle", "Multi-Camera Record On/Off Toggle", [], Some("0")),
+    uic!("plugin.gradeDialog", "Color Grade Plugin…", ["Clip"], None),
     uic!("multicam.dialogueDialog", "Dialogue…", ["Clip", "Multi-Camera"], None),
     uic!("multicam.editCamerasDialog", "Edit Cameras…", [], None),
     uic!("voiceover.recordToggle", "Voice-over Record", [], None),
@@ -523,7 +524,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         "transcript.generate" => crate::panels::text::transcript::filmcraft_speech_available(app),
         // the clip the Color Grading panel shows, with its grade on: what Export .cube… exports
         "lumetri.exportCube" => crate::panels::lumetri::graded_clip(app).is_some(),
-        "multicam.dialogueDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
+        "multicam.dialogueDialog" | "plugin.gradeDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "file.clearRecent" => !app.session.prefs.general.recent_projects.is_empty(),
         _ if id.starts_with("view.") => crate::panels::monitor_view::enabled(app, id),
         // The Script panel copies its selected rows as a section and pastes text or a section (`route`); the engine's
@@ -1010,6 +1011,12 @@ fn route_command(
         && let Some(r) = crate::panels::trim_monitor::route_transport(app, ctx, id)
     {
         return r;
+    }
+    if id == "plugin.gradeDialog" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::panels::grade_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
+        #[cfg(target_arch = "wasm32")]
+        return Err(tl!("Color Grade Plugin is available in the desktop app.").into());
     }
     if let Some(r) = crate::panels::multicam::route(app, ctx, id, &params) {
         if let Err(e) = &r {
