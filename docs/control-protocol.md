@@ -178,6 +178,11 @@ Strength key in one native Optical Stack effect and opens **Effect Controls → 
 The native keyframe lane supports further edits and interpolation changes. One Undo removes the
 adoption, including its keys. The saved project renders the embedded stack after reopening.
 
+Timeline interchange, including OTIO, omits the clip's optical passes and their Strength keys.
+The export report warns when the sequence or a nested sequence uses them. Save a native project
+for an editable round trip. Render the clip first to carry the resulting pixels into another editor.
+An OTIO clip cannot grant a package permission. To recreate the effect, import the reviewed package again.
+
 Review shows a reduced-resolution clip over black in SDR. The isolated view excludes other tracks
 and transitions. Fine detail can vary at full resolution. Program frame and sequence exports
 report optical rendering errors with the affected clip. During playback FilmCraft logs optical

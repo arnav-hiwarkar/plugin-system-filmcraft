@@ -819,6 +819,13 @@ fn normalize_otio_clip(clip: &mut serde_json::Value, kind: film::TrackKind, bana
         metadata.remove("effects");
     }
 
+    if let Some(effects) = clip.pointer_mut("/metadata/filmcraft/effects").and_then(Value::as_array_mut) {
+        let before = effects.len();
+        effects.retain(|v| v.get("effect").and_then(Value::as_str) != Some(film::effect::OPTICAL_STACK));
+        if effects.len() != before {
+            report.warn("Skipped Optical Stack in OTIO. Reapply the original package through Clip → Color Grade Plugin or open the FilmCraft project.");
+        }
+    }
     let filmcraft = clip.pointer("/metadata/filmcraft");
     let own_effects = filmcraft.is_some_and(|m| m.get("effects").is_some());
     let mut effects = None;
@@ -933,6 +940,7 @@ pub(crate) fn import_otio(text: &str, opts: &crate::ImportOptions, report: &mut 
     Ok(crate::Imported { project, sequences: imported.sequences.into_iter().map(|id| film::ItemId(id.0)).collect() })
 }
 pub(crate) fn export_otio(project: &film::Project, seq: film::ItemId, opts: &crate::ExportOptions, report: &mut crate::Report) -> crate::Result<String> {
+    crate::warn_optics_loss(project, seq, report);
     let project = to_project(project, seq).map_err(|e| crate::Error::Other(e.to_string()))?;
     let catalog = FilmCatalog;
     let shared_opts = craft_timeline::ExportOptions {

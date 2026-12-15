@@ -50,8 +50,31 @@ use serde::{Deserialize, Serialize};
 pub use common::{file_url_to_path, path_to_file_url, resolve_path};
 pub use comp::ExtractedMedia;
 
+fn warn_optics_loss(project: &Project, sequence: ItemId, report: &mut Report) {
+    let mut pending = std::collections::BTreeSet::from([sequence]);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop_first() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(seq) = project.sequence(id) else {
+            continue;
+        };
+        for clip in seq.all_tracks().flat_map(|t| &t.items) {
+            if clip.effects.iter().any(|e| e.effect == filmcraft_project::effect::OPTICAL_STACK) {
+                report.warn("Interchange omits Optical Stack passes and their Strength keyframes. Save a FilmCraft project to keep them editable or render the affected clips first.");
+                return;
+            }
+            if !seen.contains(&clip.item) && project.sequence(clip.item).is_some() {
+                pending.insert(clip.item);
+            }
+        }
+    }
+}
+
 /// Warn once when an export cannot carry exact marker metadata, including nested/source markers.
 fn warn_marker_metadata_loss(project: &Project, sequence: ItemId, report: &mut Report) {
+    warn_optics_loss(project, sequence, report);
     if !project.custom_colors.is_empty() {
         report.warn("This format does not preserve the saved custom-color palette or its swatch names. Use a FilmCraft project or OTIO to retain the palette.");
     }
