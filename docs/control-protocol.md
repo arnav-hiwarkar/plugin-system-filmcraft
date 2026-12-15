@@ -174,13 +174,26 @@ confirmation period still apply.
 
 Packages can show extra controls before **Enable for this clip**. Crosstalk uses an RMS gap to keep the current shot while both microphones are similarly loud. Change the starting microphone weight to adjust its influence. Once analysis completes, choose **Adjust detection…** to change those controls, the switch margin, minimum shot or confirmation period. A unit of 1 in the timing fields is 100 ms. Confirmation must fit the minimum shot. The minimum shot must fit the measured overlap.
 
-**Recalculate and reset cameras** replaces all manual camera choices with a fresh proposal from the two cached energy measurements per 100 ms. No audio is reread. **Keep existing shots** returns to the previous camera choices and discards the pending settings. A proposal without any switches can be adjusted again. Apply stays unavailable until you return to a proposal with switches. The measurements are local to the enabled clip and discarded with the review.
+**Recalculate and reset cameras** replaces all manual camera choices with a fresh proposal from the two cached energy measurements per 100 ms. **Keep existing shots** returns to the previous camera choices and discards the pending settings. The measurements are local to the enabled clip and discarded with the review.
 
-Review the timecodes and choose a camera for each proposed shot. **Apply** joins adjacent choices of
+Review the timecodes and choose a camera for each proposed shot. **Apply Camera Cuts** joins adjacent choices of
 the same camera and edits only the picture in one undo step. Cancel or Escape discards the review.
 The picture outside the overlap and the master audio stay as they were. Reimporting a package
 invalidates prior consent. A changed selection, project revision (including Undo and Redo), or media
 generation requires a fresh review.
+
+For timeline notes, choose **Review microphone regions…**, including when Dialogue proposes no
+camera switches. This uses the same retained 100 ms measurements and estimates quiet, activity
+on one microphone, or overlap from microphone levels. The rows show the start and exclusive end
+of each estimated region and its peak measured level. Change the quiet threshold, overlap level
+difference or minimum region length, then choose **Preview Regions** to review the new settings.
+Only complete analysis windows are included. No audio is reread.
+
+**Add Region Markers** writes labeled ranges to the active sequence in one undo step. Existing
+markers are preserved. A Dialogue marker with the same time range and name is skipped, and an
+all-duplicate proposal creates no undo step. Camera picks, audio and clip timing stay intact.
+**Back to Camera Shots** returns to the picture proposal. Preview and adoption require direct
+interaction with the desktop dialog.
 
 Essential Sound: `essentialSound.inspect`, `essentialSound.setType {type: dialogue|music|sfx|ambience}`,
 `essentialSound.clearType`, `essentialSound.set {key, value}` or `{values: {key: value}}` (keys such as

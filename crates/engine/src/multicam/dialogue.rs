@@ -1,3 +1,5 @@
+mod regions;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,6 +9,7 @@ pub use craft_plugin_review::{Cancellation, Control, ControlKind, PreviewTask};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
+pub use regions::{RegionReview, RegionRow, RegionTuning};
 
 use crate::media_pool::PoolProvider;
 use crate::sync::ANALYSIS_RATE;
@@ -59,6 +62,10 @@ impl Target {
         (self.start, self.end)
     }
 
+    fn measured_samples(&self) -> usize {
+        (self.end - self.start).to_units_floor(SR) as usize / WINDOW * WINDOW
+    }
+
     pub fn check(&self, s: &Session) -> Result<()> {
         if Arc::ptr_eq(&self.project.0, &s.project_instance)
             && Arc::ptr_eq(&self.selection_epoch.0, &s.plugin_selection)
@@ -97,6 +104,7 @@ pub struct Preview {
     shots: Vec<Shot>,
     rate: FrameRate,
     tracks: dialogue::Tracks,
+    regions: Option<RegionReview>,
     controls: Vec<Control>,
     variations: Vec<VariationChoice>,
     tuning: Tuning,
@@ -310,7 +318,7 @@ impl Analysis {
         }
         let q = provider.project.sequence(target.sequence).ok_or(EngineError::NoSequence)?;
         // Only complete lab windows vote. The last angle holds through the fractional tail.
-        let count = (target.end - target.start).to_units_floor(SR) as usize / WINDOW * WINDOW;
+        let count = target.measured_samples();
         let mut tracks = dialogue::Tracks::new(count).map_err(refuse)?;
         if count / WINDOW < tuning.hold_windows {
             return Err(refuse("The overlap is shorter than the minimum shot length in this package."));
@@ -365,7 +373,7 @@ impl Analysis {
         }
         let rate = q.settings.frame_rate;
         let shots = propose(&tracks, &target, rate, &tuning, field.as_ref(), &cancel)?;
-        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, controls, variations, tuning })
+        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, regions: None, controls, variations, tuning })
     }
 }
 
