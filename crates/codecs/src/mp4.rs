@@ -512,6 +512,7 @@ impl Mp4Source {
                 // Non-sequential access: reset and prime with the preceding packets (codec pre-roll:
                 // one packet, or `OPUS_PRE_ROLL` worth for Opus).
                 if st.last_decoded.is_none_or(|l| l + 1 != i) {
+                    st.last_decoded = None;
                     let d = st.decoder.as_mut().ok_or_else(|| CodecError::Decode("no audio decoder".into()))?;
                     d.reset();
                     let from = if a.preroll > 0 {
@@ -520,10 +521,16 @@ impl Mp4Source {
                         i.saturating_sub(1)
                     };
                     for j in from..i {
+                        if filmcraft_media::cancel::cancelled() {
+                            return Err(CodecError::Cancelled);
+                        }
                         if let Ok(prev) = self.read(ti, j) {
                             let _ = d.decode(&prev, 0);
                         }
                     }
+                }
+                if filmcraft_media::cancel::cancelled() {
+                    return Err(CodecError::Cancelled);
                 }
                 let result = st.decoder.as_mut().ok_or_else(|| CodecError::Decode("no audio decoder".into()))?.decode(&data, pk_start.max(0) as u64);
                 st.last_decoded = Some(i);
@@ -636,6 +643,9 @@ impl MediaSource for Mp4Source {
         let held_starts = a.starts.get(..a.held.min(a.starts.len())).unwrap_or_default();
         let mut i = held_starts.partition_point(|&x| x <= s0.max(0)).saturating_sub(1);
         while let Some(sample) = samples.get(i) {
+            if filmcraft_media::cancel::cancelled() {
+                return Err(MediaError::Cancelled);
+            }
             let Some(&pk_start) = a.starts.get(i) else { break };
             if pk_start >= s0.saturating_add(need_i64) {
                 break;
@@ -663,13 +673,14 @@ impl MediaSource for Mp4Source {
             i += 1;
         }
         drop(st);
+        if filmcraft_media::cancel::cancelled() {
+            return Err(MediaError::Cancelled);
+        }
         if src_rate == sample_rate {
-            let mut out = AudioBuffer::silence(sample_rate, ch, frames);
-            for c in 0..ch {
-                out.channels[c]
-                    .copy_from_slice(&src[c][..frames.min(src[c].len())].iter().copied().chain(std::iter::repeat(0.0)).take(frames).collect::<Vec<_>>());
+            for channel in &mut src {
+                channel.truncate(frames);
             }
-            return Ok(out);
+            return Ok(AudioBuffer { sample_rate, channels: src });
         }
         // Resample the local window. Its first sample is presentation sample `p0`; the edit list
         // offset is already in `s0` and must not shift the read position a second time.

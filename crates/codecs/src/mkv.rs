@@ -728,6 +728,7 @@ impl MkvSource {
                 // Non-sequential access: reset and prime with the preceding packets (codec pre-roll:
                 // one packet, or `SeekPreRoll` worth for Opus).
                 if st.last_decoded.is_none_or(|l| l + 1 != i) {
+                    st.last_decoded = None;
                     let d = st.decoder.as_mut().ok_or_else(|| CodecError::Decode("no audio decoder".into()))?;
                     d.reset();
                     let from = if a.preroll > 0 {
@@ -736,10 +737,16 @@ impl MkvSource {
                         i.saturating_sub(1)
                     };
                     for j in from..i {
+                        if filmcraft_media::cancel::cancelled() {
+                            return Err(CodecError::Cancelled);
+                        }
                         if let Ok(prev) = self.read(ti, j) {
                             let _ = d.decode(&prev, 0);
                         }
                     }
+                }
+                if filmcraft_media::cancel::cancelled() {
+                    return Err(CodecError::Cancelled);
                 }
                 let r = st.decoder.as_mut().ok_or_else(|| CodecError::Decode("no audio decoder".into()))?.decode(&data, pk_start.max(0) as u64);
                 match r {
@@ -861,6 +868,9 @@ impl MediaSource for MkvSource {
         let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = a.starts.partition_point(|&x| x <= s0).saturating_sub(1);
         while i < n_packets {
+            if filmcraft_media::cancel::cancelled() {
+                return Err(MediaError::Cancelled);
+            }
             let Some(&pk_start) = a.starts.get(i) else { break };
             if pk_start >= s0.saturating_add(need_i64) {
                 break;
@@ -878,6 +888,9 @@ impl MediaSource for MkvSource {
             i += 1;
         }
         drop(st);
+        if filmcraft_media::cancel::cancelled() {
+            return Err(MediaError::Cancelled);
+        }
         let mut out = AudioBuffer::silence(sample_rate, ch, frames);
         filmcraft_media::resample_window_into(&src, s0, src_rate, start, sample_rate, &mut out.channels);
         Ok(out)

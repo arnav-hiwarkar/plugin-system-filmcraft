@@ -855,6 +855,9 @@ impl MediaSource for MpegSource {
         // units overlapping [s0, s0 + need)
         let mut i = a.starts.partition_point(|&s| s <= s0).saturating_sub(1);
         while i < a.starts.len() && a.starts[i] < s0 + need {
+            if filmcraft_media::cancel::cancelled() {
+                return Err(MediaError::Cancelled);
+            }
             if a.starts[i] + a.lens[i] as i64 > s0 {
                 let pk = self.audio_unit(a, &mut st, i)?;
                 for (c, dst) in src.iter_mut().enumerate() {
@@ -870,6 +873,9 @@ impl MediaSource for MpegSource {
             i += 1;
         }
         drop(st);
+        if filmcraft_media::cancel::cancelled() {
+            return Err(MediaError::Cancelled);
+        }
         let mut out = AudioBuffer::silence(sample_rate, ch, frames);
         if exact {
             for (c, s) in src.into_iter().enumerate() {

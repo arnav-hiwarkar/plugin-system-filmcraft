@@ -656,6 +656,9 @@ impl MediaSource for MxfSource {
         if b > a {
             let mut c0 = 0;
             for &(ti, first) in &self.atracks {
+                if filmcraft_media::cancel::cancelled() {
+                    return Err(MediaError::Cancelled);
+                }
                 let pcm = self.file.read_pcm(&self.bytes, ti, first + a as u64, (b - a) as usize).map_err(|e| MediaError::Decode(e.to_string()))?;
                 for (k, p) in pcm.into_iter().enumerate() {
                     if let Some(dst) = src.get_mut(c0 + k) {
@@ -665,6 +668,9 @@ impl MediaSource for MxfSource {
                 }
                 c0 += self.file.tracks[ti].sound.as_ref().map_or(1, |s| s.channels.max(1) as usize);
             }
+        }
+        if filmcraft_media::cancel::cancelled() {
+            return Err(MediaError::Cancelled);
         }
         if exact {
             out.channels = src;

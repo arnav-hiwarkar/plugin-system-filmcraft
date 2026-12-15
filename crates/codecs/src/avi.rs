@@ -566,6 +566,9 @@ impl MediaSource for AviSource {
         let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = a.starts.partition_point(|&x| x <= s0).saturating_sub(1);
         while let Some(&pk_start) = a.starts.get(i) {
+            if filmcraft_media::cancel::cancelled() {
+                return Err(MediaError::Cancelled);
+            }
             if pk_start >= s0.saturating_add(need_i64) {
                 break;
             }
@@ -582,6 +585,9 @@ impl MediaSource for AviSource {
             i += 1;
         }
         drop(st);
+        if filmcraft_media::cancel::cancelled() {
+            return Err(MediaError::Cancelled);
+        }
         let mut out = AudioBuffer::silence(sample_rate, ch, frames);
         filmcraft_media::resample_window_into(&src, s0, ainfo.sample_rate, start, sample_rate, &mut out.channels);
         Ok(out)
