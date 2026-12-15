@@ -171,11 +171,17 @@ enum Proposal {
 pub struct Preview {
     request: Arc<()>,
     proposal: Proposal,
+    metered: Arc<OnceLock<Vec<Reading>>>,
+    pub sequence_frame: Option<i64>,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
 }
 
 impl Preview {
+    pub fn input_exposure(&self, index: usize) -> Option<f32> {
+        self.metered.get()?.get(index).map(Reading::exposure)
+    }
+
     pub fn curve(&self) -> Option<&Curve> {
         match &self.proposal {
             Proposal::Exposure(curve) => Some(curve),
@@ -210,9 +216,18 @@ impl Enabled {
         &self.offer.controls
     }
 
-    pub fn preview(&mut self, s: &Session, values: &[f32], strength: f32, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
+    pub fn preview(
+        &mut self,
+        s: &Session,
+        values: &[f32],
+        strength: f32,
+        review_frame: i64,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
+        let sequence_frame = self.pulse.map(|range| review_frame.clamp(range.first, range.last));
+        let time = sequence_frame.map_or(self.target.time, |frame| s.sequence_rate().tick_of(frame));
         let settings = match self.offer.settings {
             Settings::Grade { contrast, saturation, .. } => Settings::Grade { contrast, saturation, strength },
             Settings::Pulse { radius, max_stops, cut, .. } => Settings::Pulse { radius, max_stops, cut, strength },
@@ -250,14 +265,14 @@ impl Enabled {
                     return Err("Preview cancelled.".into());
                 }
                 let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
-                let (w, h, rgba) = filmcraft_render::render_sequence_rgba8(&provider.project, target.sequence, target.time, opts, &provider);
+                let (w, h, rgba) = filmcraft_render::render_sequence_rgba8(&provider.project, target.sequence, time, opts, &provider);
                 if cancelled.is_cancelled() || provider.pool.last_change() != target.media {
                     return Err(STALE.into());
                 }
                 if !provider.offline_used().is_empty() {
                     return Err("Relink offline media before previewing a grade.".into());
                 }
-                Ok(Preview { request, proposal, size: [w, h], rgba })
+                Ok(Preview { request, proposal, metered, sequence_frame, size: [w, h], rgba })
             },
             wake,
         )

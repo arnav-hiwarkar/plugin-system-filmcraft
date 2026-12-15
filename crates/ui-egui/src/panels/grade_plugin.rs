@@ -1,10 +1,12 @@
+mod strip;
+
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::grade_plugin::{Channel, Consent, Curve, Enabled, Preview, PreviewTask, PulseRange, Settings, Target};
+use filmcraft_engine::grade_plugin::{Channel, Consent, Enabled, Preview, PreviewTask, PulseRange, Settings, Target};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -65,6 +67,7 @@ impl GradeDialog {
         ui.set_width(448.0);
         ui.label(self.target.label.as_str());
         if let Some(enabled) = &self.enabled {
+            ui.label(enabled.package().status.id.as_str());
             if let Some(range) = enabled.pulse_range() {
                 ui.label(frame_range(range));
             } else {
@@ -73,20 +76,21 @@ impl GradeDialog {
             if self.task.is_some() {
                 ui.spinner();
                 if enabled.is_pulse() {
-                    ui.label(tl!("Measuring exposure and previewing the program frame… Cancel to discard."));
+                    ui.label(tl!("Preparing the private Pulse preview… Cancel to discard."));
                 } else {
                     ui.label(tl!("Rendering the private program frame…"));
                 }
             } else {
-                let mut dirty = ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).changed();
+                let mut dirty =
+                    ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).on_hover_text(tl!("Scales the grading output.")).changed();
+                if !self.values.is_empty() && ui.button(tl!("Reset package controls")).clicked() {
+                    self.values = enabled.package().defaults();
+                    dirty = true;
+                }
                 if !enabled.package().variations.is_empty() {
                     egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(tl!("Variations"));
-                            if ui.button(tl!("Reset controls")).clicked() {
-                                self.values = enabled.package().defaults();
-                                dirty = true;
-                            }
                             for choice in &enabled.package().variations {
                                 if ui.add_enabled(choice.values() != self.values.as_slice(), egui::Button::new(choice.name.as_str())).clicked() {
                                     dirty |= choice.select(&mut self.values);
@@ -106,24 +110,28 @@ impl GradeDialog {
                 for (control, value) in enabled.controls().iter().zip(&mut self.values) {
                     dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
                 }
-                if ui.button(tl!("Preview")).clicked() {
-                    self.action = Some(Action::Preview);
-                    dirty = true;
-                }
                 if dirty {
                     self.preview = None;
                     self.image = None;
                 }
                 if let Some(preview) = &self.preview
-                    && let Some(curve) = preview.curve()
                     && let Some(range) = enabled.pulse_range()
                 {
-                    track_graph(ui, curve, &mut self.channel, range, &mut self.review_frame, enabled.package().required.neighbors);
+                    strip::show(ui, preview, &mut self.channel, range, &mut self.review_frame, enabled.package().required.neighbors);
                     if !preview.has_changes() {
                         ui.label(tl!("No grading change. Adjust the controls or cancel."));
                     }
                 }
+                let preview_label = if enabled.is_pulse() { tl!("Preview review frame") } else { tl!("Preview") };
+                if ui.button(preview_label).clicked() {
+                    self.action = Some(Action::Preview);
+                    self.preview = None;
+                    self.image = None;
+                }
                 if let Some(image) = &self.image {
+                    if let Some(frame) = self.preview.as_ref().and_then(|p| p.sequence_frame) {
+                        ui.label(tlf!("Private program preview · frame {frame}", frame));
+                    }
                     ui.add(egui::Image::from_texture(image).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Program frame with the proposed grade")));
                 }
             }
@@ -256,7 +264,7 @@ impl GradeDialog {
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
                 let wake = ctx.clone();
-                self.task = Some(enabled.preview(&app.session, &self.values, self.strength, move || wake.request_repaint())?);
+                self.task = Some(enabled.preview(&app.session, &self.values, self.strength, self.review_frame, move || wake.request_repaint())?);
             }
         }
         Ok(())
@@ -265,92 +273,6 @@ impl GradeDialog {
 
 fn frame_range(range: PulseRange) -> String {
     tlf!("Sequence frames {first}–{last} (inclusive)", first = range.first, last = range.last)
-}
-
-fn track_graph(ui: &mut egui::Ui, curve: &Curve, selected: &mut Channel, range: PulseRange, review_frame: &mut i64, neighbors: bool) {
-    if curve.tracks().nth(1).is_some() {
-        ui.horizontal_wrapped(|ui| {
-            for (channel, _) in curve.tracks() {
-                if ui.add_enabled(channel != *selected, egui::Button::new(crate::i18n::t(channel.label()))).clicked() {
-                    *selected = channel;
-                }
-            }
-        });
-    }
-    let Some((channel, values)) = curve.tracks().find(|(channel, _)| *channel == *selected) else { return };
-    if values.is_empty() {
-        return;
-    }
-    let unit = match channel {
-        Channel::Exposure => " EV",
-        Channel::Saturation => "%",
-        _ => "",
-    };
-    let neutral = channel.neutral();
-    let (mut low, mut high) = (values[0], values[0]);
-    for &v in values {
-        low = low.min(v);
-        high = high.max(v);
-    }
-    let peak = (high - neutral).abs().max((low - neutral).abs()).max(0.01);
-    ui.label(format!(
-        "{} {} · {} {} · {} {low:.2}–{high:.2}{unit}",
-        values.len(),
-        tl!("frames"),
-        curve.boundaries.len(),
-        tl!("boundaries"),
-        crate::i18n::t(channel.label())
-    ));
-    ui.add(egui::Slider::new(review_frame, range.first..=range.last).text(tl!("Review sequence frame")));
-    let frame = (*review_frame).clamp(range.first, range.last);
-    let index = (frame - range.first) as usize;
-    if let Some(value) = values.get(index) {
-        ui.label(format!("{} {value:.3}{unit}", crate::i18n::t(channel.label())));
-    }
-    if let Some(summary) = curve.meter_summary(index) {
-        ui.label(summary);
-    }
-    if neighbors {
-        egui::CollapsingHeader::new(tl!("Adjacent frame measurements")).show(ui, |ui| {
-            let previous = index.checked_sub(1).filter(|_| curve.boundaries.binary_search(&index).is_err());
-            let next = Some(index + 1).filter(|&next| next < values.len() && curve.boundaries.binary_search(&next).is_err());
-            for (label, neighbor) in [(tl!("Previous frame"), previous), (tl!("Next frame"), next)] {
-                ui.label(label);
-                if let Some(summary) = neighbor.and_then(|i| curve.meter_summary(i)) {
-                    ui.label(summary);
-                } else {
-                    ui.label(tl!("No adjacent measurement within this shot and trim."));
-                }
-            }
-        });
-    }
-    let (rect, hover) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(448.0), 68.0), egui::Sense::hover());
-    let step = rect.width() / values.len() as f32;
-    let base = rect.center().y;
-    let ink = ui.visuals().text_color();
-    let accent = ui.visuals().selection.stroke.color;
-    ui.painter().hline(rect.x_range(), base, (1.0, ink.gamma_multiply(0.45)));
-    for (i, value) in values.iter().enumerate() {
-        let x = rect.left() + step * (i as f32 + 0.5);
-        let end = base - 30.0 * (value - neutral) / peak;
-        ui.painter().vline(x, base.min(end)..=base.max(end), (step.clamp(1.0, 3.0), accent));
-    }
-    for &i in &curve.boundaries {
-        ui.painter().vline(rect.left() + step * i as f32, rect.y_range(), (1.0, ink));
-    }
-    let cursor = rect.left() + step * (index as f32 + 0.5);
-    ui.painter().vline(cursor, rect.y_range(), (2.0, accent));
-    if let Some(at) = hover.hover_pos() {
-        let i = (((at.x - rect.left()) / step.max(0.001)) as usize).min(values.len().saturating_sub(1));
-        if let Some(value) = values.get(i) {
-            let mut note = format!("{} {} · {} {:.3}{unit}", tl!("Frame"), i + 1, crate::i18n::t(channel.label()), value);
-            if let Some(meter) = curve.meter_summary(i) {
-                note.push('\n');
-                note.push_str(&meter);
-            }
-            hover.on_hover_text(note);
-        }
-    }
 }
 
 impl StackDialog for GradeDialog {
