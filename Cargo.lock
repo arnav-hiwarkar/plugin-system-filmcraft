@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "craft-brush-pack"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=981b8b983a5ae2ff923dc04984ce2ad5f50eef91#981b8b983a5ae2ff923dc04984ce2ad5f50eef91"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=e01dd33eb4310bc3b96bbe17b1ec52ec57f49578#e01dd33eb4310bc3b96bbe17b1ec52ec57f49578"
 dependencies = [
  "serde",
  "serde_json",
@@ -1868,7 +1868,7 @@ dependencies = [
 [[package]]
 name = "craft-ext-core"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=981b8b983a5ae2ff923dc04984ce2ad5f50eef91#981b8b983a5ae2ff923dc04984ce2ad5f50eef91"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=e01dd33eb4310bc3b96bbe17b1ec52ec57f49578#e01dd33eb4310bc3b96bbe17b1ec52ec57f49578"
 dependencies = [
  "serde",
  "serde_json",
@@ -1887,7 +1887,7 @@ dependencies = [
 [[package]]
 name = "craft-field"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=981b8b983a5ae2ff923dc04984ce2ad5f50eef91#981b8b983a5ae2ff923dc04984ce2ad5f50eef91"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=e01dd33eb4310bc3b96bbe17b1ec52ec57f49578#e01dd33eb4310bc3b96bbe17b1ec52ec57f49578"
 dependencies = [
  "serde",
 ]
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin-lab"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=981b8b983a5ae2ff923dc04984ce2ad5f50eef91#981b8b983a5ae2ff923dc04984ce2ad5f50eef91"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=e01dd33eb4310bc3b96bbe17b1ec52ec57f49578#e01dd33eb4310bc3b96bbe17b1ec52ec57f49578"
 dependencies = [
  "craft-field",
 ]
@@ -2381,7 +2381,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin-review"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=981b8b983a5ae2ff923dc04984ce2ad5f50eef91#981b8b983a5ae2ff923dc04984ce2ad5f50eef91"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=e01dd33eb4310bc3b96bbe17b1ec52ec57f49578#e01dd33eb4310bc3b96bbe17b1ec52ec57f49578"
 dependencies = [
  "craft-brush-pack",
  "craft-ext-core",

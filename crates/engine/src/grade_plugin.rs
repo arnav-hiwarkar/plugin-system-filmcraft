@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use craft_plugin_review::{Capabilities, Grant, Offer, recipe::Grade, reference::Reference};
+use craft_plugin_review::{Capabilities, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
 use filmcraft_color::WorkingSpace;
 use filmcraft_project::{ClipId, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
@@ -114,7 +114,7 @@ impl Target {
     fn offer(&self, s: &Session) -> Result<Consent, String> {
         let offer = s.plugin_review.offer_one_of(
             &[Reference::Grade, Reference::Pulse],
-            Capabilities { field_v1: true, field_v2: true, sliders: true, colors: true, ..Default::default() },
+            Capabilities { field_v1: true, field_v2: true, sliders: true, colors: true, lut: true, ..Default::default() },
         )?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
@@ -192,9 +192,13 @@ impl Enabled {
     pub fn preview(&mut self, s: &Session, values: &[f32], strength: f32, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
-        let settings = self.offer.settings;
+        let settings = match self.offer.settings {
+            Settings::Grade { contrast, saturation, .. } => Settings::Grade { contrast, saturation, strength },
+            Settings::Pulse { radius, max_stops, cut, .. } => Settings::Pulse { radius, max_stops, cut, strength },
+            _ => return Err("Choose a Grade or Pulse package.".into()),
+        };
         let metered = self.metered.clone();
-        let field = self.grant.field_with(&s.plugin_review, &self.target, values)?;
+        let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
         let name = self.offer.status.id.clone();
@@ -207,14 +211,14 @@ impl Enabled {
                     return Err("Preview cancelled.".into());
                 }
                 let proposal = match settings {
-                    Settings::Grade { contrast, saturation, .. } => Proposal::Table(Grade::bake(field.as_ref(), contrast, saturation, strength)?.cube().into()),
+                    Settings::Grade { .. } => Proposal::Table(program.grade()?.cube().into()),
                     Settings::Pulse { radius, max_stops, cut, .. } => {
                         if metered.get().is_none() {
                             let readings = pulse::measure(&provider, &target, &cancelled)?;
                             let _ = metered.set(readings);
                         }
                         let readings = metered.get().ok_or("Meter the clip again.")?;
-                        let curve = Pulse { radius, max_stops, cut, strength }.correct(readings, field.as_ref())?;
+                        let curve = Pulse { radius, max_stops, cut, strength }.correct(readings, program.field())?;
                         Proposal::Exposure(curve)
                     }
                     _ => return Err("Choose a Grade or Pulse package.".into()),
