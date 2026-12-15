@@ -136,7 +136,17 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
 }
 
 fn control_rows(rows: &mut Vec<Param>, controls: &[Control]) {
+    let mut section = "";
     for (i, control) in controls.iter().enumerate() {
+        let next = control.style.section.as_str();
+        if next != section {
+            if next.is_empty() {
+                rows.push(Param::section_end(format!("custom.section.end.{i}")));
+            } else {
+                rows.push(Param::new(format!("custom.section.{i}"), next.to_owned(), ParamKind::Section));
+            }
+            section = next;
+        }
         let (min, max, v) = (f64::from(control.min), f64::from(control.max), f64::from(control.default));
         let kind = match &control.kind {
             ControlKind::Continuous => ParamKind::number(Some(min), Some(max), v, (max - min) / 100.0, 4),
@@ -146,7 +156,11 @@ fn control_rows(rows: &mut Vec<Param>, controls: &[Control]) {
             }
             ControlKind::Toggle => ParamKind::choice(vec![("0".into(), tl!("Off").into()), ("1".into(), tl!("On").into())], Some(v.to_string())),
         };
-        rows.push(Param::new(format!("custom.{i}"), control.label.clone(), kind).choice_submits_on_enter(false).not_remembered());
+        let row = Param::new(format!("custom.{i}"), control.label.clone(), kind).choice_submits_on_enter(false).not_remembered();
+        rows.push(if control.style.hint.is_empty() { row } else { row.tooltip(control.style.hint.clone()) });
+    }
+    if !section.is_empty() {
+        rows.push(Param::section_end("custom.section.end"));
     }
 }
 
