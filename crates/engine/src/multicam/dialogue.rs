@@ -1,3 +1,4 @@
+mod ducking;
 mod regions;
 
 use std::path::Path;
@@ -6,6 +7,8 @@ use std::sync::Arc;
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
 use craft_plugin_review::{Adapter, Grant, Offer, Settings, Status, VariationChoice, recipe::Field, reference::Reference};
 pub use craft_plugin_review::{Cancellation, Control, ControlKind, PreviewTask};
+use ducking::AudioTarget;
+pub use ducking::{DuckingKey, DuckingReview, DuckingTuning};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
@@ -105,6 +108,8 @@ pub struct Preview {
     rate: FrameRate,
     tracks: dialogue::Tracks,
     regions: Option<RegionReview>,
+    audio: Option<AudioTarget>,
+    ducking: Option<DuckingReview>,
     region_defaults: RegionTuning,
     controls: Vec<Control>,
     variations: Vec<VariationChoice>,
@@ -114,6 +119,10 @@ pub struct Preview {
 pub struct Consent {
     offer: Offer,
     target: Target,
+    microphones: [String; 2],
+    microphone_access: [bool; 2],
+    audio: Option<AudioTarget>,
+    allow_ducking: bool,
 }
 
 impl Consent {
@@ -133,17 +142,48 @@ impl Consent {
         &self.offer.controls
     }
 
-    pub fn enable(self, s: &mut Session) -> Result<Analysis> {
-        let defaults: Vec<_> = self.controls().iter().map(|control| control.default).collect();
-        self.enable_with(s, &defaults)
+    pub fn microphones(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.microphones.iter().map(String::as_str).zip(self.microphone_access)
     }
 
-    pub fn enable_with(self, s: &mut Session, values: &[f32]) -> Result<Analysis> {
+    pub fn toggle_microphone(&mut self, index: usize) {
+        if let Some(allowed) = self.microphone_access.get_mut(index) {
+            *allowed = !*allowed;
+        }
+    }
+
+    pub fn can_enable(&self) -> bool {
+        self.microphone_access.into_iter().all(|allowed| allowed)
+    }
+
+    pub fn ducking_scope(&self) -> Option<(&str, (Tick, Tick), bool)> {
+        self.audio.as_ref().map(|audio| (audio.label(), audio.range(), self.allow_ducking))
+    }
+
+    pub fn toggle_ducking(&mut self) {
+        if self.audio.is_some() {
+            self.allow_ducking = !self.allow_ducking;
+        }
+    }
+
+    pub fn enable_with(self, s: &Session, values: &[f32]) -> Result<Analysis> {
+        if !self.can_enable() {
+            return Err(refuse("Review and allow both microphone inputs before enabling."));
+        }
         self.target.check(s)?;
         let input = input(s)?;
         if input.target != self.target {
             return Err(stale());
         }
+        let audio = if self.allow_ducking {
+            let reviewed = self.audio.ok_or_else(stale)?;
+            if AudioTarget::capture(s, &self.target).as_ref() != Some(&reviewed) {
+                return Err(stale());
+            }
+            Some(reviewed)
+        } else {
+            None
+        };
         let source_start = input.clip.source_time_at(input.target.start);
         let microphones = input.microphones.map(Clone::clone);
         let (target, cameras) = (input.target, input.cameras);
@@ -159,13 +199,14 @@ impl Consent {
             _ => RegionTuning::default(),
         };
         Ok(Analysis {
+            audio,
             region_defaults,
             field,
             grant,
             controls: self.offer.controls,
             variations: self.offer.variations,
             tuning: Tuning { hold_windows, confirm_windows, margin_db, custom: values.to_vec() },
-            provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording(),
+            provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources(microphones.iter().map(|mic| mic.item)).recording(),
             source_start,
             target,
             cameras,
@@ -184,8 +225,21 @@ pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, 
 
 pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
-    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV4).map_err(|e| refuse(&e))?;
-    Ok(Consent { offer, target: target.clone() })
+    let input = input(s)?;
+    if input.target != *target {
+        return Err(stale());
+    }
+    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV5).map_err(|e| refuse(&e))?;
+    let [left, right] = input.microphones;
+    let [first, second] = input.cameras;
+    Ok(Consent {
+        offer,
+        target: target.clone(),
+        microphones: [format!("{first} · {}", left.name), format!("{second} · {}", right.name)],
+        microphone_access: [false; 2],
+        audio: AudioTarget::capture(s, target),
+        allow_ducking: false,
+    })
 }
 
 struct Input<'a> {
@@ -301,6 +355,7 @@ fn input(s: &Session) -> Result<Input<'_>> {
 }
 
 pub struct Analysis {
+    audio: Option<AudioTarget>,
     field: Option<Field>,
     grant: Grant<Target>,
     controls: Vec<Control>,
@@ -320,7 +375,7 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let Self { field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
+        let Self { audio, field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
         let cancel = grant.cancellation();
         if cancel.is_cancelled() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
@@ -355,6 +410,9 @@ impl Analysis {
             if cancel.is_cancelled() || !keep_reading(100 * offset / count) {
                 return Err(refuse("Analysis cancelled."));
             }
+            if provider.pool.last_change() != target.media_revision {
+                return Err(stale());
+            }
             let n = (count - offset).min(ANALYSIS_RATE as usize);
             let mut signals = [dialogue::Levels::default(), dialogue::Levels::default()];
             for ((mic, src), signal) in microphones.iter().zip(&sources).zip(&mut signals) {
@@ -382,7 +440,21 @@ impl Analysis {
         }
         let rate = q.settings.frame_rate;
         let shots = propose(&tracks, &target, rate, &tuning, field.as_ref(), &cancel)?;
-        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, regions: None, region_defaults, controls, variations, tuning })
+        Ok(Preview {
+            grant: Some(grant),
+            target,
+            cameras,
+            shots,
+            rate,
+            tracks,
+            regions: None,
+            audio,
+            ducking: None,
+            region_defaults,
+            controls,
+            variations,
+            tuning,
+        })
     }
 }
 

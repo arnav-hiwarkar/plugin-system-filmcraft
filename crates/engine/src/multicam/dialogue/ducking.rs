@@ -1,0 +1,188 @@
+use craft_plugin_lab::dialogue::WINDOW;
+use filmcraft_audio_dsp::ducking::{activity, duck_keyframes};
+use filmcraft_project::{ClipId, ItemId, ItemKind, Keyframe, Param, ParamValue, TrackId, TrackItem};
+use filmcraft_time::Tick;
+
+use super::{Preview, SR, Target, normal, refuse, stale};
+use crate::{Result, Session};
+
+const FADE_SECONDS: f64 = 0.2;
+const WINDOW_SECONDS: f32 = WINDOW as f32 / SR as f32;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AudioTarget {
+    track: TrackId,
+    clip: ClipId,
+    source: ItemId,
+    source_in: Tick,
+    label: String,
+    start: Tick,
+    end: Tick,
+    level_db: f64,
+}
+
+fn level(clip: &TrackItem) -> Option<&Param> {
+    let volume = clip.effect("volume")?;
+    if !volume.enabled || volume.param("bypass").is_none_or(|bypass| bypass.is_animated() || bypass.value.as_bool() != Some(false)) {
+        return None;
+    }
+    volume.param("level").filter(|param| !param.is_animated() && param.value.as_f64().is_some_and(|db| (-96.0..=15.0).contains(&db)))
+}
+
+impl AudioTarget {
+    pub(super) fn capture(s: &Session, target: &Target) -> Option<Self> {
+        let sequence = s.project.sequence(target.sequence)?;
+        let mut selected = target.selection.iter().filter_map(|id| sequence.audio_tracks.iter().find_map(|track| track.item(*id).map(|clip| (track, clip))));
+        let (track, clip) = selected.next().filter(|_| selected.next().is_none())?;
+        let ItemKind::Media(media) = &s.project.item(clip.item)?.kind else { return None };
+        if !normal(clip)
+            || track.locked
+            || !track.enabled
+            || track.muted
+            || media.offline
+            || s.media.offline_status(clip.item).is_some()
+            || media.info.audio_streams.get(clip.audio_stream).is_none_or(|stream| stream.channels == 0)
+            || clip.source_in < Tick::ZERO
+            || clip.source_out() > media.info.duration
+            || clip.essential.as_ref().is_some_and(|essential| essential.mute)
+            || filmcraft_render::remix::is_remixed(clip)
+            || track.transitions.iter().any(|edge| edge.from == Some(clip.id) || edge.to == Some(clip.id))
+        {
+            return None;
+        }
+        let start = clip.start.max(target.start);
+        let end = clip.end().min(target.start + Tick::from_units(target.measured_samples() as i64, SR));
+        if (end - start).seconds() <= 2.0 * FADE_SECONDS {
+            return None;
+        }
+        Some(Self {
+            track: track.id,
+            clip: clip.id,
+            source: clip.item,
+            source_in: clip.source_in,
+            label: format!("{} · {}", track.name, clip.name),
+            start,
+            end,
+            level_db: level(clip)?.value.as_f64()?,
+        })
+    }
+
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub(super) fn range(&self) -> (Tick, Tick) {
+        (self.start, self.end)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct DuckingTuning {
+    pub floor_db: f32,
+    pub reduction_db: f64,
+}
+
+pub struct DuckingKey {
+    pub time: Tick,
+    pub level_db: f64,
+}
+
+pub struct DuckingReview {
+    pub tuning: DuckingTuning,
+    keys: Vec<DuckingKey>,
+}
+
+impl DuckingReview {
+    pub fn keys(&self) -> &[DuckingKey] {
+        &self.keys
+    }
+}
+
+impl Preview {
+    pub fn ducking_scope(&self) -> Option<(&str, (Tick, Tick))> {
+        self.audio.as_ref().map(|audio| (audio.label(), audio.range()))
+    }
+
+    pub fn ducking_review(&self) -> Option<&DuckingReview> {
+        self.ducking.as_ref()
+    }
+
+    pub fn clear_ducking_review(&mut self) {
+        self.ducking = None;
+    }
+
+    fn checked_audio(&self, s: &Session) -> Result<&AudioTarget> {
+        self.check(s)?;
+        let audio = self.audio.as_ref().ok_or_else(|| refuse("Allow Volume keyframes on a selected audio clip before enabling Dialogue."))?;
+        if AudioTarget::capture(s, &self.target).as_ref() != Some(audio) {
+            return Err(stale());
+        }
+        Ok(audio)
+    }
+
+    pub fn review_ducking(&mut self, s: &Session, tuning: DuckingTuning) -> Result<()> {
+        self.clear_ducking_review();
+        let audio = self.checked_audio(s)?;
+        if !(-90.0..=-6.0).contains(&tuning.floor_db) || !(1.0..=24.0).contains(&tuning.reduction_db) {
+            return Err(refuse("Choose a threshold from -90 to -6 dBFS and a reduction from 1 to 24 dB."));
+        }
+        let cancel = self.grant.as_ref().ok_or_else(stale)?.cancellation();
+        let mut envelope = Vec::new();
+        for [left, right] in self.tracks.levels() {
+            if cancel.is_cancelled() {
+                return Err(refuse("Analysis cancelled."));
+            }
+            envelope.push(20.0 * left.max(right).max(1e-6).log10());
+        }
+        let offset = (audio.start - self.target.start).seconds();
+        let duration = (audio.end - audio.start).seconds();
+        let regions: Vec<_> = activity(&envelope, WINDOW_SECONDS, tuning.floor_db, (WINDOW_SECONDS * 2.0).next_down(), 0.0)
+            .into_iter()
+            .map(|(first, last)| ((first - offset).max(FADE_SECONDS), (last - offset).min(duration - FADE_SECONDS)))
+            .filter(|(first, last)| last - first >= f64::from(WINDOW_SECONDS.next_down()))
+            .collect();
+        let mut keys: Vec<_> = duck_keyframes(&regions, 0.0, duration, audio.level_db, tuning.reduction_db, FADE_SECONDS)
+            .into_iter()
+            .map(|(seconds, level_db)| DuckingKey { time: (audio.start + Tick::from_seconds_f64(seconds)).min(audio.end - Tick(1)), level_db })
+            .collect();
+        let [first, inner @ .., last] = keys.as_mut_slice() else {
+            return Err(refuse("No sustained microphone activity fits this audio clip and its fades at the chosen threshold."));
+        };
+        first.level_db = audio.level_db;
+        last.level_db = audio.level_db;
+        if first.time < audio.start || inner.is_empty() || keys.windows(2).any(|pair| pair[0].time >= pair[1].time) {
+            return Err(refuse("The proposed Volume keys could not be kept inside the reviewed range."));
+        }
+        self.checked_audio(s)?;
+        self.ducking = Some(DuckingReview { tuning, keys });
+        Ok(())
+    }
+
+    pub fn apply_ducking(&mut self, s: &mut Session, tuning: DuckingTuning) -> Result<usize> {
+        let audio = self.checked_audio(s)?.clone();
+        let review =
+            self.ducking.take().filter(|review| review.tuning == tuning).ok_or_else(|| refuse("Preview the current ducking settings before applying."))?;
+        let grant = self.grant.take().ok_or_else(stale)?;
+        grant.finish(&s.plugin_review, &self.target).map_err(|e| refuse(&e))?;
+        let media = s.media.clone();
+        let count = s.edit_sequence("Apply Dialogue Ducking", |sequence, _, _| {
+            if media.last_change() != self.target.media_revision {
+                return Err(stale());
+            }
+            let clip = sequence.audio_tracks.iter_mut().find(|track| track.id == audio.track).and_then(|track| track.item_mut(audio.clip)).ok_or_else(stale)?;
+            if clip.item != audio.source || clip.source_in != audio.source_in || level(clip).and_then(|param| param.value.as_f64()) != Some(audio.level_db) {
+                return Err(stale());
+            }
+            let keys: Vec<_> = review.keys.into_iter().map(|key| Keyframe::new(clip.source_time_at(key.time), ParamValue::Float(key.level_db))).collect();
+            let count = keys.len();
+            clip.effect_mut("volume").and_then(|volume| volume.param_mut("level")).ok_or_else(stale)?.keyframes = keys;
+            if media.last_change() != self.target.media_revision {
+                return Err(stale());
+            }
+            Ok(count)
+        })?;
+        s.sync_persistence();
+        s.previews.live.publish_project(s.project.clone());
+        Ok(count)
+    }
+}

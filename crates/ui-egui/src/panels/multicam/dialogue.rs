@@ -1,3 +1,4 @@
+mod ducking;
 mod regions;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,6 +32,7 @@ enum Review {
     Shots,
     Detection,
     Regions { page: usize },
+    Ducking { page: usize },
 }
 
 impl Stage {
@@ -91,12 +93,19 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             if let Some(summary) = consent.field_summary() {
                 rows.push(Param::read_only_text("program", tl!("Program"), summary.to_owned()));
             }
-            rows.push(Param::read_only_text("permission", tl!("Permission"), consent.permission()).action("enable", tl!("Enable for this clip")));
+            rows.push(Param::read_only_text("permission", tl!("Package permission"), consent.permission()));
+            ducking::consent_rows(&mut rows, consent, &region_time);
+            if consent.can_enable() {
+                rows.push(Param::read_only_text("enable", "", "").hide_caption().action("enable", tl!("Enable for this clip")));
+            }
         }
         let (ok_label, can_apply) = match &*view {
             Stage::Ready { preview, review: Review::Shots } => {
                 rows.push(Param::read_only_text("detection", "", "").hide_caption().action("tune", tl!("Adjust detection…")));
                 rows.push(Param::read_only_text("regions", "", "").hide_caption().action("regions", tl!("Review microphone regions…")));
+                if preview.ducking_scope().is_some() {
+                    rows.push(Param::read_only_text("ducking", "", "").hide_caption().action("ducking", tl!("Review audio ducking…")));
+                }
                 if preview.has_switches() {
                     rows.extend(shot_rows(preview, fields, &tc, end));
                 }
@@ -109,6 +118,9 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             Stage::Ready { preview, review: Review::Regions { page } } => {
                 let can_apply = regions::show(&mut rows, preview, fields, *page, &region_time);
                 (tl!("Add Region Markers"), can_apply)
+            }
+            Stage::Ready { preview, review: Review::Ducking { page } } => {
+                (tl!("Apply Audio Ducking"), ducking::show(&mut rows, preview, fields, *page, &region_time))
             }
             _ => (tl!("Apply"), false),
         };
@@ -226,9 +238,7 @@ impl Owner {
     fn imported(&self, app: &FilmcraftApp, form: &mut HostedParamDialog, result: Result<PluginReviewStatus, String>) {
         let (stage, note) = match result {
             Ok(status) => match dialogue::offer(&app.session, &self.target) {
-                Ok(consent) => {
-                    (Stage::Offered(consent), tl!("Enable to analyze this clip’s microphones and review camera shots or activity regions.").to_owned())
-                }
+                Ok(consent) => (Stage::Offered(consent), tl!("Review the two microphones and any audio edit permission before enabling.").to_owned()),
                 Err(e) => (Stage::Imported(status), e.to_string()),
             },
             Err(e) => (Stage::Off, tlf!("Could not import the Dialogue package: {e}", e)),
@@ -248,6 +258,9 @@ impl Owner {
         let Stage::Offered(current) = &*stage else {
             return Err(tl!("Import a Dialogue package first.").into());
         };
+        if !current.can_enable() {
+            return Err(tl!("Allow both microphone inputs before enabling.").into());
+        }
         let values = custom_values(form.fields(), current.controls())?;
         let consent = match std::mem::replace(&mut *stage, Stage::Off) {
             Stage::Offered(consent) => consent,
@@ -256,7 +269,7 @@ impl Owner {
                 return Err(tl!("Import a Dialogue package first.").into());
             }
         };
-        let analysis = consent.enable_with(&mut app.session, &values).map_err(|e| e.to_string())?;
+        let analysis = consent.enable_with(&app.session, &values).map_err(|e| e.to_string())?;
         self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
         let wake = self.ctx.clone();
@@ -394,7 +407,18 @@ impl Drop for Owner {
 impl FormOwner for Owner {
     fn edited(&mut self, _: &mut FilmcraftApp, form: &mut HostedParamDialog, keys: &[String]) {
         let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
-        let Stage::Ready { preview, review: Review::Regions { page } } = &mut *stage else { return };
+        let Stage::Ready { preview, review } = &mut *stage else { return };
+        if let Review::Ducking { page } = review {
+            if keys.iter().any(|key| ducking::TUNING_FIELDS.contains(&key.as_str())) {
+                preview.clear_ducking_review();
+                *page = 0;
+                let note = tl!("Ducking settings changed. Preview the new Volume keyframes before applying.");
+                form.set_notes(vec![note.into()]);
+                announce(&self.ctx, note.to_owned(), Politeness::Polite);
+            }
+            return;
+        }
+        let Review::Regions { page } = review else { return };
         if keys.iter().any(|key| key == regions::FILTER) {
             *page = 0;
         }
@@ -420,6 +444,8 @@ impl FormOwner for Owner {
             key if key.starts_with("regions.") => Some(self.regions(app, form, id)),
             "tune" | "recalculate" | "keep" => Some(self.tune(app, form, id)),
             key if key.starts_with("choose.") => Some(self.tune(app, form, id)),
+            "ducking" => Some(self.ducking(app, form, id)),
+            key if key.starts_with("ducking.") => Some(self.ducking(app, form, id)),
             _ => None,
         };
         if let Some(result) = review {
@@ -458,6 +484,29 @@ impl FormOwner for Owner {
             "enable" => {
                 if let Err(e) = self.start(app, form) {
                     form.set_notes(vec![e.into()]);
+                }
+            }
+            "mic.0" | "mic.1" | "allow.ducking" => {
+                if let Stage::Offered(consent) = &mut *self.stage.lock().unwrap_or_else(|e| e.into_inner()) {
+                    match id {
+                        "mic.0" => consent.toggle_microphone(0),
+                        "mic.1" => consent.toggle_microphone(1),
+                        _ => consent.toggle_ducking(),
+                    }
+                    let note = if id == "allow.ducking" {
+                        if consent.ducking_scope().is_some_and(|(_, _, allowed)| allowed) {
+                            tl!("Volume keyframes allowed on the reviewed audio clip.")
+                        } else {
+                            tl!("Volume keyframe permission is off.")
+                        }
+                    } else if consent.can_enable() {
+                        tl!("Both microphone inputs are allowed. Dialogue can now be enabled.")
+                    } else {
+                        tl!("Dialogue needs permission for both microphone inputs.")
+                    };
+                    announce(&self.ctx, note.to_owned(), Politeness::Polite);
+                    form.set_notes(vec![note.into()]);
+                    self.ctx.request_repaint();
                 }
             }
             _ => {}
@@ -547,6 +596,10 @@ impl FormOwner for Owner {
                 preview.apply_region_markers(&mut app.session, tuning).map(|n| tlf!("Added {n} Dialogue region markers.", n))
             }
             Review::Detection => return Accepted::Refused(tl!("Finish adjusting detection before applying edits.").into()),
+            Review::Ducking { .. } => {
+                let Some(tuning) = ducking::tuning(&result.fields) else { return Accepted::Refused(tl!("Check the ducking settings.").into()) };
+                preview.apply_ducking(&mut app.session, tuning).map(|n| tlf!("Added {n} Volume keyframes to the selected audio clip.", n))
+            }
         };
         match applied {
             Ok(status) => {

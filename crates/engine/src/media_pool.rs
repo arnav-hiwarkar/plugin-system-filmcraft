@@ -1013,25 +1013,25 @@ impl MediaPool {
         Ok((source, record))
     }
 
-    /// A copy of `item`'s file for a background job: the file opened again through the host's
-    /// reader, with decoders and decoded frames of its own, closed when the job drops it. None
-    /// when the item shares the pool's source instead: not a file (a generator), made offline, an
-    /// image sequence, a host without a reader (the browser), a format that would be read whole,
-    /// or a file that does not open or that the pool last saw offline (the pool's source renders
-    /// the slate and says why, so the job shows what the monitors show). `as_of` is the
-    /// [`Self::last_change`] that the job took with `p`.
-    fn own_source(&self, p: &Project, item: ItemId, services: &dyn Services, as_of: u64) -> Option<OwnCopy> {
+    fn own_source(&self, p: &Project, item: ItemId, services: &dyn Services, as_of: u64, private: bool) -> Option<OwnCopy> {
         let (item, m, _) = p.resolve_media(item)?;
         let MediaRef::File { path } = &m.media else { return None };
-        if m.offline || m.info.kind == filmcraft_media::MediaKind::ImageSequence || self.offline_status(item).is_some() {
+        if m.offline || self.offline_status(item).is_some() {
             return None;
         }
         // read before the file opens, as [`Self::open_copy`] does
         let seen = self.generation_as_of(item, as_of);
         let file = self.follow_media(path).ok()?;
-        let reader = services.reader(&file)?.ok()?;
-        let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let src = filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, 0).ok()?;
+        let src = if m.info.kind == filmcraft_media::MediaKind::ImageSequence {
+            if !private || services.file_loader().is_none() {
+                return None;
+            }
+            self.open_media_file(m, &file, &p.item(item)?.name, services).ok()?
+        } else {
+            let reader = services.reader(&file)?.ok()?;
+            let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
+            filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, 0).ok()?
+        };
         let (source, state, _) = self.unsupported_as_slate(item, path, with_item_raw_settings(src, m, path));
         state.bound.store(seen, Ordering::Relaxed);
         Some(OwnCopy { source, state })
@@ -1114,8 +1114,13 @@ pub struct PoolProvider {
     /// the offline record it first had as the pool's source was handed out for it: the pool keeps
     /// only the item's latest, which a change of the item while the job runs clears.
     used: Option<Mutex<BTreeMap<ItemId, Option<OfflineStatus>>>>,
-    /// Per media item, its own copy or None to share the pool's source ([`PoolProvider::own_sources`]).
-    own: Option<Mutex<HashMap<ItemId, Option<OwnCopy>>>>,
+    own: Option<OwnedSources>,
+}
+
+#[derive(Default)]
+struct OwnedSources {
+    copies: Mutex<HashMap<ItemId, Option<OwnCopy>>>,
+    allowed: Option<Vec<ItemId>>,
 }
 
 impl PoolProvider {
@@ -1123,7 +1128,12 @@ impl PoolProvider {
     /// instead of the source the monitors read: a background job then never makes them wait for
     /// its frames, or seek their decoder away from the playhead. The copies close with the provider.
     pub fn own_sources(mut self) -> Self {
-        self.own = self.full_res.then(Mutex::default);
+        self.own = self.full_res.then(OwnedSources::default);
+        self
+    }
+
+    pub(crate) fn private_sources(mut self, items: impl IntoIterator<Item = ItemId>) -> Self {
+        self.own = Some(OwnedSources { allowed: Some(items.into_iter().collect()), ..Default::default() });
         self
     }
 
@@ -1143,15 +1153,14 @@ impl PoolProvider {
         MediaPool::made_offline_status(&self.project, id)
     }
 
-    /// This provider's own copy of `media`'s file, opened the first time it is asked for; None
-    /// when it shares the pool's source.
     fn own_copy(&self, media: ItemId) -> Option<OwnCopy> {
         // opened under the lock: the job's threads open each file once
-        let mut own = self.own.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner);
+        let sources = self.own.as_ref()?;
+        let mut own = sources.copies.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(copy) = own.get(&media) {
             return copy.clone();
         }
-        let copy = self.pool.own_source(&self.project, media, &*self.services, self.as_of);
+        let copy = self.pool.own_source(&self.project, media, &*self.services, self.as_of, sources.allowed.is_some());
         // the host is still fetching the file's bytes (the browser): try again next time
         if copy.is_some() || !filmcraft_media::pending::is_set() {
             own.insert(media, copy.clone());
@@ -1167,7 +1176,7 @@ impl PoolProvider {
     pub fn offline_used(&self) -> Vec<OfflineMedia> {
         let Some(used) = &self.used else { return Vec::new() };
         let used = used.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let own = self.own.as_ref().map(|own| own.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_default();
+        let own = self.own.as_ref().map(|own| own.copies.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_default();
         used.into_iter()
             .filter_map(|(id, seen)| {
                 let st = self.made_offline_in(id).or(seen).or_else(|| match own.get(&id) {
@@ -1188,11 +1197,16 @@ impl PoolProvider {
 
 impl filmcraft_render::SourceProvider for PoolProvider {
     fn source(&self, item: ItemId) -> Option<SharedSource> {
+        let allowed = self.own.as_ref().and_then(|sources| sources.allowed.as_ref());
+        if allowed.is_some_and(|items| !items.contains(&item)) {
+            return None;
+        }
         let media = self.project.resolve_media(item).map(|(media, _, _)| media);
         let own = media.and_then(|media| self.own_copy(media));
         let shared = own.is_none();
         let src = match own {
             Some(copy) => Some(copy.source),
+            None if allowed.is_some() => None,
             None if self.full_res => self.pool.full_res_source(&self.project, item, &*self.services),
             None => self.pool.source_for(&self.project, item, &*self.services),
         };
