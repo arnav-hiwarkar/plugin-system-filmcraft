@@ -113,27 +113,44 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV3)?;
-        if matches!(offer.settings, Settings::Pulse { .. }) {
-            pulse::plan(&s.project, self)?;
-        }
-        Ok(Consent { target: self.clone(), offer })
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV4)?;
+        let pulse = if matches!(offer.settings, Settings::Pulse { .. }) { Some(pulse::plan(&s.project, self)?.range(self.time)) } else { None };
+        Ok(Consent { target: self.clone(), offer, pulse })
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct PulseRange {
+    pub first: i64,
+    pub last: i64,
+    pub playhead: i64,
 }
 
 pub struct Consent {
     target: Target,
-    pub offer: Offer,
+    offer: Offer,
+    pulse: Option<PulseRange>,
 }
 
 impl Consent {
-    pub fn enable(self, s: &Session) -> Result<Enabled, String> {
+    pub fn package(&self) -> &Offer {
+        &self.offer
+    }
+
+    pub fn pulse_range(&self) -> Option<PulseRange> {
+        self.pulse
+    }
+
+    pub fn enable(self, s: &Session, allow_neighbors: bool) -> Result<Enabled, String> {
         self.target.check(s)?;
         if Target::capture(s)? != self.target {
             return Err(STALE.into());
         }
+        if self.offer.required.neighbors && (!allow_neighbors || self.pulse.is_none()) {
+            return Err("Allow adjacent frame measurements for this Pulse package before enabling.".into());
+        }
         let grant = s.plugin_review.enable(&self.offer, self.target.clone())?;
-        Ok(Enabled { grant, target: self.target, offer: self.offer, request: None, metered: Arc::new(OnceLock::new()) })
+        Ok(Enabled { grant, target: self.target, offer: self.offer, pulse: self.pulse, request: None, metered: Arc::new(OnceLock::new()) })
     }
 }
 
@@ -141,6 +158,7 @@ pub struct Enabled {
     grant: Grant<Target>,
     target: Target,
     offer: Offer,
+    pulse: Option<PulseRange>,
     request: Option<Arc<()>>,
     metered: Arc<OnceLock<Vec<Reading>>>,
 }
@@ -172,8 +190,13 @@ impl Preview {
 
 impl Enabled {
     pub fn is_pulse(&self) -> bool {
-        matches!(self.offer.settings, Settings::Pulse { .. })
+        self.pulse.is_some()
     }
+
+    pub fn pulse_range(&self) -> Option<PulseRange> {
+        self.pulse
+    }
+
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.target.check(s).inspect_err(|_| self.grant.cancel())?;
         self.grant.check(&s.plugin_review, &self.target).map(drop)
@@ -196,7 +219,7 @@ impl Enabled {
             _ => return Err("Choose a Grade or Pulse package.".into()),
         };
         let metered = self.metered.clone();
-        let signals = self.offer.required.frame_signals;
+        let signals = self.offer.required.frame_signals || self.offer.required.neighbors;
         let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();

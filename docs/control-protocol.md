@@ -155,8 +155,9 @@ Choose **Import bundled Pulse** or the Lantern package, review and enable. Meter
 the clip at up to 192 pixels on the long side from original media. Later previews reuse
 the 8 × 6 measurements for this grant. They can still read the current program frame.
 
-Inspect the exposure bars before applying. Hover to read the signed stop correction for a
-frame. Vertical markers show shot boundaries inferred from image changes. Apply inserts
+Inspect the exposure bars before applying. The **Review sequence frame** slider reads the proposed
+setting for one frame without moving the editor playhead. The dialog shows the inclusive frame range
+for the selected trim. Vertical markers show shot boundaries inferred from image changes. Apply inserts
 one Color Grading effect with editable controls, leaving other clips and audio alone.
 A proposal with every channel at neutral cannot be applied. Cancel discards all measurements. Shot detection can
 mistake rapid motion or intentional flashes for cuts.
@@ -414,7 +415,7 @@ or **Footlights.craftplugin** for a correction driven by each frame’s brightne
 permission for color and tone, then enable for this clip. Use the channel buttons to
 inspect Exposure, Temperature, Tint, Saturation, Contrast, Highlights and Shadows.
 The center line represents the neutral value, 100% for saturation and zero elsewhere.
-Hover a bar to read the exact setting. Changing the displayed track keeps the preview.
+Use **Review sequence frame** or hover a bar to read the exact setting. Changing the displayed track or review frame keeps the preview.
 Changing a slider requires a new preview. Apply stores varying tracks as native keys,
 constant tracks as single controls. One Undo removes the effect.
 
@@ -426,4 +427,10 @@ With Panel enabled, use **Adjust detection… → Use** beside a variation. Chec
 
 Select a normal-speed Rec.709 clip of 3–360 whole frames under the playhead. Open **Clip → Color Grade Plugin…** and choose **Cast**, **Rangefinder** or **Refrain**. Review the measurement permission and enable for this clip. Hover the proposed grading tracks to see the frame number, mean linear RGB, shares of dark and bright cells, tonal range and position within the shot. Changing the mix reuses the same readings for this grant. Check frames on both sides of a cut before applying. Cancel discards the proposal. Apply adds a single editable Color Grading effect in one undo step.
 
-Only programs declaring these measurements request the additional analysis. The kit computes the statistics during the same pass over the scaled picture. No audio, full frames or media handles enter the program.
+Packages that request previous and next frame signals also require **Allow previous and next frame
+measurements** before **Enable for this clip**. The permission covers only this selected clip’s trimmed
+range. Pulse uses adjacent readings within the same detected shot. The **Adjacent frame measurements**
+section shows the available neighbors for the review frame and identifies unavailable neighbors at
+cuts and trim edges.
+
+Only programs declaring these measurements request the additional analysis. The kit computes the statistics during the same pass over the scaled picture and reuses the selected clip’s readings for neighbors. No audio, full frames or media handles enter the program.

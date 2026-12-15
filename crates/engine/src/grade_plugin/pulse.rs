@@ -1,4 +1,4 @@
-use super::{Channel, Curve, STALE, Target};
+use super::{Channel, Curve, PulseRange, STALE, Target};
 use crate::media_pool::PoolProvider;
 use craft_plugin_lab::pulse::{MAX_FRAMES, MAX_SIDE, Reading};
 use craft_plugin_review::Cancellation;
@@ -10,6 +10,16 @@ pub(super) struct Plan {
     count: usize,
     rate: FrameRate,
     scale: f32,
+}
+
+impl Plan {
+    pub(super) fn range(&self, time: Tick) -> PulseRange {
+        PulseRange { first: self.first, last: self.first + self.count as i64 - 1, playhead: self.rate.frame_at(time) }
+    }
+
+    fn times(&self) -> impl Iterator<Item = Tick> + '_ {
+        (0..self.count).map(|offset| self.rate.tick_of(self.first + offset as i64))
+    }
 }
 
 pub(super) fn plan(project: &Project, target: &Target) -> Result<Plan, String> {
@@ -63,14 +73,13 @@ pub(super) fn plan(project: &Project, target: &Target) -> Result<Plan, String> {
 pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Cancellation, signals: bool) -> Result<Vec<Reading>, String> {
     let plan = plan(&provider.project, target)?;
     let mut frames = Vec::with_capacity(plan.count);
-    for i in 0..plan.count {
+    for time in plan.times() {
         if cancelled.is_cancelled() {
             return Err("Preview cancelled.".into());
         }
         if provider.pool.last_change() != target.media {
             return Err(STALE.into());
         }
-        let time = plan.rate.tick_of(plan.first + i as i64);
         let opts = filmcraft_render::RenderOptions { scale: plan.scale, working_output: true, effects: false, ..Default::default() };
         let picture = filmcraft_render::render_clip(&provider.project, target.sequence, target.clip, time, opts, provider)
             .ok_or("A frame could not be read. No exposure keys were prepared.")?;
@@ -107,8 +116,8 @@ pub(super) fn keys(project: &Project, target: &Target, curve: &Curve, effect: &m
         }
         if times.is_empty() {
             times.reserve_exact(plan.count);
-            for i in 0..plan.count {
-                let time = clip.effect_time_at(plan.rate.tick_of(plan.first + i as i64));
+            for frame in plan.times() {
+                let time = clip.effect_time_at(frame);
                 if times.last().is_some_and(|previous| *previous >= time) {
                     return Err("Use a clip with increasing source frame times.".into());
                 }
