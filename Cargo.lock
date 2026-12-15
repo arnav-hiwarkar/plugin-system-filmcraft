@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "craft-brush-pack"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=269d937cb684d91b68d30d4083d870745d29ad32#269d937cb684d91b68d30d4083d870745d29ad32"
 dependencies = [
  "serde",
  "serde_json",
@@ -1868,7 +1868,7 @@ dependencies = [
 [[package]]
 name = "craft-ext-core"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=269d937cb684d91b68d30d4083d870745d29ad32#269d937cb684d91b68d30d4083d870745d29ad32"
 dependencies = [
  "serde",
  "serde_json",
@@ -1991,7 +1991,7 @@ dependencies = [
 [[package]]
 name = "craft-glow-host"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=269d937cb684d91b68d30d4083d870745d29ad32#269d937cb684d91b68d30d4083d870745d29ad32"
 
 [[package]]
 name = "craft-gpu"
@@ -2370,7 +2370,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin-lab"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=269d937cb684d91b68d30d4083d870745d29ad32#269d937cb684d91b68d30d4083d870745d29ad32"
 dependencies = [
  "craft-brush-pack",
  "craft-glow-host",
@@ -2379,10 +2379,11 @@ dependencies = [
 [[package]]
 name = "craft-plugin-review"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=269d937cb684d91b68d30d4083d870745d29ad32#269d937cb684d91b68d30d4083d870745d29ad32"
 dependencies = [
  "craft-ext-core",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
 ]
 

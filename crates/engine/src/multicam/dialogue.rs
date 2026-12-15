@@ -1,5 +1,5 @@
 //! Bundled Dialogue plug-in. The lab owns speaker decisions. FilmCraft supplies aligned
-//! microphone and master samples, then applies only reviewed picture edits.
+//! microphone windows, then applies only reviewed picture edits.
 
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
 use filmcraft_audio_dsp::sync::mixdown;
@@ -179,8 +179,8 @@ impl Analysis {
         let q = provider.project.sequence(ItemId(target.sequence)).ok_or(EngineError::NoSequence)?;
         // Only complete lab windows vote. The last angle holds through the fractional tail.
         let count = Tick(target.end - target.start).to_units_floor(SR) as usize / WINDOW * WINDOW;
-        let mut signals = [Vec::with_capacity(count), Vec::with_capacity(count)];
-        let mut master = Vec::with_capacity(count);
+        let mut detector = dialogue::Detector::new(count).map_err(|_| refuse("The overlap must be between half a second and ten minutes."))?;
+        let mut signals = [Vec::with_capacity(ANALYSIS_RATE as usize), Vec::with_capacity(ANALYSIS_RATE as usize)];
         let mut sources = Vec::new();
         for mic in &microphones {
             let src = provider
@@ -197,42 +197,33 @@ impl Analysis {
             }
             sources.push(src);
         }
-        while master.len() < count {
-            if !keep_reading(100 * master.len() / count) {
+        for offset in (0..count).step_by(ANALYSIS_RATE as usize) {
+            if !keep_reading(100 * offset / count) {
                 return Err(refuse("Analysis cancelled."));
             }
-            let offset = master.len() as i64;
-            let n = (count - master.len()).min(ANALYSIS_RATE as usize);
+            let n = (count - offset).min(ANALYSIS_RATE as usize);
             for ((mic, src), signal) in microphones.iter().zip(&sources).zip(&mut signals) {
                 let first = mic.source_time_at(source_start).to_units_floor(SR);
-                let buf =
-                    src.audio_stream(mic.audio_stream, first + offset, n, ANALYSIS_RATE).map_err(|e| refuse(&format!("Cannot read {}: {e}", mic.name)))?;
+                let buf = src
+                    .audio_stream(mic.audio_stream, first + offset as i64, n, ANALYSIS_RATE)
+                    .map_err(|e| refuse(&format!("Cannot read {}: {e}", mic.name)))?;
                 if buf.channels.is_empty() || buf.sample_rate != ANALYSIS_RATE {
                     return Err(refuse("No 48 kHz microphone signal available."));
                 }
                 let (l, r) = audio::source_pair(mic, buf.channels.len());
+                signal.clear();
                 append_mono(signal, [&buf.channels[l], &buf.channels[r]], n)?;
             }
-            let mix = audio::mix_sequence(&provider.project, q, Tick(target.start).to_units_floor(SR) + offset, n, &provider);
-            let [l, r] = mix.channels.as_slice() else { return Err(refuse("Cannot read the sequence mix.")) };
-            append_mono(&mut master, [l, r], n)?;
+            detector.push(&signals[0], &signals[1]).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
         }
         if !provider.offline_used().is_empty() || provider.pool.last_change() != target.media_revision {
             return Err(refuse("Media is offline or changed. Relink and analyze again."));
         }
-        if master.iter().all(|&s| s == 0) {
-            return Err(refuse("The sequence mix is silent. Check the master audio."));
-        }
-        let [left, right] = signals;
-        let proposal = dialogue::propose(&left, &right, &master).map_err(|reason| match reason {
-            dialogue::Refusal::Duration => refuse("The camera overlap is outside the supported duration."),
-            dialogue::Refusal::Sync => refuse("The microphones and master are out of sync."),
-        })?;
-        if proposal.video.len() < 2 {
+        let video = detector.finish().map_err(|_| refuse("Analysis ended before the last microphone block."))?;
+        if video.len() < 2 {
             return Err(refuse("No switches proposed. Check that the two cameras have distinct microphone feeds."));
         }
-        let shots = proposal
-            .video
+        let shots = video
             .into_iter()
             .map(|cut| Shot {
                 time: q.settings.frame_rate.snap_nearest(Tick(target.start) + Tick::from_units(cut.sample as i64, SR)).0,
