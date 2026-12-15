@@ -190,9 +190,14 @@ camera switches. This uses the same retained 100 ms measurements and estimates q
 on one microphone, or overlap from microphone levels. The rows show the start and exclusive end
 of each estimated region and its peak measured level. Change the quiet threshold, overlap level
 difference or minimum region length, then choose **Preview Regions** to review the new settings.
-Only complete analysis windows are included. No audio is reread.
+Only complete analysis windows are included. The scan reuses the measured levels.
 
-**Add Region Markers** writes labeled ranges to the active sequence in one undo step. Existing
+Use **Filter regions** to show either microphone, overlap, or quiet. Use **Include region** and
+**Remove region** to choose the ranges you want. The selection count includes picks on other
+pages and under other filters. Editing detection settings for regions or scanning again clears
+the picks, so review the new ranges before applying.
+
+**Add Region Markers** writes the picked ranges to the active sequence in one undo step. Existing
 markers are preserved. A Dialogue marker with the same time range and name is skipped, and an
 all-duplicate proposal creates no undo step. Camera picks, audio and clip timing stay intact.
 **Back to Camera Shots** returns to the picture proposal. Preview and adoption require direct
@@ -440,4 +445,4 @@ Only programs declaring these measurements request the additional analysis. The 
 
 ### Authored microphone ranges
 
-Minutes uses optional recipe API 1.23 Regions defaults. Its reviewed floor, overlap difference and minimum duration seed the first region scan. Recalculating regions keeps the last edited values. The artist still chooses Review microphone regions and then Add Region Markers. Neither the declaration nor a camera-cut command grants marker access.
+Minutes uses optional recipe API 1.23 Regions defaults. Its reviewed floor, overlap difference and minimum duration seed the first region scan. **Preview Regions** scans with the values currently in the form. The artist opens **Review microphone regions…**, picks ranges, and confirms **Add Region Markers**.

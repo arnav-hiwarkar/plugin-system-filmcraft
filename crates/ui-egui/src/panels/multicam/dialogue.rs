@@ -1,3 +1,5 @@
+mod regions;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -6,9 +8,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use filmcraft_engine::PluginReviewStatus;
-use filmcraft_engine::multicam::dialogue::{
-    self, Cancellation, Consent, Control, ControlKind, Preview, PreviewTask, RegionReview, RegionTuning, Target, Tuning,
-};
+use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Control, ControlKind, Preview, PreviewTask, Target, Tuning};
 use filmcraft_time::{Tick, format_timecode_frames};
 use serde_json::Value;
 
@@ -30,7 +30,7 @@ enum Stage {
 enum Review {
     Shots,
     Detection,
-    Regions,
+    Regions { page: usize },
 }
 
 impl Stage {
@@ -106,10 +106,9 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
                 tune_rows(&mut rows, preview);
                 (tl!("Apply Camera Cuts"), false)
             }
-            Stage::Ready { preview, review: Review::Regions } => {
-                let result = current_regions(preview, fields);
-                region_rows(&mut rows, result, fields, &region_time);
-                (tl!("Add Region Markers"), result.is_some_and(|result| !result.rows.is_empty()))
+            Stage::Ready { preview, review: Review::Regions { page } } => {
+                let can_apply = regions::show(&mut rows, preview, fields, *page, &region_time);
+                (tl!("Add Region Markers"), can_apply)
             }
             _ => (tl!("Apply"), false),
         };
@@ -185,60 +184,6 @@ fn ready_note(preview: &Preview) -> String {
     }
     let n = preview.shots().len();
     tlf!("Review {n} shots by start time. Adjacent shots with the same camera merge. Audio stays intact.", n)
-}
-
-fn region_tuning(fields: &DialogFields) -> Option<RegionTuning> {
-    let floor = fields.number("region.floor")?;
-    let overlap = fields.number("region.overlap")?;
-    let minimum = fields.number("region.minimum")?;
-    if !(-90.0..=-6.0).contains(&floor) || !(0.0..=24.0).contains(&overlap) || !(1.0..=100.0).contains(&minimum) || minimum.fract() != 0.0 {
-        return None;
-    }
-    Some(RegionTuning { floor_db: floor as f32, overlap_db: overlap as f32, min_windows: minimum as usize })
-}
-
-fn current_regions<'a>(preview: &'a Preview, fields: &DialogFields) -> Option<&'a RegionReview> {
-    let tuning = region_tuning(fields)?;
-    preview.region_review().filter(|result| result.tuning == tuning)
-}
-
-fn region_rows(rows: &mut Vec<Param>, review: Option<&RegionReview>, fields: &DialogFields, time: &impl Fn(Tick) -> String) {
-    let defaults = RegionTuning::default();
-    for (id, label, min, max, default, step, decimals) in [
-        ("region.floor", tl!("Quiet threshold (dBFS)"), -90.0, -6.0, f64::from(defaults.floor_db), 0.5, 1),
-        ("region.overlap", tl!("Overlap level difference (dB)"), 0.0, 24.0, f64::from(defaults.overlap_db), 0.5, 1),
-        ("region.minimum", tl!("Minimum region (100 ms units)"), 1.0, 100.0, defaults.min_windows as f64, 1.0, 0),
-    ] {
-        rows.push(Param::new(id, label, ParamKind::number(Some(min), Some(max), default, step, decimals)).not_remembered());
-    }
-    rows.push(Param::read_only_text("scan", "", "").hide_caption().action("scan", tl!("Preview Regions")));
-    rows.push(Param::read_only_text("shots", "", "").hide_caption().action("shots", tl!("Back to Camera Shots")));
-    let Some(review) = review else {
-        rows.push(Param::read_only_text("region.status", tl!("Preview"), tl!("Preview the current settings to review regions.")));
-        return;
-    };
-    let total = review.rows.len();
-    rows.push(Param::read_only_text("region.policy", tl!("Sequence markers"), tl!("Keep existing markers and skip matching Dialogue markers.")));
-    if total == 0 {
-        rows.push(Param::read_only_text("region.status", tl!("Preview"), tl!("No regions match these settings.")));
-        return;
-    }
-    let pages = total.div_ceil(PAGE);
-    let page = fields.text("region.page").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0).min(pages - 1);
-    if pages > 1 {
-        let ranges = review
-            .rows
-            .chunks(PAGE)
-            .enumerate()
-            .map(|(index, chunk)| (index.to_string(), format!("{}–{} / {total}", index * PAGE + 1, index * PAGE + chunk.len()).into()))
-            .collect();
-        rows.push(Param::new("region.page", tl!("Regions"), ParamKind::choice(ranges, Some("0".into()))).choice_submits_on_enter(false).not_remembered());
-    }
-    for (index, region) in review.rows.iter().enumerate().skip(page * PAGE).take(PAGE) {
-        let peak = format!("{:.1}", region.peak_db);
-        let value = tlf!("{start}–{end} · {peak} dBFS", start = time(region.start), end = time(region.end), peak);
-        rows.push(Param::read_only_text(format!("region.{index}"), region.name.clone(), value));
-    }
 }
 
 fn set_shots(form: &mut HostedParamDialog, preview: &Preview) {
@@ -391,24 +336,37 @@ impl Owner {
         };
         preview.check(&app.session).map_err(|e| e.to_string())?;
         match (id, *review) {
-            ("shots", Review::Regions) => {
+            ("shots", Review::Regions { .. }) => {
                 *review = Review::Shots;
                 return Ok(ready_note(preview));
             }
             ("regions", Review::Shots) => {
                 let tuning = preview.region_review().map_or_else(|| preview.region_defaults(), |result| result.tuning);
-                form.set_field("region.floor", FieldValue::Number(f64::from(tuning.floor_db)));
-                form.set_field("region.overlap", FieldValue::Number(f64::from(tuning.overlap_db)));
-                form.set_field("region.minimum", FieldValue::Number(tuning.min_windows as f64));
-                *review = Review::Regions;
+                regions::set_tuning(form, tuning);
+                *review = Review::Regions { page: 0 };
+                if preview.region_review().is_some() {
+                    return Ok(region_note());
+                }
             }
-            ("scan", Review::Regions) => {}
+            ("scan", Review::Regions { .. }) => {
+                *review = Review::Regions { page: 0 };
+            }
+            ("regions.previous" | "regions.next", Review::Regions { page }) => {
+                let direction = if id == "regions.previous" { -1 } else { 1 };
+                *review = Review::Regions { page: regions::move_page(preview, form.fields(), page, direction) };
+                return Ok(region_note());
+            }
+            (key, Review::Regions { .. }) if key.starts_with("regions.pick.") => {
+                let index = key.strip_prefix("regions.pick.").and_then(|raw| raw.parse().ok()).ok_or_else(|| tl!("Choose a reviewed region.").to_owned())?;
+                let tuning = regions::tuning(form.fields()).ok_or_else(|| tl!("Check the three region settings.").to_owned())?;
+                let selected = preview.toggle_region(&app.session, tuning, index).map_err(|e| e.to_string())?;
+                return Ok(tlf!("{selected} regions selected for sequence markers.", selected));
+            }
             _ => return Err(tl!("Choose an action for the current Dialogue stage.").into()),
         }
-        let tuning = region_tuning(form.fields()).ok_or_else(|| tl!("Check the three region settings.").to_owned())?;
+        let tuning = regions::tuning(form.fields()).ok_or_else(|| tl!("Check the three region settings.").to_owned())?;
         preview.review_regions(&app.session, tuning).map_err(|e| e.to_string())?;
-        form.set_field("region.page", FieldValue::Text("0".into()));
-        Ok(tl!("Estimated voice activity from microphone levels. Adding markers writes only the sequence markers in one undo step.").into())
+        Ok(region_note())
     }
 
     fn stop(&mut self) {
@@ -421,6 +379,10 @@ impl Owner {
     }
 }
 
+fn region_note() -> String {
+    tl!("Include the estimated activity regions you want to mark. Picks carry across filters and pages. Adding them takes one undo step.").into()
+}
+
 impl Drop for Owner {
     fn drop(&mut self) {
         if let Some(token) = self.cancel.take() {
@@ -430,6 +392,24 @@ impl Drop for Owner {
 }
 
 impl FormOwner for Owner {
+    fn edited(&mut self, _: &mut FilmcraftApp, form: &mut HostedParamDialog, keys: &[String]) {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let Stage::Ready { preview, review: Review::Regions { page } } = &mut *stage else { return };
+        if keys.iter().any(|key| key == regions::FILTER) {
+            *page = 0;
+        }
+        if keys.iter().any(|key| regions::TUNING_FIELDS.contains(&key.as_str())) {
+            let had_preview = preview.region_review().is_some();
+            preview.clear_region_review();
+            *page = 0;
+            if had_preview {
+                let note = tl!("Region settings changed. Preview Regions again to make new picks.");
+                form.set_notes(vec![note.into()]);
+                announce(&self.ctx, note.to_owned(), Politeness::Polite);
+            }
+        }
+    }
+
     fn action(&mut self, app: &mut FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> ActionDone {
         if app.synthetic_pass {
             form.set_notes(vec![tl!("Review and enable Dialogue yourself in this window.").into()]);
@@ -437,6 +417,7 @@ impl FormOwner for Owner {
         }
         let review = match id {
             "regions" | "scan" | "shots" => Some(self.regions(app, form, id)),
+            key if key.starts_with("regions.") => Some(self.regions(app, form, id)),
             "tune" | "recalculate" | "keep" => Some(self.tune(app, form, id)),
             key if key.starts_with("choose.") => Some(self.tune(app, form, id)),
             _ => None,
@@ -561,8 +542,8 @@ impl FormOwner for Owner {
                 let Some(angles) = angles else { return Accepted::Refused(tl!("Choose a camera for every shot.").into()) };
                 preview.apply(&mut app.session, &angles).map(|n| tlf!("Dialogue applied · {n} video shots. Audio unchanged.", n))
             }
-            Review::Regions => {
-                let Some(tuning) = region_tuning(&result.fields) else { return Accepted::Refused(tl!("Check the three region settings.").into()) };
+            Review::Regions { .. } => {
+                let Some(tuning) = regions::tuning(&result.fields) else { return Accepted::Refused(tl!("Check the three region settings.").into()) };
                 preview.apply_region_markers(&mut app.session, tuning).map(|n| tlf!("Added {n} Dialogue region markers.", n))
             }
             Review::Detection => return Accepted::Refused(tl!("Finish adjusting detection before applying edits.").into()),

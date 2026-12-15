@@ -9,7 +9,7 @@ pub use craft_plugin_review::{Cancellation, Control, ControlKind, PreviewTask};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
-pub use regions::{RegionReview, RegionRow, RegionTuning};
+pub use regions::{RegionKind, RegionReview, RegionRow, RegionTuning};
 
 use crate::media_pool::PoolProvider;
 use crate::sync::ANALYSIS_RATE;

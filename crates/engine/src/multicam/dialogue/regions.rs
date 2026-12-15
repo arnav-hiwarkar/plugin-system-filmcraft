@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use craft_plugin_lab::dialogue::RegionKind;
+pub use craft_plugin_lab::dialogue::RegionKind;
 use filmcraft_project::{Label, Marker, MarkerId, MarkerKind};
 use filmcraft_time::Tick;
 
@@ -26,17 +26,37 @@ pub struct RegionRow {
     pub start: Tick,
     pub end: Tick,
     pub name: String,
+    pub kind: RegionKind,
     pub peak_db: f32,
 }
 
 pub struct RegionReview {
     pub tuning: RegionTuning,
-    pub rows: Vec<RegionRow>,
+    rows: Vec<RegionRow>,
+    selected: BTreeSet<usize>,
+}
+
+impl RegionReview {
+    pub fn rows(&self) -> &[RegionRow] {
+        &self.rows
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
 }
 
 impl Preview {
     pub fn region_review(&self) -> Option<&RegionReview> {
         self.regions.as_ref()
+    }
+
+    pub fn clear_region_review(&mut self) {
+        self.regions = None;
     }
 
     pub fn review_regions(&mut self, s: &Session, tuning: RegionTuning) -> Result<()> {
@@ -65,22 +85,38 @@ impl Preview {
                 start: self.target.start + Tick::from_units(region.start as i64, SR),
                 end: self.target.start + Tick::from_units(region.end as i64, SR),
                 name,
+                kind: region.kind,
                 peak_db: region.peak_db,
             });
         }
         self.check(s)?;
-        self.regions = Some(RegionReview { tuning, rows });
+        self.regions = Some(RegionReview { tuning, rows, selected: BTreeSet::new() });
         Ok(())
+    }
+
+    pub fn toggle_region(&mut self, s: &Session, tuning: RegionTuning, index: usize) -> Result<usize> {
+        self.check(s)?;
+        let review = self
+            .regions
+            .as_mut()
+            .filter(|review| review.tuning == tuning && index < review.rows.len())
+            .ok_or_else(|| refuse("Choose a region from the current preview."))?;
+        if !review.selected.remove(&index) {
+            review.selected.insert(index);
+        }
+        Ok(review.selected_count())
     }
 
     pub fn apply_region_markers(&mut self, s: &mut Session, tuning: RegionTuning) -> Result<usize> {
         self.check(s)?;
-        let rows = &self
+        let review = self
             .regions
             .as_ref()
-            .filter(|review| review.tuning == tuning && !review.rows.is_empty())
-            .ok_or_else(|| refuse("Review microphone regions with the current settings before adding markers."))?
-            .rows;
+            .filter(|review| review.tuning == tuning)
+            .ok_or_else(|| refuse("Review microphone regions with the current settings before adding markers."))?;
+        if review.selected.is_empty() {
+            return Err(refuse("Choose at least one region to mark."));
+        }
         let target = &self.target;
         let sequence = s.active_sequence().ok_or_else(stale)?;
         let existing: BTreeSet<_> = sequence
@@ -89,13 +125,15 @@ impl Preview {
             .filter(|marker| marker.kind == MarkerKind::Comment && marker.comment == MARKER_COMMENT)
             .map(|marker| (marker.start, marker.duration, marker.name.as_str()))
             .collect();
-        let pending: Vec<_> = rows
+        let pending: Vec<_> = review
+            .selected
             .iter()
+            .map(|&index| &review.rows[index])
             .map(|row| (row.start, row.end - row.start, format!("Dialogue · {}", row.name)))
             .filter(|(start, duration, name)| !existing.contains(&(*start, *duration, name.as_str())))
             .collect();
         if pending.is_empty() {
-            return Err(refuse("All reviewed regions already have matching Dialogue markers."));
+            return Err(refuse("All selected regions already have matching Dialogue markers."));
         }
         let grant = self.grant.take().ok_or_else(stale)?;
         grant.finish(&s.plugin_review, target).map_err(|e| refuse(&e))?;
