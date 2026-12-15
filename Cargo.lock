@@ -1597,6 +1597,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-brush-pack"
+version = "0.1.0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-captions"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d#9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d"
@@ -1980,6 +1989,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-glow-host"
+version = "0.1.0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+
+[[package]]
 name = "craft-gpu"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d#9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d"
@@ -2351,6 +2365,15 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d#9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-plugin-lab"
+version = "0.1.0"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=065f8654d5e67e97f479fb93b95c87c197f82bd0#065f8654d5e67e97f479fb93b95c87c197f82bd0"
+dependencies = [
+ "craft-brush-pack",
+ "craft-glow-host",
 ]
 
 [[package]]
@@ -4188,6 +4211,7 @@ dependencies = [
  "craft-docpath",
  "craft-docx",
  "craft-media",
+ "craft-plugin-lab",
  "craft-plugin-review",
  "craft-wordmodel",
  "craft-xml",
