@@ -216,8 +216,7 @@ const TRACKS: &[(&str, &str)] = &[("useFile", "Use File"), ("mono", "Mono"), ("s
 
 pub const DURATION_UNITS: &[(&str, &str)] = &[("frames", "Frames"), ("seconds", "Seconds")];
 
-/// The Settings categories in Premiere's order (Adobe-cloud-only ones are left out; Plugins is a
-/// stub).
+/// The supported Settings categories in Premiere's order.
 pub fn categories() -> &'static [Category] {
     CATEGORIES
 }
@@ -572,15 +571,6 @@ pub(super) static CATEGORIES: &[Category] = &[
             Row::Note(
                 "Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API or NVDEC for H.264 and HEVC on Linux) for the streams it supports, and FilmCraft's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.",
             ),
-        ],
-    },
-    Category {
-        id: "plugins",
-        title: "Plugins",
-        columns: Columns::Stacked,
-        rows: &[
-            Row::Group("Plugins", &[b("plugins.developerMode", "Enable developer mode", false)]),
-            Row::Note("No plugins are installed. Changes will take effect the next time you start FilmCraft."),
         ],
     },
     Category {

@@ -49,6 +49,7 @@ mod palette;
 pub mod panels;
 pub mod paste_media;
 pub mod perf;
+mod plugin_review;
 pub mod presets;
 pub mod previews;
 pub mod prfpset;
@@ -93,6 +94,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use commands::{CommandSpec, command_specs, find as find_command};
+pub use craft_plugin_review::Status as PluginReviewStatus;
 pub use filmcraft_export as export;
 pub use filmcraft_project as project;
 pub use filmcraft_render as render;
@@ -622,6 +624,7 @@ pub enum Event {
 }
 
 pub struct Session {
+    plugin_review: craft_plugin_review::Review,
     pub project: Arc<Project>,
     /// Runtime identity of the opened project, stable across edits/undo and renewed on replacement.
     pub project_instance: Arc<()>,
@@ -832,6 +835,7 @@ impl Session {
 
     pub fn new(services: Arc<dyn Services>) -> Self {
         Self {
+            plugin_review: Default::default(),
             project: Arc::new(Project::new("Untitled")),
             project_instance: Arc::new(()),
             history: History { limit: 200, ..Default::default() },

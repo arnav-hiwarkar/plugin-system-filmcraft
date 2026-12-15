@@ -160,13 +160,29 @@ fn categories_follow_premiere_order() {
             "mediaCache",
             "memory",
             "playback",
-            "plugins",
             "timeline",
             "trim",
             // FilmCraft's own: the agent settings, after the reference categories
             "integrations"
         ]
     );
+}
+
+#[test]
+fn obsolete_plugin_preferences_are_dropped_on_load() {
+    let mut session = Session {
+        prefs: Preferences::from_value(json!({
+            "plugins": {"developerMode": true},
+            "timeline": {"snapPlayhead": false}
+        })),
+        ..Session::default()
+    };
+
+    assert_eq!(session.prefs.get("timeline.snapPlayhead"), Some(json!(false)));
+    assert!(session.prefs.to_value().get("plugins").is_none());
+    assert!(session.execute("prefs.schema", json!({"category": "plugins"})).is_err());
+    assert!(session.execute("prefs.set", json!({"key": "plugins.developerMode", "value": true})).is_err());
+    assert!(session.plugin_review_status().is_none());
 }
 
 #[test]

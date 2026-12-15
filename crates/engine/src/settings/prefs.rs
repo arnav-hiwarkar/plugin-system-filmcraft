@@ -449,13 +449,6 @@ impl TimelinePrefs {
     }
 }
 
-/// Settings ▸ Plugins.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PluginPrefs {
-    pub developer_mode: bool,
-}
-
 /// Indeterminate Media Timebase choices → frame rates.
 pub fn timebase_rate(v: &str) -> FrameRate {
     match v {

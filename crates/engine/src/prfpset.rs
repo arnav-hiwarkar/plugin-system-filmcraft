@@ -5,8 +5,7 @@
 //! names an effect (`FilterMatchName`) and points at a `VideoFilterComponent` /
 //! `AudioFilterComponent` carrying the parameter values and keyframes.
 //!
-//! FilmCraft has no plugin API, so this reader maps Premiere effects and parameters onto the
-//! built-in ones:
+//! This reader maps Premiere effects and parameters onto FilmCraft's built-in effects:
 //!
 //! * effects: known match names first, then a normalised comparison with the built-in display
 //!   names (so `AE.ADBE Black & White`, `AE.BCC_BLACKANDWHITE` and a component display name of
