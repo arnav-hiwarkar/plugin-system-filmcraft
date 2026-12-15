@@ -21,8 +21,8 @@ neural-voices = ["filmcraft-tts/kokoro", "filmcraft-tts/download", "speech-downl
 [dependencies]
 # `control`: the agent settings saved in the preferences (`integrations`); no UI and no network, every target.
 craft = { workspace = true, features = ["keymap", "control"] }
-craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e01dd33eb4310bc3b96bbe17b1ec52ec57f49578", default-features = false, features = ["dialogue", "pulse"] }
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e01dd33eb4310bc3b96bbe17b1ec52ec57f49578" }
+craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e269bdbc07c5024867240101a04110a3ea85b213", default-features = false, features = ["dialogue", "pulse"] }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "e269bdbc07c5024867240101a04110a3ea85b213" }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }

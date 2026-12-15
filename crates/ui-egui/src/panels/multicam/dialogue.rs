@@ -6,7 +6,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::{Bind, Politeness, announce};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use filmcraft_engine::PluginReviewStatus;
-use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Preview, PreviewTask, Target};
+use filmcraft_engine::multicam::dialogue::{self, Cancellation, Consent, Control, Preview, PreviewTask, Target, Tuning};
 use filmcraft_time::{Tick, format_timecode_frames};
 use serde_json::Value;
 
@@ -20,7 +20,7 @@ enum Stage {
     Imported(PluginReviewStatus),
     Offered(Consent),
     Analyzing,
-    Ready(Preview),
+    Ready { preview: Box<Preview>, tuning: bool },
     Ended,
 }
 
@@ -73,25 +73,65 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             ]);
         }
         if let Stage::Offered(consent) = &*view {
-            for (i, control) in consent.controls().iter().enumerate() {
-                let (min, max) = (f64::from(control.min), f64::from(control.max));
-                let kind = ParamKind::number(Some(min), Some(max), f64::from(control.default), (max - min) / 100.0, 4);
-                rows.push(Param::new(format!("custom.{i}"), control.label.clone(), kind).not_remembered());
-            }
+            control_rows(&mut rows, consent.controls());
             rows.push(Param::read_only_text("permission", tl!("Permission"), consent.permission()).action("enable", tl!("Enable for this clip")));
         }
-        if let Stage::Ready(preview) = &*view {
-            rows.extend(shot_rows(preview, fields, &tc, end));
+        if let Stage::Ready { preview, tuning } = &*view {
+            if *tuning {
+                tune_rows(&mut rows, preview);
+            } else {
+                rows.push(Param::read_only_text("detection", "", "").hide_caption().action("tune", tl!("Adjust detection…")));
+                if preview.has_switches() {
+                    rows.extend(shot_rows(preview, fields, &tc, end));
+                }
+            }
         }
         ParamDialog::command("dialogue", tl!("Dialogue"), rows)
             .ok_label(tl!("Apply").into())
-            .ok_enabled(matches!(*view, Stage::Ready(_)))
+            .ok_enabled(matches!(&*view, Stage::Ready { preview, tuning: false } if preview.has_switches()))
             .values(Bind::bound(fields))
             .shaped(command_forms::width(command_forms::MENU_DIALOG))
     });
     form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
     let owner = Owner { ctx: ctx.clone(), target, stage, pick: None, task: None, cancel: None, progress: Arc::new(AtomicUsize::new(0)), shown: 0 };
     command_forms::open(app, ctx, form, Box::new(owner))
+}
+
+fn control_rows(rows: &mut Vec<Param>, controls: &[Control]) {
+    for (i, control) in controls.iter().enumerate() {
+        let (min, max) = (f64::from(control.min), f64::from(control.max));
+        let kind = ParamKind::number(Some(min), Some(max), f64::from(control.default), (max - min) / 100.0, 4);
+        rows.push(Param::new(format!("custom.{i}"), control.label.clone(), kind).not_remembered());
+    }
+}
+
+fn tune_rows(rows: &mut Vec<Param>, preview: &Preview) {
+    let p = preview.tuning();
+    for (key, label, value, min, max, step, decimals) in [
+        ("hold", tl!("Minimum shot (100 ms units)"), p.hold_windows as f64, 5.0, 100.0, 1.0, 0),
+        ("confirm", tl!("Confirmation (100 ms units)"), p.confirm_windows as f64, 1.0, 100.0, 1.0, 0),
+        ("margin", tl!("Switch margin (dB)"), f64::from(p.margin_db), 0.0, 24.0, 0.1, 2),
+    ] {
+        rows.push(Param::new(key, label, ParamKind::number(Some(min), Some(max), value, step, decimals)).not_remembered());
+    }
+    control_rows(rows, preview.controls());
+    rows.push(Param::read_only_text("reset", "", "").hide_caption().action("recalculate", tl!("Recalculate and reset cameras")));
+    rows.push(Param::read_only_text("back", "", "").hide_caption().action("keep", tl!("Keep existing shots")));
+}
+
+fn ready_note(preview: &Preview) -> String {
+    if !preview.has_switches() {
+        return tl!("No switches proposed. Adjust detection or check that the cameras have distinct microphones.").to_owned();
+    }
+    let n = preview.shots().len();
+    tlf!("Review {n} shots by start time. Adjacent shots with the same camera merge. Audio stays intact.", n)
+}
+
+fn set_shots(form: &mut HostedParamDialog, preview: &Preview) {
+    form.set_field("page", FieldValue::Text("0".into()));
+    for (i, shot) in preview.shots().iter().enumerate() {
+        form.set_field(format!("shot.{i}"), FieldValue::Text(shot.angle.to_string()));
+    }
 }
 
 fn shot_rows(preview: &Preview, fields: &DialogFields, tc: &impl Fn(Tick) -> String, end: Tick) -> Vec<Param> {
@@ -178,6 +218,47 @@ impl Owner {
         Ok(())
     }
 
+    fn tune(&self, app: &FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> Result<String, String> {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let Stage::Ready { preview, tuning } = &mut *stage else {
+            return Err(tl!("Analyze microphones before adjusting detection.").into());
+        };
+        preview.check(&app.session).map_err(|e| e.to_string())?;
+        let p = preview.tuning();
+        match id {
+            "tune" if !*tuning => {
+                form.set_field("hold", FieldValue::Number(p.hold_windows as f64));
+                form.set_field("confirm", FieldValue::Number(p.confirm_windows as f64));
+                form.set_field("margin", FieldValue::Number(f64::from(p.margin_db)));
+                for (i, &v) in p.custom.iter().enumerate() {
+                    form.set_field(format!("custom.{i}"), FieldValue::Number(f64::from(v)));
+                }
+                *tuning = true;
+                return Ok(
+                    tl!("Recalculate reuses microphone levels and replaces manual camera choices. Keep existing shots to discard these adjustments.").into()
+                );
+            }
+            "recalculate" if *tuning => {
+                let fields = form.fields();
+                let next = Tuning {
+                    hold_windows: fields.number("hold").unwrap_or(p.hold_windows as f64).round() as usize,
+                    confirm_windows: fields.number("confirm").unwrap_or(p.confirm_windows as f64).round() as usize,
+                    margin_db: fields.number("margin").map_or(p.margin_db, |v| v as f32),
+                    custom: p.custom.iter().enumerate().map(|(i, &v)| fields.number(&format!("custom.{i}")).map_or(v, |n| n as f32)).collect(),
+                };
+                if next.confirm_windows > next.hold_windows {
+                    return Err(tl!("Confirmation must fit within the minimum shot.").into());
+                }
+                preview.retune(&app.session, next).map_err(|e| e.to_string())?;
+                set_shots(form, preview);
+            }
+            "keep" if *tuning => {}
+            _ => return Err(tl!("Choose an action for the current Dialogue stage.").into()),
+        }
+        *tuning = false;
+        Ok(ready_note(preview))
+    }
+
     fn stop(&mut self) {
         if let Some(token) = self.cancel.take() {
             token.cancel();
@@ -200,6 +281,13 @@ impl FormOwner for Owner {
     fn action(&mut self, app: &mut FilmcraftApp, form: &mut HostedParamDialog, id: &str) -> ActionDone {
         if app.synthetic_pass {
             form.set_notes(vec![tl!("Review and enable Dialogue yourself in this window.").into()]);
+            return ActionDone::Stay;
+        }
+        if matches!(id, "tune" | "recalculate" | "keep") {
+            let note = self.tune(app, form, id).unwrap_or_else(|e| e);
+            announce(&self.ctx, note.clone(), Politeness::Polite);
+            form.set_notes(vec![note.into()]);
+            self.ctx.request_repaint();
             return ActionDone::Stay;
         }
         if self.pick.is_some() || !self.stage.lock().unwrap_or_else(|e| e.into_inner()).can_import() {
@@ -243,7 +331,7 @@ impl FormOwner for Owner {
             let stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
             match &*stage {
                 Stage::Ended => return ActionDone::Stay,
-                Stage::Ready(preview) => preview.check(&app.session),
+                Stage::Ready { preview, .. } => preview.check(&app.session),
                 _ => self.target.check(&app.session),
             }
         };
@@ -290,12 +378,9 @@ impl FormOwner for Owner {
         });
         let (stage, note) = match result {
             Ok(preview) => {
-                form.set_field("page", FieldValue::Text("0".into()));
-                for (i, shot) in preview.shots().iter().enumerate() {
-                    form.set_field(format!("shot.{i}"), FieldValue::Text(shot.angle.to_string()));
-                }
-                let n = preview.shots().len();
-                (Stage::Ready(preview), tlf!("Review {n} shots by start time. Adjacent shots with the same camera merge. Audio stays intact.", n))
+                set_shots(form, &preview);
+                let note = ready_note(&preview);
+                (Stage::Ready { preview: Box::new(preview), tuning: false }, note)
             }
             Err(reason) => (Stage::Ended, reason),
         };
@@ -310,7 +395,7 @@ impl FormOwner for Owner {
             return Accepted::Refused(tl!("Apply the reviewed shots yourself in this window.").into());
         }
         let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
-        let Stage::Ready(preview) = &mut *stage else { return Accepted::Refused(tl!("No current Dialogue preview to apply.").into()) };
+        let Stage::Ready { preview, tuning: false } = &mut *stage else { return Accepted::Refused(tl!("No current Dialogue preview to apply.").into()) };
         let angles: Option<Vec<u32>> =
             (0..preview.shots().len()).map(|i| result.fields.text(&format!("shot.{i}")).and_then(|value| value.parse().ok())).collect();
         let Some(angles) = angles else { return Accepted::Refused(tl!("Choose a camera for every shot.").into()) };

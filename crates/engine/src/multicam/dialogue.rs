@@ -6,7 +6,7 @@ pub use craft_plugin_review::{Cancellation, Control, PreviewTask};
 use craft_plugin_review::{Capabilities, Grant, Offer, Settings, Status, recipe::Field, reference::Reference};
 use filmcraft_project::{ClipId, ItemId, Track, TrackItem};
 use filmcraft_render::{SourceProvider, audio};
-use filmcraft_time::{Tick, TimeRange};
+use filmcraft_time::{FrameRate, Tick, TimeRange};
 
 use crate::media_pool::PoolProvider;
 use crate::sync::ANALYSIS_RATE;
@@ -82,11 +82,23 @@ pub struct Shot {
     pub angle: u32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tuning {
+    pub hold_windows: usize,
+    pub confirm_windows: usize,
+    pub margin_db: f32,
+    pub custom: Vec<f32>,
+}
+
 pub struct Preview {
     grant: Option<Grant<Target>>,
     target: Target,
     cameras: [String; 2],
     shots: Vec<Shot>,
+    rate: FrameRate,
+    tracks: dialogue::Tracks,
+    controls: Vec<Control>,
+    tuning: Tuning,
 }
 
 pub struct Consent {
@@ -122,12 +134,15 @@ impl Consent {
         let microphones = input.microphones.map(Clone::clone);
         let (target, cameras) = (input.target, input.cameras);
         let grant = s.plugin_review.enable(&self.offer, target.clone()).map_err(|e| refuse(&e))?;
-        let settings = grant.check(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
+        let Settings::Dialogue { hold_windows, confirm_windows, margin_db } = grant.check(&s.plugin_review, &target).map_err(|e| refuse(&e))? else {
+            return Err(refuse("The package does not provide Dialogue settings."));
+        };
         let field = grant.field_with(&s.plugin_review, &target, values).map_err(|e| refuse(&e))?;
         Ok(Analysis {
             field,
             grant,
-            settings,
+            controls: self.offer.controls,
+            tuning: Tuning { hold_windows, confirm_windows, margin_db, custom: values.to_vec() },
             provider: s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording(),
             source_start,
             target,
@@ -269,7 +284,8 @@ fn input(s: &Session) -> Result<Input<'_>> {
 pub struct Analysis {
     field: Option<Field>,
     grant: Grant<Target>,
-    settings: Settings,
+    controls: Vec<Control>,
+    tuning: Tuning,
     provider: PoolProvider,
     target: Target,
     cameras: [String; 2],
@@ -283,7 +299,7 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let Self { field, grant, settings, provider, target, cameras, microphones, source_start } = self;
+        let Self { field, grant, controls, tuning, provider, target, cameras, microphones, source_start } = self;
         let cancel = grant.cancellation();
         if cancel.is_cancelled() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
@@ -291,12 +307,10 @@ impl Analysis {
         let q = provider.project.sequence(target.sequence).ok_or(EngineError::NoSequence)?;
         // Only complete lab windows vote. The last angle holds through the fractional tail.
         let count = (target.end - target.start).to_units_floor(SR) as usize / WINDOW * WINDOW;
-        let Settings::Dialogue { hold_windows, confirm_windows, margin_db } = settings else {
-            return Err(refuse("The package does not provide Dialogue settings."));
-        };
-        let mut detector = dialogue::Detector::configured(count, hold_windows, confirm_windows, margin_db)
-            .map_err(|_| refuse("The overlap or the package's detector settings are out of range."))?;
-        let mut weights = field.as_ref().map(dialogue::Weights::prepare).transpose().map_err(refuse)?;
+        let mut tracks = dialogue::Tracks::new(count).map_err(refuse)?;
+        if count / WINDOW < tuning.hold_windows {
+            return Err(refuse("The overlap is shorter than the minimum shot length in this package."));
+        }
         let mut sources = Vec::new();
         for mic in &microphones {
             if cancel.is_cancelled() {
@@ -337,7 +351,7 @@ impl Analysis {
                 *signal = dialogue::Levels::read([&buf.channels[l], &buf.channels[r]], n)
                     .map_err(|_| refuse("The microphone block ended early or contains invalid samples."))?;
             }
-            detector.push_weighted(signals, weights.as_mut()).map_err(|_| refuse("Expected two synchronized microphone blocks."))?;
+            tracks.append(signals).map_err(refuse)?;
         }
         if cancel.is_cancelled() || !keep_reading(100) {
             return Err(refuse("Analysis cancelled."));
@@ -345,32 +359,58 @@ impl Analysis {
         if !provider.offline_used().is_empty() || provider.pool.last_change() != target.media_revision {
             return Err(refuse("Media is offline or changed. Relink and analyze again."));
         }
-        let video = detector.finish().map_err(|_| refuse("Analysis ended before the last microphone block."))?;
-        let mut shots = vec![Shot { time: target.start, angle: target.angles[0] }];
-        for cut in video {
-            let time = q.settings.frame_rate.snap_nearest(target.start + Tick::from_units(cut.sample as i64, SR));
-            if time >= target.end {
-                break;
-            }
-            let angle = target.angles[usize::from(cut.angle == Angle::Right)];
-            if let Some(last) = shots.last_mut().filter(|last| last.time == time) {
-                last.angle = angle;
-            } else {
-                shots.push(Shot { time, angle });
-            }
-        }
-        shots.dedup_by_key(|shot| shot.angle);
-        if shots.iter().all(|shot| shot.angle == target.angles[0]) {
-            return Err(refuse("No switches proposed. Check that the two cameras have distinct microphone feeds."));
-        }
-        if shots.len() > MAX_SHOTS {
-            return Err(refuse("Too many shots to review. Trim the clip to a shorter range."));
-        }
-        Ok(Preview { grant: Some(grant), target, cameras, shots })
+        let rate = q.settings.frame_rate;
+        let shots = propose(&tracks, &target, rate, &tuning, field.as_ref(), &cancel)?;
+        Ok(Preview { grant: Some(grant), target, cameras, shots, rate, tracks, controls, tuning })
     }
 }
 
+fn propose(tracks: &dialogue::Tracks, target: &Target, rate: FrameRate, tuning: &Tuning, field: Option<&Field>, cancel: &Cancellation) -> Result<Vec<Shot>> {
+    let video = tracks.detect(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, || cancel.is_cancelled()).map_err(refuse)?;
+    let mut shots = vec![Shot { time: target.start, angle: target.angles[0] }];
+    for cut in video {
+        let time = rate.snap_nearest(target.start + Tick::from_units(cut.sample as i64, SR));
+        if time >= target.end {
+            break;
+        }
+        let angle = target.angles[usize::from(cut.angle == Angle::Right)];
+        if let Some(last) = shots.last_mut().filter(|last| last.time == time) {
+            last.angle = angle;
+        } else {
+            shots.push(Shot { time, angle });
+        }
+    }
+    shots.dedup_by_key(|shot| shot.angle);
+    if shots.len() > MAX_SHOTS {
+        return Err(refuse("Too many shots to review. Trim the clip to a shorter range."));
+    }
+    Ok(shots)
+}
+
 impl Preview {
+    pub fn tuning(&self) -> &Tuning {
+        &self.tuning
+    }
+
+    pub fn controls(&self) -> &[Control] {
+        &self.controls
+    }
+
+    pub fn retune(&mut self, s: &Session, next: Tuning) -> Result<()> {
+        self.check(s)?;
+        let grant = self.grant.as_ref().ok_or_else(stale)?;
+        let field = grant.field_with(&s.plugin_review, &self.target, &next.custom).map_err(|e| refuse(&e))?;
+        let shots = propose(&self.tracks, &self.target, self.rate, &next, field.as_ref(), &grant.cancellation())?;
+        self.check(s)?;
+        self.shots = shots;
+        self.tuning = next;
+        Ok(())
+    }
+
+    pub fn has_switches(&self) -> bool {
+        self.shots.len() > 1
+    }
+
     pub fn shots(&self) -> &[Shot] {
         &self.shots
     }
@@ -399,6 +439,9 @@ impl Preview {
         let target = input.target;
         if target != self.target {
             return Err(stale());
+        }
+        if !self.has_switches() {
+            return Err(refuse("No camera switches to apply. Adjust detection and review the result first."));
         }
         if angles.len() != self.shots.len() || angles.iter().any(|angle| !target.angles.contains(angle)) {
             return Err(refuse("Choose one of the reviewed cameras for each shot."));
