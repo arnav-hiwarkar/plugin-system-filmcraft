@@ -2,7 +2,11 @@ mod pulse;
 mod sample;
 pub use craft_plugin_lab::pulse::{Channel, Curve};
 use craft_plugin_lab::pulse::{Pulse, Reading};
-use std::{ops::RangeInclusive, path::Path, sync::Arc};
+use std::{
+    ops::RangeInclusive,
+    path::Path,
+    sync::{Arc, Weak},
+};
 
 use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings, control_widget};
@@ -191,6 +195,7 @@ impl Consent {
             filmstrip: self.pulse.is_some() && access.filmstrip,
             request: None,
             pulse_cache: pulse::Cache::default(),
+            grade_snapshot: None,
         })
     }
 }
@@ -203,6 +208,19 @@ pub struct Enabled {
     filmstrip: bool,
     request: Option<Arc<()>>,
     pulse_cache: pulse::Cache,
+    grade_snapshot: Option<GradeSnapshot>,
+}
+
+struct GradeSnapshot {
+    base: Weak<Project>,
+    project: Project,
+    baked: BakedGrade,
+}
+
+struct BakedGrade {
+    controls: Vec<u32>,
+    grade: craft_plugin_review::recipe::Grade,
+    table: Arc<str>,
 }
 
 enum Proposal {
@@ -214,6 +232,7 @@ pub struct Preview {
     request: Arc<()>,
     proposal: Proposal,
     pulse_cache: Option<pulse::Cache>,
+    grade_snapshot: Option<GradeSnapshot>,
     readings: Option<Arc<[Reading]>>,
     media: Option<Arc<pulse::MediaSnapshot>>,
     pub sequence_frame: Option<i64>,
@@ -283,6 +302,9 @@ impl Enabled {
         if let Some(cache) = preview.pulse_cache.take() {
             self.pulse_cache = cache;
         }
+        if let Some(snapshot) = preview.grade_snapshot.take() {
+            self.grade_snapshot = Some(snapshot);
+        }
         Ok(())
     }
 
@@ -317,6 +339,7 @@ impl Enabled {
         let mut pulse_cache = self.pulse_cache.clone();
         let signals = self.offer.required.frame_signals || self.offer.required.neighbors;
         let pulse_controls = pulse_control_key(&settings, values);
+        let grade_controls = if self.is_pulse() { Vec::new() } else { std::iter::once(strength.to_bits()).chain(values.iter().map(|v| v.to_bits())).collect() };
         let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
@@ -325,6 +348,7 @@ impl Enabled {
         let filmstrip = self.filmstrip;
         let request = Arc::new(());
         self.request = Some(request.clone());
+        let mut grade_snapshot = self.grade_snapshot.take();
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).recording();
         let mut provider = if range.is_some() { provider.private_sources([target.source]) } else { provider.own_sources() };
         PreviewTask::start_interruptible(
@@ -341,7 +365,20 @@ impl Enabled {
                     let mut sdr_sample = None;
                     let proposal = match settings {
                         Settings::Grade { .. } => {
-                            let grade = program.grade()?;
+                            let base = Arc::downgrade(&provider.project);
+                            if grade_snapshot.as_ref().is_some_and(|snapshot| !Weak::ptr_eq(&snapshot.base, &base)) {
+                                grade_snapshot = None;
+                            }
+                            if grade_snapshot.as_ref().is_none_or(|snapshot| snapshot.baked.controls != grade_controls) {
+                                let baked = BakedGrade::new(grade_controls, program.grade()?);
+                                if let Some(snapshot) = &mut grade_snapshot {
+                                    snapshot.baked = baked;
+                                } else {
+                                    grade_snapshot = Some(GradeSnapshot { base, project: (*provider.project).clone(), baked });
+                                }
+                            }
+                            let snapshot = grade_snapshot.as_ref().ok_or(STALE)?;
+                            let grade = &snapshot.baked.grade;
                             if compare_sdr {
                                 sdr_sample = Some(sample::render(
                                     |[r, g, b, a]| {
@@ -367,7 +404,7 @@ impl Enabled {
                                     &stop,
                                 )?);
                             }
-                            Proposal::Table(grade.cube().into())
+                            Proposal::Table(snapshot.baked.table.clone())
                         }
                         Settings::Pulse { radius, max_stops, cut, .. } => {
                             let readings = pulse_cache.prepare(&provider, &target, &cancelled, signals)?;
@@ -382,13 +419,9 @@ impl Enabled {
                         let (image, comparison) = pulse_cache.render(&mut provider, &target, review, curve, &name, &cancelled)?;
                         (image.size, image.rgba, comparison)
                     } else {
-                        attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
-                        if stop() {
-                            return Err("Preview cancelled.".into());
-                        }
+                        let snapshot = grade_snapshot.as_mut().ok_or(STALE)?;
                         let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
-                        let (w, h, rgba) = filmcraft_render::try_monitor_rgba8(&provider.project, target.sequence, target.time, opts, &provider)
-                            .ok_or("Preview cancelled.")?;
+                        let (w, h, rgba) = render_grade(&mut snapshot.project, &target, &name, &proposal, opts, &provider, &stop)?;
                         ([w, h], rgba.into(), Vec::new())
                     };
                     if stop() || provider.pool.last_change() != target.media {
@@ -400,7 +433,7 @@ impl Enabled {
                     let readings = pulse_cache.readings.clone();
                     let media = pulse_cache.media.clone();
                     let pulse_cache = media.is_some().then_some(pulse_cache);
-                    Ok(Preview { request, proposal, pulse_cache, readings, media, sequence_frame, size, rgba, comparison, sdr_sample })
+                    Ok(Preview { request, proposal, pulse_cache, grade_snapshot, readings, media, sequence_frame, size, rgba, comparison, sdr_sample })
                 })
             },
             wake,
@@ -434,6 +467,33 @@ impl Enabled {
         s.previews.live.publish_project(s.project.clone());
         Ok(())
     }
+}
+
+impl BakedGrade {
+    fn new(controls: Vec<u32>, grade: craft_plugin_review::recipe::Grade) -> Self {
+        let table = grade.cube().into();
+        Self { controls, grade, table }
+    }
+}
+
+fn render_grade(
+    project: &mut Project,
+    target: &Target,
+    name: &str,
+    proposal: &Proposal,
+    opts: filmcraft_render::RenderOptions,
+    provider: &crate::media_pool::PoolProvider,
+    stop: &impl Fn() -> bool,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let lut_count = project.luts.len();
+    let next_id = project.next_id;
+    attach(project, target, name, proposal).map_err(|e| e.to_string())?;
+    let frame = if stop() { None } else { filmcraft_render::try_monitor_rgba8(project, target.sequence, target.time, opts, provider) };
+    let (_, item) = project.sequence_mut(target.sequence).and_then(|q| q.find_item_mut(target.clip)).ok_or(STALE)?;
+    item.effects.pop();
+    project.luts.truncate(lut_count);
+    project.next_id = next_id;
+    frame.ok_or_else(|| "Preview cancelled.".into())
 }
 
 fn pulse_control_key(settings: &Settings, values: &[f32]) -> Vec<u32> {
