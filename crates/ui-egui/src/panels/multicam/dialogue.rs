@@ -91,7 +91,7 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             ]);
         }
         if let Stage::Offered(consent) = &*view {
-            control_rows(&mut rows, consent.controls());
+            control_rows(&mut rows, consent.controls(), fields);
             if let Some(summary) = consent.field_summary() {
                 rows.push(Param::read_only_text("program", tl!("Program"), summary.to_owned()));
             }
@@ -114,7 +114,7 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
                 (tl!("Apply Camera Cuts"), preview.has_switches())
             }
             Stage::Ready { preview, review: Review::Detection } => {
-                tune_rows(&mut rows, preview);
+                tune_rows(&mut rows, preview, fields);
                 (tl!("Apply Camera Cuts"), false)
             }
             Stage::Ready { review: Review::Recalculating, .. } => {
@@ -142,9 +142,17 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
     command_forms::open(app, ctx, form, Box::new(owner))
 }
 
-fn control_rows(rows: &mut Vec<Param>, controls: &[Control]) {
+fn display_values(fields: &DialogFields, controls: &[Control]) -> Vec<f32> {
+    controls.iter().enumerate().map(|(i, c)| fields.text(&format!("custom.{i}")).and_then(|v| v.parse::<f32>().ok()).unwrap_or(c.default)).collect()
+}
+
+fn control_rows(rows: &mut Vec<Param>, controls: &[Control], fields: &DialogFields) {
+    let values = display_values(fields, controls);
     let mut section = "";
     for (i, control) in controls.iter().enumerate() {
+        if !Control::visible(controls, i, &values) {
+            continue;
+        }
         let next = control.style.section.as_str();
         if next != section {
             if next.is_empty() {
@@ -180,6 +188,7 @@ fn set_custom(form: &mut HostedParamDialog, i: usize, control: &Control, value: 
 }
 
 fn custom_values(fields: &DialogFields, controls: &[Control]) -> Result<Vec<f32>, String> {
+    let drivers = display_values(fields, controls);
     controls
         .iter()
         .enumerate()
@@ -189,12 +198,15 @@ fn custom_values(fields: &DialogFields, controls: &[Control]) -> Result<Vec<f32>
                 ControlKind::Toggle | ControlKind::Choice(_) => fields.text(&key).and_then(|s| s.parse().ok()),
                 _ => fields.number(&key).map(|v| v as f32),
             };
+            if value.is_none() && !Control::visible(controls, i, &drivers) {
+                return Ok(control.default);
+            }
             value.filter(|&v| control.kind.accepts(control.min, control.max, v)).ok_or_else(|| tlf!("Check the value for {name}.", name = control.label))
         })
         .collect()
 }
 
-fn tune_rows(rows: &mut Vec<Param>, preview: &Preview) {
+fn tune_rows(rows: &mut Vec<Param>, preview: &Preview, fields: &DialogFields) {
     let p = preview.tuning();
     for (key, label, value, min, max, step, decimals) in [
         ("hold", tl!("Minimum shot (100 ms units)"), p.hold_windows as f64, 5.0, 100.0, 1.0, 0),
@@ -206,7 +218,7 @@ fn tune_rows(rows: &mut Vec<Param>, preview: &Preview) {
     for (i, v) in preview.variations().iter().enumerate() {
         rows.push(Param::read_only_text(format!("variation.{i}"), tl!("Variation"), v.name.clone()).action(format!("choose.{i}"), tl!("Use")));
     }
-    control_rows(rows, preview.controls());
+    control_rows(rows, preview.controls(), fields);
     rows.push(Param::read_only_text("reset", "", "").hide_caption().action("recalculate", tl!("Recalculate and reset cameras")));
     rows.push(Param::read_only_text("back", "", "").hide_caption().action("keep", tl!("Keep existing shots")));
 }

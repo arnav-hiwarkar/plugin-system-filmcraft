@@ -196,7 +196,13 @@ impl GradeDialog {
                     })
                     .inner
                 });
-                for (control, value) in enabled.controls().iter().zip(&mut self.values) {
+                for (index, control) in enabled.controls().iter().enumerate() {
+                    if !enabled.package().control_visible(index, &self.values) {
+                        continue;
+                    }
+                    let Some(value) = self.values.get_mut(index) else {
+                        continue;
+                    };
                     dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
                 }
                 if !enabled.is_pulse() && !enabled.is_optics() {

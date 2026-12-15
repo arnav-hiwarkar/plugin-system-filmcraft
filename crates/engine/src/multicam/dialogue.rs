@@ -235,7 +235,7 @@ pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     if input.target != *target {
         return Err(stale());
     }
-    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV6).map_err(|e| refuse(&e))?;
+    let offer = s.plugin_review.offer_for(Adapter::FilmDialogueV8).map_err(|e| refuse(&e))?;
     let [left, right] = input.microphones;
     let [first, second] = input.cameras;
     Ok(Consent {
@@ -425,8 +425,7 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let cancel = self.cancellation();
-        self.run_with(cancel, keep_reading)
+        self.run_interruptible(Arc::new(AtomicBool::new(false)), keep_reading)
     }
 
     pub fn run_interruptible(self, stop: Arc<AtomicBool>, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {

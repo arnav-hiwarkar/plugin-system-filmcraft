@@ -118,7 +118,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV7)?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV8)?;
         let sequence = s.project.sequence(self.sequence).ok_or(STALE)?;
         let recipe = if offer.required.optics {
             ClipRecipe::Optics(optics::Source::capture(s, self)?)
