@@ -377,8 +377,17 @@ impl Analysis {
     }
 
     pub fn run(self, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
+        let cancel = self.grant.cancellation();
+        self.run_with(cancel, keep_reading)
+    }
+
+    pub fn run_interruptible(self, stop: Arc<std::sync::atomic::AtomicBool>, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
+        let cancel = self.grant.cancellation().for_request(stop.clone()).map_err(|e| refuse(&e))?;
+        filmcraft_media::cancel::with_cancel(&stop, || self.run_with(cancel, keep_reading))
+    }
+
+    fn run_with(self, cancel: Cancellation, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
         let Self { audio, field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
-        let cancel = grant.cancellation();
         if cancel.is_cancelled() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
         }

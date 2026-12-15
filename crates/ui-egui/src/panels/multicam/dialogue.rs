@@ -287,10 +287,10 @@ impl Owner {
         self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
         let wake = self.ctx.clone();
-        self.task = Some(PreviewTask::start(
-            move || {
+        self.task = Some(PreviewTask::start_interruptible(
+            move |stop| {
                 analysis
-                    .run(|n| {
+                    .run_interruptible(stop, |n| {
                         percent.store(n, Ordering::Relaxed);
                         true
                     })

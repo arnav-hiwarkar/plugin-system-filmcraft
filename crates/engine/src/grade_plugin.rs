@@ -328,6 +328,7 @@ impl Enabled {
         let mut provider = if range.is_some() { provider.private_sources([target.source]) } else { provider.own_sources() };
         PreviewTask::start_interruptible(
             move |interrupt| {
+                let cancelled = cancelled.for_request(interrupt.clone())?;
                 filmcraft_media::cancel::with_cancel(&interrupt, || {
                     let stop = || pulse::stopped(&cancelled);
                     if stop() {
