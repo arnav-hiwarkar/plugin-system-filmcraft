@@ -316,6 +316,7 @@ impl Enabled {
         };
         let mut pulse_cache = self.pulse_cache.clone();
         let signals = self.offer.required.frame_signals || self.offer.required.neighbors;
+        let pulse_controls = pulse_control_key(&settings, values);
         let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
@@ -328,7 +329,7 @@ impl Enabled {
         let mut provider = if range.is_some() { provider.private_sources([target.source]) } else { provider.own_sources() };
         PreviewTask::start_interruptible(
             move |interrupt| {
-                let cancelled = cancelled.for_request(interrupt.clone())?;
+                let _request = cancelled.for_request(interrupt.clone())?;
                 filmcraft_media::cancel::with_cancel(&interrupt, || {
                     let stop = || pulse::stopped(&cancelled);
                     if stop() {
@@ -370,7 +371,8 @@ impl Enabled {
                         }
                         Settings::Pulse { radius, max_stops, cut, .. } => {
                             let readings = pulse_cache.prepare(&provider, &target, &cancelled, signals)?;
-                            let curve = Arc::new(Pulse { radius, max_stops, cut, strength }.correct(&readings, program.field())?);
+                            let curve =
+                                pulse_cache.correction(pulse_controls, || Pulse { radius, max_stops, cut, strength }.correct(&readings, program.field()))?;
                             Proposal::Exposure(curve)
                         }
                         _ => return Err("Choose a Grade or Pulse package.".into()),
@@ -432,6 +434,11 @@ impl Enabled {
         s.previews.live.publish_project(s.project.clone());
         Ok(())
     }
+}
+
+fn pulse_control_key(settings: &Settings, values: &[f32]) -> Vec<u32> {
+    let Settings::Pulse { radius, max_stops, cut, strength } = *settings else { return Vec::new() };
+    [radius as u32, max_stops.to_bits(), cut.to_bits(), strength.to_bits()].into_iter().chain(values.iter().map(|v| v.to_bits())).collect()
 }
 
 fn attach(project: &mut Project, target: &Target, name: &str, proposal: &Proposal) -> crate::Result<()> {

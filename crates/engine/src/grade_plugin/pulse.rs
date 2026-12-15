@@ -27,6 +27,7 @@ pub(super) struct Cache {
     proposed: VecDeque<(i64, Image)>,
     larger: VecDeque<(i64, Image)>,
     rendered_curve: Option<Arc<Curve>>,
+    controls: Option<(Vec<u32>, Arc<Curve>)>,
     pub media: Option<Arc<MediaSnapshot>>,
 }
 
@@ -54,6 +55,17 @@ impl Cache {
         self.readings = Some(readings.clone());
         self.media = snapshot.map(Arc::new);
         Ok(readings)
+    }
+
+    pub fn correction(&mut self, key: Vec<u32>, calculate: impl FnOnce() -> Result<Curve, &'static str>) -> Result<Arc<Curve>, String> {
+        if let Some((old, curve)) = &self.controls
+            && *old == key
+        {
+            return Ok(curve.clone());
+        }
+        let curve = Arc::new(calculate()?);
+        self.controls = Some((key, curve.clone()));
+        Ok(curve)
     }
 
     pub fn render(
@@ -112,10 +124,11 @@ impl Cache {
 
     fn use_curve(&mut self, curve: &Arc<Curve>) {
         if self.rendered_curve.as_ref().is_some_and(|previous| {
-            previous.tracks().count() == curve.tracks().count()
-                && previous.tracks().zip(curve.tracks()).all(|((left_channel, left), (right_channel, right))| {
-                    left_channel == right_channel && left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.to_bits() == b.to_bits())
-                })
+            Arc::ptr_eq(previous, curve)
+                || previous.tracks().count() == curve.tracks().count()
+                    && previous.tracks().zip(curve.tracks()).all(|((left_channel, left), (right_channel, right))| {
+                        left_channel == right_channel && left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.to_bits() == b.to_bits())
+                    })
         }) {
             return;
         }
