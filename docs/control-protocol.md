@@ -175,7 +175,7 @@ can weight the two microphone levels and inhibit cuts at particular times. Only 
 levels and elapsed fraction are available to its field. The minimum shot length and the
 confirmation period still apply.
 
-Packages can show extra controls before **Enable for this clip**. Crosstalk uses an RMS gap to keep the current shot while both microphones are similarly loud. Change the starting microphone weight to adjust its influence. Once analysis completes, choose **Adjust detection…** to change those controls, the switch margin, minimum shot or confirmation period. A unit of 1 in the timing fields is 100 ms. Confirmation must fit the minimum shot. The minimum shot must fit the measured overlap.
+Packages can show extra controls before **Enable for this clip**. Crosstalk uses an RMS gap to keep the current shot while both microphones are similarly loud. Change the starting microphone weight to adjust its influence. Once analysis completes, choose **Adjust detection…** to change those controls, the switch margin, minimum shot or confirmation period. A unit of 1 in the timing fields is 100 ms. Confirmation must fit the minimum shot. The minimum shot must fit the measured overlap. Each proposed cut uses the nearest eligible frame boundary around the measured switch. A switch is omitted if neither neighboring boundary preserves the minimum for both shots, including the last shot.
 
 **Recalculate and reset cameras** replaces all manual camera choices with a fresh proposal from the two cached energy measurements per 100 ms. **Keep existing shots** returns to the previous camera choices and discards the pending settings. The measurements are local to the enabled clip and discarded with the review.
 

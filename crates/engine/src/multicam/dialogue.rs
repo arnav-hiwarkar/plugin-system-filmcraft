@@ -388,20 +388,31 @@ impl Analysis {
 
 fn propose(tracks: &dialogue::Tracks, target: &Target, rate: FrameRate, tuning: &Tuning, field: Option<&Field>, cancel: &Cancellation) -> Result<Vec<Shot>> {
     let video = tracks.detect(tuning.hold_windows, tuning.confirm_windows, tuning.margin_db, field, || cancel.is_cancelled()).map_err(refuse)?;
-    let mut shots = vec![Shot { time: target.start, angle: target.angles[0] }];
+    let minimum = Tick::from_units((WINDOW * tuning.hold_windows) as i64, SR);
+    let latest = rate.snap(target.end - minimum);
+    let mut current = target.angles[0];
+    let mut start = target.start;
+    let mut shots = vec![Shot { time: start, angle: current }];
     for cut in video {
-        let time = rate.snap_nearest(target.start + Tick::from_units(cut.sample as i64, SR));
-        if time >= target.end {
+        let angle = target.angles[usize::from(cut.angle == Angle::Right)];
+        if current == angle {
+            continue;
+        }
+        let threshold = start + minimum;
+        let floor = rate.snap(threshold);
+        let earliest = if floor < threshold { rate.tick_of(rate.frame_at(floor).saturating_add(1)) } else { floor };
+        if earliest > latest {
             break;
         }
-        let angle = target.angles[usize::from(cut.angle == Angle::Right)];
-        if let Some(last) = shots.last_mut().filter(|last| last.time == time) {
-            last.angle = angle;
-        } else {
-            shots.push(Shot { time, angle });
+        let requested = target.start + Tick::from_units(cut.sample as i64, SR);
+        let time = rate.snap_nearest(requested).clamp(earliest, latest);
+        if time > rate.tick_of(rate.frame_at(requested).saturating_add(1)) || time < rate.snap(requested) {
+            continue;
         }
+        shots.push(Shot { time, angle });
+        start = time;
+        current = angle;
     }
-    shots.dedup_by_key(|shot| shot.angle);
     if shots.len() > MAX_SHOTS {
         return Err(refuse("Too many shots to review. Trim the clip to a shorter range."));
     }
