@@ -2,11 +2,7 @@ mod pulse;
 mod sample;
 pub use craft_plugin_lab::pulse::{Channel, Curve};
 use craft_plugin_lab::pulse::{Pulse, Reading};
-use std::{
-    ops::RangeInclusive,
-    path::Path,
-    sync::{Arc, OnceLock},
-};
+use std::{ops::RangeInclusive, path::Path, sync::Arc};
 
 use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings, control_widget};
@@ -48,6 +44,7 @@ impl PartialEq for Target {
             && self.clip == other.clip
             && self.source == other.source
             && self.time == other.time
+            && self.scale == other.scale
     }
 }
 
@@ -193,7 +190,7 @@ impl Consent {
             pulse: self.pulse,
             filmstrip: self.pulse.is_some() && access.filmstrip,
             request: None,
-            metered: Arc::new(OnceLock::new()),
+            pulse_cache: pulse::Cache::default(),
         })
     }
 }
@@ -205,21 +202,23 @@ pub struct Enabled {
     pulse: Option<PulseRange>,
     filmstrip: bool,
     request: Option<Arc<()>>,
-    metered: Arc<OnceLock<Vec<Reading>>>,
+    pulse_cache: pulse::Cache,
 }
 
 enum Proposal {
     Table(Arc<str>),
-    Exposure(Curve),
+    Exposure(Arc<Curve>),
 }
 
 pub struct Preview {
     request: Arc<()>,
     proposal: Proposal,
-    metered: Arc<OnceLock<Vec<Reading>>>,
+    pulse_cache: Option<pulse::Cache>,
+    readings: Option<Arc<[Reading]>>,
+    media: Option<Arc<pulse::MediaSnapshot>>,
     pub sequence_frame: Option<i64>,
     pub size: [usize; 2],
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
     pub comparison: Vec<FrameComparison>,
     pub sdr_sample: Option<SdrSample>,
 }
@@ -232,13 +231,13 @@ pub enum PreviewView {
 pub struct FrameComparison {
     pub frame: i64,
     pub size: [usize; 2],
-    pub original: Vec<u8>,
-    pub proposed: Vec<u8>,
+    pub original: Arc<[u8]>,
+    pub proposed: Arc<[u8]>,
 }
 
 impl Preview {
     pub fn input_exposure(&self, index: usize) -> Option<f32> {
-        self.metered.get()?.get(index).map(Reading::exposure)
+        self.readings.as_ref()?.get(index).map(Reading::exposure)
     }
 
     pub fn curve(&self) -> Option<&Curve> {
@@ -264,7 +263,27 @@ impl Enabled {
 
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.target.check(s).inspect_err(|_| self.grant.cancel())?;
+        if self.is_pulse() && s.media.offline_status(self.target.source).is_some() {
+            self.grant.cancel();
+            return Err(STALE.into());
+        }
         self.grant.check(&s.plugin_review, &self.target).map(drop)
+    }
+
+    fn check_preview(&self, s: &Session, preview: &Preview) -> Result<(), String> {
+        self.check(s)?;
+        if !self.request.as_ref().is_some_and(|r| Arc::ptr_eq(r, &preview.request)) {
+            return Err("Preview the latest controls first.".into());
+        }
+        Ok(())
+    }
+
+    pub fn accept_preview(&mut self, s: &Session, preview: &mut Preview) -> Result<(), String> {
+        self.check_preview(s, preview)?;
+        if let Some(cache) = preview.pulse_cache.take() {
+            self.pulse_cache = cache;
+        }
+        Ok(())
     }
 
     pub fn package(&self) -> &Offer {
@@ -290,13 +309,12 @@ impl Enabled {
             (None, PreviewView::Program { compare_sdr }) => (None, compare_sdr),
             _ => return Err("Choose a preview for the enabled package and clip range.".into()),
         };
-        let time = sequence_frame.map_or(self.target.time, |frame| s.sequence_rate().tick_of(frame));
         let settings = match self.offer.settings {
             Settings::Grade { contrast, saturation, .. } => Settings::Grade { contrast, saturation, strength },
             Settings::Pulse { radius, max_stops, cut, .. } => Settings::Pulse { radius, max_stops, cut, strength },
             _ => return Err("Choose a Grade or Pulse package.".into()),
         };
-        let metered = self.metered.clone();
+        let mut pulse_cache = self.pulse_cache.clone();
         let signals = self.offer.required.frame_signals || self.offer.required.neighbors;
         let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
@@ -311,9 +329,12 @@ impl Enabled {
         PreviewTask::start_interruptible(
             move |interrupt| {
                 filmcraft_media::cancel::with_cancel(&interrupt, || {
-                    let stop = || cancelled.is_cancelled() || filmcraft_media::cancel::cancelled();
+                    let stop = || pulse::stopped(&cancelled);
                     if stop() {
                         return Err("Preview cancelled.".into());
+                    }
+                    if provider.pool.last_change() != target.media {
+                        return Err(STALE.into());
                     }
                     let mut sdr_sample = None;
                     let proposal = match settings {
@@ -347,52 +368,36 @@ impl Enabled {
                             Proposal::Table(grade.cube().into())
                         }
                         Settings::Pulse { radius, max_stops, cut, .. } => {
-                            if metered.get().is_none() {
-                                let readings = pulse::measure(&provider, &target, &cancelled, signals)?;
-                                let _ = metered.set(readings);
-                            }
-                            let readings = metered.get().ok_or("Meter the clip again.")?;
-                            let curve = Pulse { radius, max_stops, cut, strength }.correct(readings, program.field())?;
+                            let readings = pulse_cache.prepare(&provider, &target, &cancelled, signals)?;
+                            let curve = Arc::new(Pulse { radius, max_stops, cut, strength }.correct(&readings, program.field())?);
                             Proposal::Exposure(curve)
                         }
                         _ => return Err("Choose a Grade or Pulse package.".into()),
                     };
-                    let mut original = Vec::new();
-                    if let (true, Some(range), Some(frame), Proposal::Exposure(curve)) = (filmstrip, range, sequence_frame, &proposal) {
-                        let (_, shot) = range.shot_at(frame, curve);
-                        let first = frame.saturating_sub(1).max(*shot.start());
-                        let last = frame.saturating_add(1).min(*shot.end());
-                        for frame in first..=last {
-                            original.push((frame, pulse::thumbnail(&provider, &target, frame, &cancelled)?));
-                        }
-                    }
-                    attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
-                    if stop() {
-                        return Err("Preview cancelled.".into());
-                    }
-                    let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
-                    let (size, rgba) = if sequence_frame.is_some() {
-                        pulse::clip_image(&provider, &target, time, target.scale, &cancelled)?
+                    let (size, rgba, comparison) = if let (Some(range), Some(frame), Proposal::Exposure(curve)) = (range, sequence_frame, &proposal) {
+                        let review = pulse::ReviewFrame { range, frame, filmstrip };
+                        let (image, comparison) = pulse_cache.render(&mut provider, &target, review, curve, &name, &cancelled)?;
+                        (image.size, image.rgba, comparison)
                     } else {
-                        let (w, h, rgba) =
-                            filmcraft_render::try_monitor_rgba8(&provider.project, target.sequence, time, opts, &provider).ok_or("Preview cancelled.")?;
-                        ([w, h], rgba)
-                    };
-                    let mut comparison = Vec::with_capacity(original.len());
-                    for (frame, (size, original)) in original {
-                        let (proposed_size, proposed) = pulse::thumbnail(&provider, &target, frame, &cancelled)?;
-                        if size != proposed_size {
-                            return Err("The Pulse comparison frames have different sizes.".into());
+                        attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
+                        if stop() {
+                            return Err("Preview cancelled.".into());
                         }
-                        comparison.push(FrameComparison { frame, size, original, proposed });
-                    }
+                        let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
+                        let (w, h, rgba) = filmcraft_render::try_monitor_rgba8(&provider.project, target.sequence, target.time, opts, &provider)
+                            .ok_or("Preview cancelled.")?;
+                        ([w, h], rgba.into(), Vec::new())
+                    };
                     if stop() || provider.pool.last_change() != target.media {
                         return Err(STALE.into());
                     }
                     if !provider.offline_used().is_empty() {
                         return Err("Relink offline media before previewing a grade.".into());
                     }
-                    Ok(Preview { request, proposal, metered, sequence_frame, size, rgba, comparison, sdr_sample })
+                    let readings = pulse_cache.readings.clone();
+                    let media = pulse_cache.media.clone();
+                    let pulse_cache = media.is_some().then_some(pulse_cache);
+                    Ok(Preview { request, proposal, pulse_cache, readings, media, sequence_frame, size, rgba, comparison, sdr_sample })
                 })
             },
             wake,
@@ -400,10 +405,7 @@ impl Enabled {
     }
 
     pub fn apply(self, s: &mut Session, preview: Preview) -> Result<(), String> {
-        self.check(s)?;
-        if !self.request.as_ref().is_some_and(|r| Arc::ptr_eq(r, &preview.request)) {
-            return Err("Preview the latest controls first.".into());
-        }
+        self.check_preview(s, &preview)?;
         if !preview.has_changes() {
             return Err("There is no change in the grading tracks.".into());
         }
@@ -411,8 +413,14 @@ impl Enabled {
         let current = Target::capture(s)?;
         self.grant.finish(&s.plugin_review, &current)?;
         let media = s.media.clone();
+        let services = s.services.clone();
         s.edit(label, |project, _| {
             attach(project, &current, &self.offer.status.id, &preview.proposal)?;
+            if let Some(snapshot) = &preview.media
+                && pulse::MediaSnapshot::read(project, &media, &*services, &current, &|| false).map_err(EngineError::Other)?.as_ref() != Some(snapshot.as_ref())
+            {
+                return Err(EngineError::Other(STALE.into()));
+            }
             if media.last_change() != current.media {
                 return Err(EngineError::Other(STALE.into()));
             }

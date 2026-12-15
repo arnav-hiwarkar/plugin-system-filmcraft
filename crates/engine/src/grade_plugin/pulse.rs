@@ -1,11 +1,190 @@
-use super::{Channel, Curve, PulseRange, STALE, Target};
-use crate::media_pool::PoolProvider;
+use super::{Channel, Curve, FrameComparison, Proposal, PulseRange, STALE, Target, attach};
+use crate::{
+    MediaPool, Services,
+    media_pool::{PoolProvider, image_sequence_frames},
+};
 use craft_plugin_lab::pulse::{MAX_FRAMES, MAX_SIDE, Reading};
 use craft_plugin_review::Cancellation;
-use filmcraft_project::{ItemKind, ParamValue, Project};
+use filmcraft_project::{FileStamp, ItemKind, MediaRef, ParamValue, Project};
 use filmcraft_time::{FrameRate, Tick};
+use std::{collections::VecDeque, sync::Arc};
 
 const THUMBNAIL_SIDE: f32 = 144.0;
+const CACHED_THUMBNAILS: usize = 8;
+const CACHED_PREVIEWS: usize = 3;
+const IMAGE_SEQUENCE_DECODE_CANDIDATES: usize = 8;
+
+#[derive(Clone)]
+pub(super) struct Image {
+    pub size: [usize; 2],
+    pub rgba: Arc<[u8]>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Cache {
+    pub readings: Option<Arc<[Reading]>>,
+    original: VecDeque<(i64, Image)>,
+    proposed: VecDeque<(i64, Image)>,
+    larger: VecDeque<(i64, Image)>,
+    rendered_curve: Option<Arc<Curve>>,
+    pub media: Option<Arc<MediaSnapshot>>,
+}
+
+pub(super) struct ReviewFrame {
+    pub range: PulseRange,
+    pub frame: i64,
+    pub filmstrip: bool,
+}
+
+impl Cache {
+    pub fn prepare(&mut self, provider: &PoolProvider, target: &Target, cancelled: &Cancellation, signals: bool) -> Result<Arc<[Reading]>, String> {
+        let snapshot = MediaSnapshot::read(&provider.project, &provider.pool, &*provider.services, target, &|| stopped(cancelled)).inspect_err(|_| {
+            if !stopped(cancelled) {
+                cancelled.cancel();
+            }
+        })?;
+        if self.media.as_deref().is_some_and(|previous| Some(previous) != snapshot.as_ref()) {
+            cancelled.cancel();
+            return Err(STALE.into());
+        }
+        let readings = match &self.readings {
+            Some(readings) => readings.clone(),
+            None => Arc::from(measure(provider, target, cancelled, signals)?),
+        };
+        self.readings = Some(readings.clone());
+        self.media = snapshot.map(Arc::new);
+        Ok(readings)
+    }
+
+    pub fn render(
+        &mut self,
+        provider: &mut PoolProvider,
+        target: &Target,
+        review: ReviewFrame,
+        curve: &Arc<Curve>,
+        name: &str,
+        cancelled: &Cancellation,
+    ) -> Result<(Image, Vec<FrameComparison>), String> {
+        self.use_curve(curve);
+        let sequence = provider.project.sequence(target.sequence).ok_or(STALE)?;
+        let rate = sequence.settings.frame_rate;
+        let scale = (THUMBNAIL_SIDE / sequence.settings.width.max(sequence.settings.height).max(1) as f32).min(1.0);
+        let frame = review.frame;
+        let mut originals = Vec::new();
+        if review.filmstrip {
+            let (_, shot) = review.range.shot_at(frame, curve);
+            let first = frame.saturating_sub(1).max(*shot.start());
+            let last = frame.saturating_add(1).min(*shot.end());
+            for neighbor in first..=last {
+                let image =
+                    cached_image::<CACHED_THUMBNAILS>(&mut self.original, neighbor, || clip_image(provider, target, rate.tick_of(neighbor), scale, cancelled))?;
+                originals.push((neighbor, image));
+            }
+        }
+        let mut attached = false;
+        let mut render_proposed = |frame, scale| {
+            if !attached {
+                if stopped(cancelled) {
+                    return Err("Preview cancelled.".into());
+                }
+                let proposal = Proposal::Exposure(curve.clone());
+                attach(Arc::make_mut(&mut provider.project), target, name, &proposal).map_err(|e| e.to_string())?;
+                attached = true;
+            }
+            clip_image(provider, target, rate.tick_of(frame), scale, cancelled)
+        };
+        let image = self.proposed(frame, scale == target.scale, || render_proposed(frame, target.scale))?;
+        let mut comparison = Vec::with_capacity(originals.len());
+        for (frame, original) in originals {
+            let proposed = self.proposed(frame, true, || render_proposed(frame, scale))?;
+            if original.size != proposed.size {
+                return Err("The Pulse comparison frames have different sizes.".into());
+            }
+            comparison.push(FrameComparison { frame, size: original.size, original: original.rgba, proposed: proposed.rgba });
+        }
+        let after = MediaSnapshot::read(&provider.project, &provider.pool, &*provider.services, target, &|| stopped(cancelled));
+        if !stopped(cancelled) && !matches!(after, Ok(snapshot) if snapshot.as_ref() == self.media.as_deref()) {
+            cancelled.cancel();
+            return Err(STALE.into());
+        }
+        Ok((image, comparison))
+    }
+
+    fn use_curve(&mut self, curve: &Arc<Curve>) {
+        if self.rendered_curve.as_ref().is_some_and(|previous| {
+            previous.tracks().count() == curve.tracks().count()
+                && previous.tracks().zip(curve.tracks()).all(|((left_channel, left), (right_channel, right))| {
+                    left_channel == right_channel && left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.to_bits() == b.to_bits())
+                })
+        }) {
+            return;
+        }
+        self.proposed.clear();
+        self.larger.clear();
+        self.rendered_curve = Some(curve.clone());
+    }
+
+    fn proposed(&mut self, frame: i64, thumbnail: bool, render: impl FnOnce() -> Result<Image, String>) -> Result<Image, String> {
+        if thumbnail {
+            cached_image::<CACHED_THUMBNAILS>(&mut self.proposed, frame, render)
+        } else {
+            cached_image::<CACHED_PREVIEWS>(&mut self.larger, frame, render)
+        }
+    }
+}
+
+fn cached_image<const LIMIT: usize>(frames: &mut VecDeque<(i64, Image)>, frame: i64, render: impl FnOnce() -> Result<Image, String>) -> Result<Image, String> {
+    let image = match frames.iter().position(|&(index, _)| index == frame).and_then(|index| frames.remove(index)) {
+        Some((_, image)) => image,
+        None => render()?,
+    };
+    if frames.len() == LIMIT {
+        frames.pop_front();
+    }
+    frames.push_back((frame, image.clone()));
+    Ok(image)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct MediaSnapshot(Vec<(String, FileStamp)>);
+
+impl MediaSnapshot {
+    pub fn read(project: &Project, pool: &MediaPool, services: &dyn Services, target: &Target, stop: &impl Fn() -> bool) -> Result<Option<Self>, String> {
+        if stop() {
+            return Err("Preview cancelled.".into());
+        }
+        let sequence = project.sequence(target.sequence).ok_or(STALE)?;
+        let (_, clip) = sequence.find_item(target.clip).ok_or(STALE)?;
+        let media = project.item(target.source).and_then(|item| item.as_media()).ok_or(STALE)?;
+        let MediaRef::File { path } = &media.media else { return Err(STALE.into()) };
+        let file = pool.follow(path).map_err(|_| STALE)?;
+        let paths = if media.info.kind == filmcraft_media::MediaKind::ImageSequence {
+            let frames = image_sequence_frames(&file, services).map_err(|_| STALE)?;
+            let end = frames.len().checked_sub(1).ok_or(STALE)?;
+            let rate = sequence.settings.frame_rate;
+            let source_index = |time| (rate.frame_at(clip.source_time_at(time)).max(0) as usize).min(end);
+            let first = source_index(clip.start);
+            let last = source_index(rate.tick_of(rate.frame_at(clip.end()) - 1)).max(first);
+            let before = frames[..first].iter().rev().flatten().take(IMAGE_SEQUENCE_DECODE_CANDIDATES);
+            let trim = frames[first..=last].iter().flatten();
+            let after = frames[last + 1..].iter().flatten().take(IMAGE_SEQUENCE_DECODE_CANDIDATES);
+            std::iter::once(&file).chain(before).chain(trim).chain(after).cloned().collect()
+        } else {
+            vec![file]
+        };
+        let mut stamped = Vec::with_capacity(paths.len());
+        for file in paths {
+            if stop() {
+                return Err("Preview cancelled.".into());
+            }
+            let Some(stamp) = services.file_stamp(&file).map_err(|_| STALE)? else {
+                return Ok(None);
+            };
+            stamped.push((file, stamp));
+        }
+        Ok(Some(Self(stamped)))
+    }
+}
 
 pub(super) struct Plan {
     first: i64,
@@ -72,11 +251,11 @@ pub(super) fn plan(project: &Project, target: &Target) -> Result<Plan, String> {
     Ok(Plan { first: rate.frame_at(item.start), count: count as usize, rate, scale })
 }
 
-pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Cancellation, signals: bool) -> Result<Vec<Reading>, String> {
+fn measure(provider: &PoolProvider, target: &Target, cancelled: &Cancellation, signals: bool) -> Result<Vec<Reading>, String> {
     let plan = plan(&provider.project, target)?;
     let mut frames = Vec::with_capacity(plan.count);
     for time in plan.times() {
-        if cancelled.is_cancelled() {
+        if stopped(cancelled) {
             return Err("Preview cancelled.".into());
         }
         if provider.pool.last_change() != target.media {
@@ -94,8 +273,12 @@ pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Canc
     Ok(frames)
 }
 
-pub(super) fn clip_image(provider: &PoolProvider, target: &Target, time: Tick, scale: f32, cancelled: &Cancellation) -> Result<([usize; 2], Vec<u8>), String> {
-    if cancelled.is_cancelled() {
+pub(super) fn stopped(cancelled: &Cancellation) -> bool {
+    cancelled.is_cancelled() || filmcraft_media::cancel::cancelled()
+}
+
+fn clip_image(provider: &PoolProvider, target: &Target, time: Tick, scale: f32, cancelled: &Cancellation) -> Result<Image, String> {
+    if stopped(cancelled) {
         return Err("Preview cancelled.".into());
     }
     if provider.pool.last_change() != target.media {
@@ -104,13 +287,7 @@ pub(super) fn clip_image(provider: &PoolProvider, target: &Target, time: Tick, s
     let opts = filmcraft_render::RenderOptions { scale, ..Default::default() };
     let image = filmcraft_render::render_clip(&provider.project, target.sequence, target.clip, time, opts, provider)
         .ok_or("A Pulse preview frame could not be read.")?;
-    Ok(([image.w, image.h], image.over_black_rgba8()))
-}
-
-pub(super) fn thumbnail(provider: &PoolProvider, target: &Target, frame: i64, cancelled: &Cancellation) -> Result<([usize; 2], Vec<u8>), String> {
-    let sequence = provider.project.sequence(target.sequence).ok_or(STALE)?;
-    let scale = (THUMBNAIL_SIDE / sequence.settings.width.max(sequence.settings.height).max(1) as f32).min(1.0);
-    clip_image(provider, target, sequence.settings.frame_rate.tick_of(frame), scale, cancelled)
+    Ok(Image { size: [image.w, image.h], rgba: image.over_black_rgba8().into() })
 }
 
 pub(super) fn keys(project: &Project, target: &Target, curve: &Curve, effect: &mut filmcraft_project::EffectInstance) -> Result<(), String> {

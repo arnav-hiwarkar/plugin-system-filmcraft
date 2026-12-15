@@ -1,6 +1,9 @@
 mod strip;
 
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{
+    Arc,
+    mpsc::{Receiver, TryRecvError, channel},
+};
 
 use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
@@ -34,7 +37,7 @@ struct GradeDialog {
     pulse_access: PulseAccess,
     task: Option<PreviewTask<Preview>>,
     preview: Option<Preview>,
-    image: Option<egui::TextureHandle>,
+    image: Option<PreviewTexture>,
     comparison: Vec<ComparisonTextures>,
     sdr_sample: Option<SdrTextures>,
     action: Option<Action>,
@@ -43,8 +46,30 @@ struct GradeDialog {
 
 struct ComparisonTextures {
     frame: i64,
-    original: egui::TextureHandle,
-    proposed: egui::TextureHandle,
+    original: PreviewTexture,
+    proposed: PreviewTexture,
+}
+
+struct PreviewTexture {
+    rgba: Arc<[u8]>,
+    handle: egui::TextureHandle,
+}
+
+impl PreviewTexture {
+    fn load(
+        ctx: &egui::Context,
+        name: &'static str,
+        size: [usize; 2],
+        rgba: Arc<[u8]>,
+        convert: fn([usize; 2], &[u8]) -> egui::ColorImage,
+        previous: Option<Self>,
+    ) -> Self {
+        if let Some(previous) = previous.filter(|texture| Arc::ptr_eq(&texture.rgba, &rgba)) {
+            return previous;
+        }
+        let handle = ctx.load_texture(name, convert(size, &rgba), egui::TextureOptions::LINEAR);
+        Self { rgba, handle }
+    }
 }
 
 struct SdrTextures {
@@ -77,8 +102,8 @@ fn show_comparison(ui: &mut egui::Ui, comparison: &[ComparisonTextures]) {
             let width = ui.available_width().clamp(1.0, 144.0);
             ui.label(tlf!("Frame {frame}", frame));
             for (texture, label, alt) in [
-                (&pair.original, tl!("Original"), tlf!("Original frame {frame}", frame)),
-                (&pair.proposed, tl!("Proposed"), tlf!("Proposed grade, frame {frame}", frame)),
+                (&pair.original.handle, tl!("Original"), tlf!("Original frame {frame}", frame)),
+                (&pair.proposed.handle, tl!("Proposed"), tlf!("Proposed grade, frame {frame}", frame)),
             ] {
                 ui.label(label);
                 ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(width, 144.0)).alt_text(alt));
@@ -130,7 +155,6 @@ impl GradeDialog {
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.set_width(448.0);
         ui.label(self.target.label.as_str());
-        let mut clear_images = false;
         if let Some(enabled) = &self.enabled {
             ui.label(enabled.package().status.id.as_str());
             if let Some(range) = enabled.pulse_range() {
@@ -181,7 +205,6 @@ impl GradeDialog {
                 }
                 if dirty {
                     self.preview = None;
-                    clear_images = true;
                 }
                 if let Some(preview) = &self.preview
                     && let Some(range) = enabled.pulse_range()
@@ -195,24 +218,22 @@ impl GradeDialog {
                 if ui.button(preview_label).clicked() {
                     self.action = Some(Action::Preview);
                     self.preview = None;
-                    clear_images = true;
                 }
-                let current_frame = self.preview.as_ref().and_then(|preview| preview.sequence_frame);
-                if !clear_images
-                    && current_frame.is_none_or(|frame| frame == self.review_frame)
+                if let Some(preview) = &self.preview
+                    && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame)
                     && let Some(image) = &self.image
                 {
-                    if let Some(frame) = self.preview.as_ref().and_then(|p| p.sequence_frame) {
+                    if let Some(frame) = preview.sequence_frame {
                         ui.label(tlf!("Private clip preview · frame {frame}", frame));
                     } else {
                         ui.label(tl!("Program-frame grade · native float rendering"));
                     }
                     if self.comparison.is_empty() {
-                        ui.add(egui::Image::from_texture(image).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
+                        ui.add(egui::Image::from_texture(&image.handle).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
                     } else {
                         show_comparison(ui, &self.comparison);
                         egui::CollapsingHeader::new(tl!("Larger view of the graded frame")).show(ui, |ui| {
-                            ui.add(egui::Image::from_texture(image).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
+                            ui.add(egui::Image::from_texture(&image.handle).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
                         });
                     }
                     if let Some(sample) = &self.sdr_sample {
@@ -277,9 +298,6 @@ impl GradeDialog {
         if let Some(error) = &self.error {
             ui.label(error.as_str());
         }
-        if clear_images {
-            self.clear_images();
-        }
     }
 
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
@@ -307,23 +325,32 @@ impl GradeDialog {
             self.task = None;
             ctx.request_repaint();
             let mut preview = result?;
-            let image = egui::ColorImage::from_rgba_premultiplied(preview.size, &preview.rgba);
-            preview.rgba = Vec::new();
-            self.image = Some(ctx.load_texture("grade-preview", image, egui::TextureOptions::LINEAR));
+            if preview.sequence_frame.is_some_and(|frame| frame != self.review_frame) {
+                return Err(tl!("Preview the current grade first.").into());
+            }
+            self.enabled.as_mut().ok_or("Enable this package first.")?.accept_preview(&app.session, &mut preview)?;
+            self.image = Some(PreviewTexture::load(
+                ctx,
+                "grade-preview",
+                preview.size,
+                std::mem::take(&mut preview.rgba),
+                egui::ColorImage::from_rgba_premultiplied,
+                self.image.take(),
+            ));
+            let mut previous = std::mem::take(&mut self.comparison);
             self.comparison = std::mem::take(&mut preview.comparison)
                 .into_iter()
-                .map(|pair| ComparisonTextures {
-                    frame: pair.frame,
-                    original: ctx.load_texture(
-                        "pulse-original",
-                        egui::ColorImage::from_rgba_unmultiplied(pair.size, &pair.original),
-                        egui::TextureOptions::LINEAR,
-                    ),
-                    proposed: ctx.load_texture(
-                        "pulse-proposed",
-                        egui::ColorImage::from_rgba_unmultiplied(pair.size, &pair.proposed),
-                        egui::TextureOptions::LINEAR,
-                    ),
+                .map(|pair| {
+                    let (original, proposed) = previous
+                        .iter()
+                        .position(|textures| textures.frame == pair.frame)
+                        .map(|index| previous.swap_remove(index))
+                        .map_or((None, None), |textures| (Some(textures.original), Some(textures.proposed)));
+                    ComparisonTextures {
+                        frame: pair.frame,
+                        original: PreviewTexture::load(ctx, "pulse-original", pair.size, pair.original, egui::ColorImage::from_rgba_unmultiplied, original),
+                        proposed: PreviewTexture::load(ctx, "pulse-proposed", pair.size, pair.proposed, egui::ColorImage::from_rgba_unmultiplied, proposed),
+                    }
                 })
                 .collect();
             self.sdr_sample = preview.sdr_sample.take().map(|sample| {
