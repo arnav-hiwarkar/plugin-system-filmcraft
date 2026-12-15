@@ -340,3 +340,72 @@ pub(super) fn keys(project: &Project, target: &Target, curve: &Curve, effect: &m
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PreviewView, PulseAccess, Target};
+    use crate::{Session, media_test_util::make_movie};
+    use craft_plugin_review::{
+        Settings,
+        recipe::{Field, Node, Recipe},
+    };
+    use filmcraft_media::DemoScene;
+    use serde_json::json;
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn pulse_review_reuses_only_approved_shot_neighbors_and_expires_on_media_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let movie = tmp.path().join("motion.mov");
+        make_movie(&movie, DemoScene::OceanSunset, 128, 72, 18);
+        let mut s = Session::default();
+        s.execute("file.newSequence", json!({"width":128,"height":72,"fps":24})).unwrap();
+        let item = s.execute("file.import", json!({"paths":[movie]})).unwrap()["items"][0].as_u64().unwrap();
+        s.execute("timeline.place", json!({"item":item,"track":"V1","seconds":0.0})).unwrap();
+        let id = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+        s.execute("timeline.select", json!({"clips":[id.0]})).unwrap();
+        s.set_playhead(filmcraft_time::Tick::ZERO);
+
+        let mut recipe = Recipe::new("org.example.neighbor", [1, 0, 0], Settings::Pulse { radius: 4, max_stops: 1.0, cut: 0.65, strength: 1.0 }).unwrap();
+        recipe.field = Some(Field { version: 10, nodes: vec![Node::Previous, Node::Next, Node::Add(0, 1)] });
+        let file = tmp.path().join("neighbor.craftplugin");
+        std::fs::write(&file, recipe.pack().unwrap()).unwrap();
+        let before = s.project.clone();
+        let target = Target::capture(&s).unwrap();
+        let consent = target.import(&mut s, Some(&file)).unwrap();
+        let mut access = PulseAccess { measure: true, signals: true, neighbors: false, filmstrip: true };
+        assert!(consent.check_access(access).is_err());
+        access.neighbors = true;
+        let mut enabled = consent.enable(&s, access).unwrap();
+        let range = enabled.pulse_range().unwrap();
+        let mut request = |frame, accept| {
+            let (done, ready) = mpsc::channel();
+            let task = enabled
+                .preview(&s, &[], 1.0, PreviewView::Pulse { frame }, move || {
+                    let _ = done.send(());
+                })
+                .unwrap();
+            ready.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            let mut result = task.poll().unwrap().unwrap();
+            if accept {
+                enabled.accept_preview(&s, &mut result).unwrap();
+            }
+            let (_, shot) = range.shot_at(frame, result.curve().unwrap());
+            assert!((1..=3).contains(&result.comparison.len()));
+            assert!(result.comparison.iter().all(|entry| shot.contains(&entry.frame) && entry.frame.abs_diff(frame) <= 1));
+            result
+        };
+        let start = request(range.first, true);
+        let repeated = request(range.first, true);
+        assert!(Arc::ptr_eq(&start.rgba, &repeated.rgba));
+        assert!(Arc::ptr_eq(&start.comparison[0].original, &repeated.comparison[0].original));
+        let mut end = request(range.last, false);
+        assert_eq!(end.sequence_frame, Some(range.last));
+        assert_eq!(s.playhead(), filmcraft_time::Tick::ZERO);
+        assert!(Arc::ptr_eq(&before, &s.project));
+        std::fs::write(&movie, b"media replaced").unwrap();
+        assert!(enabled.accept_preview(&s, &mut end).is_err());
+        assert!(enabled.apply(&mut s, end).is_err());
+        assert!(Arc::ptr_eq(&before, &s.project));
+    }
+}

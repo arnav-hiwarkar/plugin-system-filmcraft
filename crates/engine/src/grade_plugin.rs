@@ -355,6 +355,15 @@ impl Enabled {
 
     pub fn accept_preview(&mut self, s: &Session, preview: &mut Preview) -> Result<(), String> {
         self.check_preview(s, preview)?;
+        // A file can change after the worker completes but before the UI shows its frame.
+        // Reject the image and its readings together. Apply checks the source again in edit().
+        if let Some(snapshot) = &preview.media {
+            let now = pulse::MediaSnapshot::read(&s.project, &s.media, &*s.services, &self.target, &|| false);
+            if !matches!(now, Ok(Some(current)) if &current == snapshot.as_ref()) {
+                self.grant.cancel();
+                return Err(STALE.into());
+            }
+        }
         if let Some(cache) = preview.pulse_cache.take() {
             self.pulse_cache = cache;
         }
