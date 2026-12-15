@@ -5,7 +5,7 @@
 //! and are looked up by `EffectDef::id`.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use filmcraft_geom::Vec2;
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,7 @@ impl EffectDef {
             essential: false,
             layer: None,
             analysis: None,
+            optical_stack: None,
         }
     }
 }
@@ -149,6 +150,26 @@ pub struct EffectInstance {
     /// step: a build without it drops the analysis on save, and pressing Stabilize recomputes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<StabilizerAnalysis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical_stack: Option<Arc<str>>,
+}
+
+pub const OPTICAL_STACK: &str = "optical_stack";
+pub const OPTICAL_STRENGTH: &str = "strength";
+
+fn optical_stack_def() -> &'static EffectDef {
+    static DEF: OnceLock<EffectDef> = OnceLock::new();
+    DEF.get_or_init(|| EffectDef {
+        id: OPTICAL_STACK,
+        name: "Optical Stack",
+        kind: EffectKind::Video,
+        category: COLOR_CORR,
+        params: vec![f(OPTICAL_STRENGTH, "Strength", 100.0, 0.0, 100.0, "%")],
+        intrinsic: false,
+        accelerated: false,
+        float32: true,
+        yuv: false,
+    })
 }
 
 /// A stored Warp Stabilizer analysis (see [`EffectInstance::analysis`]).
@@ -222,7 +243,13 @@ pub fn unpack_steps(s: &str) -> Option<Vec<[f32; 4]>> {
 
 impl EffectInstance {
     pub fn def(&self) -> Option<&'static EffectDef> {
-        find_effect(&self.effect)
+        if self.effect == OPTICAL_STACK { Some(optical_stack_def()) } else { find_effect(&self.effect) }
+    }
+    pub fn new_optical_stack(stack: Arc<str>, strength: f64) -> Self {
+        let mut effect = optical_stack_def().instance();
+        effect.optical_stack = Some(stack);
+        effect.params.insert(OPTICAL_STRENGTH.into(), Param::new(ParamValue::Float(strength)));
+        effect
     }
     pub fn param(&self, id: &str) -> Option<&Param> {
         self.params.get(id)

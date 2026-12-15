@@ -141,7 +141,13 @@ impl FxEnv for ItemEnv<'_> {
                 break;
             }
             if e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e) && !is_temporal(&e.effect) {
-                crate::mask::apply_effect(&mut img, e, &cx);
+                if self.project.resolve_media(self.item.item).is_some() {
+                    if let Err(error) = crate::optics::apply_clip_effect(&mut img, e, &cx, &self.seq.settings.color) {
+                        crate::optics::report_failure(self.item.id, error);
+                    }
+                } else {
+                    crate::mask::apply_effect(&mut img, e, &cx);
+                }
             }
         }
         Some(img)

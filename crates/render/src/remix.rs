@@ -95,6 +95,7 @@ impl Remix {
             essential: false,
             layer: None,
             analysis: None,
+            optical_stack: None,
         }
     }
 

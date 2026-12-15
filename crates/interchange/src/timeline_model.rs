@@ -109,6 +109,7 @@ fn from_effect(effect: &shared::EffectInstance) -> Result<film::EffectInstance, 
         essential: ext.get("essential").and_then(serde_json::Value::as_bool).unwrap_or(false),
         layer: ext.get("layer").and_then(|v| serde_json::from_value(v.clone()).ok()),
         analysis: ext.get("analysis").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        optical_stack: None,
     })
 }
 
@@ -248,7 +249,7 @@ fn to_track_item(item: &film::TrackItem) -> Result<shared::TrackItem, serde_json
         enabled: item.enabled,
         link: item.link,
         group: item.group,
-        effects: item.effects.iter().map(to_effect).collect::<Result<_, _>>()?,
+        effects: item.effects.iter().filter(|e| e.effect != film::effect::OPTICAL_STACK).map(to_effect).collect::<Result<_, _>>()?,
         markers: item.markers.iter().map(to_marker).collect::<Result<_, _>>()?,
         gain_db: item.gain_db,
         frame_hold: item.frame_hold,
@@ -312,7 +313,7 @@ fn from_track_item(item: &shared::TrackItem, kind: film::TrackKind, builder: &mu
     out.enabled = item.enabled;
     out.link = item.link;
     out.group = item.group;
-    out.effects = item.effects.iter().map(from_effect).collect::<Result<_, _>>()?;
+    out.effects = item.effects.iter().filter(|e| e.effect != film::effect::OPTICAL_STACK).map(from_effect).collect::<Result<_, _>>()?;
     out.markers = item.markers.iter().map(from_marker).collect::<Result<_, _>>()?;
     out.gain_db = item.gain_db;
     out.frame_hold = item.frame_hold;
@@ -1439,6 +1440,7 @@ mod tests {
             essential: false,
             layer: None,
             analysis: None,
+            optical_stack: None,
         };
         effect.post_fader = true;
         let mut param = film::Param::new(film::ParamValue::Curve(vec![[0.25, 0.75]]));

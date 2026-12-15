@@ -558,6 +558,9 @@ pub fn parse_file_detailed(bytes: &[u8]) -> std::result::Result<crate::prfpset::
         return Err(format!("preset file version {} is newer than this build reads (1)", f.version));
     }
     for p in &f.presets {
+        if p.effects.iter().any(|e| e.effect == filmcraft_project::effect::OPTICAL_STACK) {
+            return Err(format!("preset `{}` contains an Optical Stack. Review its package on the target clip.", p.name));
+        }
         if p.effects.iter().any(|e| e.def().is_none()) {
             return Err(format!("preset `{}` uses an effect this build doesn't have", p.name));
         }
@@ -589,6 +592,7 @@ pub(crate) fn effect_instance(id: &str) -> EffectInstance {
         essential: false,
         layer: None,
         analysis: None,
+        optical_stack: None,
     })
 }
 
@@ -745,7 +749,7 @@ pub fn instantiate(p: &EffectPreset, target: &TrackItem, size: (u32, u32)) -> Ve
     let sx = size.0 as f64 / p.source_size.0.max(1) as f64;
     let sy = size.1 as f64 / p.source_size.1.max(1) as f64;
     let geometric = (sx - 1.0).abs() > 1e-9 || (sy - 1.0).abs() > 1e-9;
-    let mut out = p.effects.clone();
+    let mut out: Vec<_> = p.effects.iter().filter(|e| e.effect != filmcraft_project::effect::OPTICAL_STACK).cloned().collect();
     for e in &mut out {
         // an analysis belongs to the clip it was taken from (a preset file may carry one)
         crate::stabilizer::clear_analysis(e);
@@ -913,10 +917,16 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         None => (0..it.effects.len())
             .filter(|i| {
                 let e = &it.effects[*i];
-                e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e) && !e.essential
+                e.effect != filmcraft_project::effect::OPTICAL_STACK
+                    && e.def().is_some_and(|d| !d.intrinsic)
+                    && !filmcraft_project::graphic::is_layer(e)
+                    && !e.essential
             })
             .collect(),
     };
+    if idx.iter().any(|i| it.effects[*i].effect == filmcraft_project::effect::OPTICAL_STACK) {
+        return Err(bad("presets.save", "Optical Stack is saved with this project. Review its package on another clip."));
+    }
     if idx.is_empty() {
         return Err(bad("presets.save", "no effects to save (pass `effects`)"));
     }

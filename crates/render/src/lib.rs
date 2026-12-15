@@ -27,6 +27,7 @@ pub mod mask;
 pub mod mixer;
 pub mod multicam;
 pub mod offline;
+pub mod optics;
 pub mod plan;
 pub mod preview;
 pub mod remix;
@@ -41,7 +42,7 @@ use std::sync::Arc;
 use filmcraft_frame::{PixelData, VideoFrame, pool};
 use filmcraft_geom::{Affine, Vec2};
 use filmcraft_media::{FrameRequest, SharedSource};
-use filmcraft_project::{ItemId, ItemKind, ParamValue, Project, Sequence, TrackItem};
+use filmcraft_project::{EffectInstance, ItemId, ItemKind, ParamValue, Project, Sequence, TrackItem};
 use filmcraft_time::{Tick, TimeDisplay, format_time};
 
 pub use blend::Blend;
@@ -604,33 +605,53 @@ pub(crate) fn item_layer_ex(
     sources: &dyn SourceProvider,
     want: LayerWant<'_>,
 ) -> Option<Layer> {
+    item_layer_with_review(project, seq, item, t, sources, LayerRequest { opts, want, review: None }).ok().flatten()
+}
+
+struct LayerRequest<'a> {
+    opts: RenderOptions,
+    want: LayerWant<'a>,
+    review: Option<&'a EffectInstance>,
+}
+
+fn item_layer_with_review(
+    project: &Project,
+    seq: &Sequence,
+    item: &TrackItem,
+    t: Tick,
+    sources: &dyn SourceProvider,
+    request: LayerRequest<'_>,
+) -> Result<Option<Layer>, &'static str> {
+    let LayerRequest { opts, want, review } = request;
     let LayerWant { tc, allow_region } = want;
     let (w, h) = output_size(seq, opts.scale);
     // `mt`: where effects and Motion/Opacity are evaluated (differs from the shown frame's media
     // time inside a frame hold without Hold Filters).
     let mt = item.effect_time_at(t);
-    let src_size = source_size(project, item.item)?;
+    let Some(src_size) = source_size(project, item.item) else { return Ok(None) };
     let motion = motion_matrix(seq, item, src_size, source_par(project, item.item), mt);
     let motion = if opts.effects { reframe_cover(seq, item, src_size, motion) } else { motion };
     // How many output pixels one source pixel covers → request a reduced frame when possible.
     let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
     let want = (lin * opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
-    let pi = project.item(item.item)?;
+    let Some(pi) = project.item(item.item) else { return Ok(None) };
+    let media_clip = matches!(pi.kind, ItemKind::Media(_) | ItemKind::Subclip { .. });
+    if review.is_some() && !media_clip {
+        return Err("Choose a clip with its own media for optical review.");
+    }
     if matches!(pi.kind, ItemKind::Graphic { .. }) && !(item.has_opacity_masks() || opts.effects && item.has_standard_effects()) {
         // vectors straight to the output: no resampling, crisp at any Motion scale
         let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion);
         let mut canvas = Image::new(w, h);
         graphic_clip::render_graphic(item, mt, src_size, &m, &mut canvas);
         let (op, bl) = opacity_blend(item, mt);
-        return Some(Layer::Full { image: canvas, opacity: op, blend: bl, opaque: false });
+        return Ok(Some(Layer::Full { image: canvas, opacity: op, blend: bl, opaque: false }));
     }
     // plain media: nothing but the frame itself reaches the output
-    let plain_media = matches!(pi.kind, ItemKind::Media(_) | ItemKind::Subclip { .. })
-        && !(opts.effects && item.has_standard_effects())
-        && !item.effect("opacity").is_some_and(|e| e.enabled && !e.masks.is_empty());
+    let plain_media = media_clip && !(opts.effects && item.has_standard_effects()) && !item.effect("opacity").is_some_and(|e| e.enabled && !e.masks.is_empty());
     let mut fetched = None;
-    if allow_region && plain_media {
-        let (src, frame, n) = media_frame(item, t, sources, want, src_size)?;
+    if allow_region && plain_media && review.is_none() {
+        let Some((src, frame, n)) = media_frame(item, t, sources, want, src_size) else { return Ok(None) };
         let (lw, lh) = frame.decimated_size(n);
         let px_scale = lw as f32 / src_size.0.max(1) as f32;
         let m =
@@ -639,7 +660,7 @@ pub(crate) fn item_layer_ex(
             let cs = colorman::source_space(project, item.item, &frame);
             if !colorman::needs_management(&seq.settings.color, cs, &frame) {
                 let (op, bl) = opacity_blend(item, mt);
-                return Some(plain_layer(&frame, n, op, bl));
+                return Ok(Some(plain_layer(&frame, n, op, bl)));
             }
         }
         // anything else takes the general path below, with the frame already fetched
@@ -647,7 +668,10 @@ pub(crate) fn item_layer_ex(
     }
     let mut layer = match fetched {
         Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want),
-        None => base_layer(project, seq, item, t, opts, sources, want)?,
+        None => {
+            let Some(layer) = base_layer(project, seq, item, t, opts, sources, want) else { return Ok(None) };
+            layer
+        }
     };
     let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
     // layer px → source px → sequence px → output px
@@ -672,15 +696,30 @@ pub(crate) fn item_layer_ex(
         };
         for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
             if filmcraft_media::cancel::cancelled() {
-                return None;
+                return Ok(None);
             }
-            mask::apply_effect(&mut layer, e, &cx);
+            if media_clip {
+                if let Err(error) = optics::apply_clip_effect(&mut layer, e, &cx, &seq.settings.color) {
+                    if filmcraft_media::cancel::cancelled() {
+                        return Ok(None);
+                    }
+                    if review.is_some() {
+                        return Err(error);
+                    }
+                    optics::report_failure(item.id, error);
+                }
+            } else {
+                mask::apply_effect(&mut layer, e, &cx);
+            }
+        }
+        if let Some(effect) = review {
+            optics::apply_clip_effect(&mut layer, effect, &cx, &seq.settings.color)?;
         }
     }
     mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);
     let placed = if layer.w == w && layer.h == h && identity_placement(&m) { layer } else { layer.transformed(w, h, &m) };
     let (op, bl) = opacity_blend(item, mt);
-    Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false })
+    Ok(Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false }))
 }
 
 /// The layer of a plain media frame (see [`item_layer_ex`]): only the part with alpha when the frame

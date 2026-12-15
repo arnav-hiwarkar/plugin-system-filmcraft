@@ -40,6 +40,7 @@ impl LumetriPreset {
                 essential: false,
                 layer: None,
                 analysis: None,
+                optical_stack: None,
             },
         };
         for (k, v) in &self.params {
