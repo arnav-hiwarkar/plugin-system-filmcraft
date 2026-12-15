@@ -139,6 +139,20 @@ the other value commands do. `ui.menu.invoke` of `clip.synchronize`, `clip.merge
 `clip.createMulticam` replies `{"dialog": "synchronize"|"merge"|"multicam"}`; of `mixer.showHideTracks`,
 `{"dialog": "showHideTracks", "popover": "showHideTracks"}`.
 
+**Dialogue** is bundled with FilmCraft. In a 48 kHz editing sequence, select one normal-speed
+multi-camera video clip without transitions. Show two synchronized cameras including the current
+angle, each with a continuous picture and an embedded mono or stereo microphone feed.
+Use **Clip → Multi-Camera → Dialogue…** (`multicam.dialogueDialog`) to compare microphone levels
+over their common range (0.5 seconds to 10 minutes). Review the timecodes and choose a camera for
+each shot. Apply joins adjacent choices of the same camera and edits only the picture in one undo
+step. Cancel or Escape discards the review. The picture outside the overlap and the master audio
+stay as they were.
+
+For automation, `multicam.dialogue` returns `target`, `cameras` and `shots` without editing.
+Each shot starts at `time` in timeline ticks and uses a zero-based `angle` from `target.angles`.
+Pass the unchanged `target` and reviewed `shots` to `multicam.applyDialogue` in the same session.
+A changed selection, project revision or media generation requires a fresh review.
+
 Essential Sound: `essentialSound.inspect`, `essentialSound.setType {type: dialogue|music|sfx|ambience}`,
 `essentialSound.clearType`, `essentialSound.set {key, value}` or `{values: {key: value}}` (keys such as
 `repair.noise.on`, `repair.noise.amount` (0–10), `repair.humHz`, `clarity.eqPreset`, `clarity.enhanceTone`,

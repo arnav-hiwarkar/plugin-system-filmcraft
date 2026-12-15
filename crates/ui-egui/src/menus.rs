@@ -148,6 +148,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.boostQuietWaveforms", "Boost Quiet Audio Waveforms", ["View"], None),
     uic!("multicam.toggleView", "Multi-Camera View", ["View"], Some("Shift+0")),
     uic!("multicam.recordToggle", "Multi-Camera Record On/Off Toggle", [], Some("0")),
+    uic!("multicam.dialogueDialog", "Dialogue…", ["Clip", "Multi-Camera"], None),
     uic!("multicam.editCamerasDialog", "Edit Cameras…", [], None),
     uic!("voiceover.recordToggle", "Voice-over Record", [], None),
     uic!("voiceover.settingsDialog", "Voice-Over Record Settings…", [], None),
@@ -522,6 +523,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         "transcript.generate" => crate::panels::text::transcript::filmcraft_speech_available(app),
         // the clip the Color Grading panel shows, with its grade on: what Export .cube… exports
         "lumetri.exportCube" => crate::panels::lumetri::graded_clip(app).is_some(),
+        "multicam.dialogueDialog" => app.session.is_enabled("multicam.dialogue"),
         "file.clearRecent" => !app.session.prefs.general.recent_projects.is_empty(),
         _ if id.starts_with("view.") => crate::panels::monitor_view::enabled(app, id),
         // The Script panel copies its selected rows as a section and pastes text or a section (`route`); the engine's
