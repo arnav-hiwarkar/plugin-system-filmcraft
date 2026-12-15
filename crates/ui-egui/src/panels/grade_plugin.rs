@@ -121,6 +121,9 @@ impl GradeDialog {
                 ui.label(format!("{}   {a}.{b}.{c}", status.id));
                 ui.label(format!("SHA-256  {}", status.digest));
                 ui.label(consent.offer.permission);
+                if let Some(summary) = consent.offer.field_summary() {
+                    ui.label(summary);
+                }
                 if let Settings::Pulse { radius, max_stops, .. } = consent.offer.settings {
                     ui.label(format!("{} ±{} · {} ±{:.2} EV", tl!("Window in frames"), radius, tl!("Exposure limit"), max_stops));
                     ui.label(tl!("Checks the full clip for flicker. Review the curve before adding exposure keys."));

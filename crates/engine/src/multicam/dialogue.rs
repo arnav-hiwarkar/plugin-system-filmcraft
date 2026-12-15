@@ -111,6 +111,10 @@ impl Consent {
         &self.offer.status
     }
 
+    pub fn field_summary(&self) -> Option<&str> {
+        self.offer.field_summary()
+    }
+
     pub fn permission(&self) -> &'static str {
         self.offer.permission
     }
@@ -164,7 +168,7 @@ pub fn offer(s: &Session, target: &Target) -> Result<Consent> {
     target.check(s)?;
     let offer = s
         .plugin_review
-        .offer_with(Reference::Dialogue, Capabilities { field_v1: true, field_v2: true, sliders: true, ..Default::default() })
+        .offer_with(Reference::Dialogue, Capabilities { field_v1: true, field_v2: true, field_v3: true, sliders: true, ..Default::default() })
         .map_err(|e| refuse(&e))?;
     Ok(Consent { offer, target: target.clone() })
 }

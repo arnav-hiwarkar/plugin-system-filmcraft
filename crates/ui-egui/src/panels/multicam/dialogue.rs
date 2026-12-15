@@ -74,6 +74,9 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
         }
         if let Stage::Offered(consent) = &*view {
             control_rows(&mut rows, consent.controls());
+            if let Some(summary) = consent.field_summary() {
+                rows.push(Param::read_only_text("program", tl!("Program"), summary.to_owned()));
+            }
             rows.push(Param::read_only_text("permission", tl!("Permission"), consent.permission()).action("enable", tl!("Enable for this clip")));
         }
         if let Stage::Ready { preview, tuning } = &*view {
