@@ -154,7 +154,7 @@ unavailable or cannot complete the comparison. The program-frame grade uses Film
 float renderer, and Apply uses the native color table.
 
 **Optical Stack** uses the same **Clip → Color Grade Plugin…** dialog. Select an enabled
-clip backed by an online local movie or still, then park the playhead inside it. Import an
+clip backed by an online local movie or a still of at most 64 MiB, then park the playhead inside it. Import an
 API 1.27 or newer Grade package with spatial optics. Review the permission to read neighboring
 pixels on this clip and choose **Enable for this clip**. FilmCraft previews the selected clip
 in isolation. Turn off existing effects that read other frames or tracks before reviewing.
@@ -523,4 +523,4 @@ Minutes uses optional recipe API 1.23 Regions defaults. Its reviewed floor, over
 
 ### Compare an optical proposal on the GPU
 
-In a desktop build with `gpu-grade-sample`, enable the optical clip, turn on **Compare GPU with CPU on this preview** and preview the review frame. The comparison applies to the proposed pass chain inside the clip render. It reports bitwise agreement before Strength, or the number of different pixels and the peak linear error. CPU output wins on any difference. Scaled CRT, work limits and an unavailable device also keep CPU. This diagnostic does not change Strength keys, playback or export.
+In a desktop build with `gpu-grade-sample`, enable the optical clip, turn on **Compare GPU with CPU on this preview** and preview the review frame. The comparison applies to the proposed pass chain inside the clip render. It reports bitwise agreement before Strength, or the number of different pixels and the peak linear error. CPU output wins on any difference. Reduced previews share the CPU’s filtered CRT grid. Work limits and an unavailable device also keep CPU. This diagnostic does not change Strength keys, playback or export.
