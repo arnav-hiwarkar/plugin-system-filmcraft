@@ -4,7 +4,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::grade_plugin::{Consent, Enabled, Preview, PreviewTask, Settings, Target};
+use filmcraft_engine::grade_plugin::{Channel, Consent, Curve, Enabled, Preview, PreviewTask, Settings, Target};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -24,6 +24,7 @@ struct GradeDialog {
     enabled: Option<Enabled>,
     values: Vec<f32>,
     strength: f32,
+    channel: Channel,
     task: Option<PreviewTask<Preview>>,
     preview: Option<Preview>,
     image: Option<egui::TextureHandle>,
@@ -40,6 +41,7 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
         enabled: None,
         values: Vec::new(),
         strength: 1.0,
+        channel: Channel::Exposure,
         task: None,
         preview: None,
         image: None,
@@ -89,11 +91,11 @@ impl GradeDialog {
                     self.image = None;
                 }
                 if let Some(preview) = &self.preview
-                    && let Some((stops, boundaries)) = preview.exposure()
+                    && let Some(curve) = preview.curve()
                 {
-                    exposure_graph(ui, stops, boundaries);
+                    track_graph(ui, curve, &mut self.channel);
                     if !preview.has_changes() {
-                        ui.label(tl!("No exposure change. Adjust the controls or cancel."));
+                        ui.label(tl!("No grading change. Adjust the controls or cancel."));
                     }
                 }
                 if let Some(image) = &self.image {
@@ -126,7 +128,11 @@ impl GradeDialog {
                 }
                 if let Settings::Pulse { radius, max_stops, .. } = consent.offer.settings {
                     ui.label(format!("{} ±{} · {} ±{:.2} EV", tl!("Window in frames"), radius, tl!("Exposure limit"), max_stops));
-                    ui.label(tl!("Checks the full clip for flicker. Review the curve before adding exposure keys."));
+                    if consent.offer.required.outputs {
+                        ui.label(tl!("Review the seven grading tracks before applying. Constant settings stay editable without extra keys."));
+                    } else {
+                        ui.label(tl!("Checks the full clip for flicker. Review the curve before adding exposure keys."));
+                    }
                 } else {
                     ui.label(tl!("Apply embeds a color table and adds Color Grading to this clip. Audio remains unchanged."));
                 }
@@ -218,27 +224,55 @@ impl GradeDialog {
     }
 }
 
-fn exposure_graph(ui: &mut egui::Ui, stops: &[f32], cuts: &[usize]) {
-    let peak = stops.iter().copied().map(f32::abs).fold(0.0, f32::max);
-    ui.label(format!("{} {} · {} {} · {} {:.2} EV", stops.len(), tl!("frames"), cuts.len(), tl!("boundaries"), tl!("Peak"), peak));
+fn track_graph(ui: &mut egui::Ui, curve: &Curve, selected: &mut Channel) {
+    if curve.tracks().nth(1).is_some() {
+        ui.horizontal_wrapped(|ui| {
+            for (channel, _) in curve.tracks() {
+                if ui.add_enabled(channel != *selected, egui::Button::new(crate::i18n::t(channel.label()))).clicked() {
+                    *selected = channel;
+                }
+            }
+        });
+    }
+    let Some((channel, values)) = curve.tracks().find(|(channel, _)| *channel == *selected) else { return };
+    let unit = match channel {
+        Channel::Exposure => " EV",
+        Channel::Saturation => "%",
+        _ => "",
+    };
+    let neutral = channel.neutral();
+    let (mut low, mut high) = (values[0], values[0]);
+    for &v in values {
+        low = low.min(v);
+        high = high.max(v);
+    }
+    let peak = (high - neutral).abs().max((low - neutral).abs()).max(0.01);
+    ui.label(format!(
+        "{} {} · {} {} · {} {low:.2}–{high:.2}{unit}",
+        values.len(),
+        tl!("frames"),
+        curve.boundaries.len(),
+        tl!("boundaries"),
+        crate::i18n::t(channel.label())
+    ));
     let (rect, hover) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(448.0), 68.0), egui::Sense::hover());
-    let step = rect.width() / stops.len().max(1) as f32;
+    let step = rect.width() / values.len() as f32;
     let base = rect.center().y;
     let ink = ui.visuals().text_color();
     let accent = ui.visuals().selection.stroke.color;
     ui.painter().hline(rect.x_range(), base, (1.0, ink.gamma_multiply(0.45)));
-    for (i, delta) in stops.iter().enumerate() {
+    for (i, value) in values.iter().enumerate() {
         let x = rect.left() + step * (i as f32 + 0.5);
-        let end = base - 30.0 * delta / peak.max(0.01);
+        let end = base - 30.0 * (value - neutral) / peak;
         ui.painter().vline(x, base.min(end)..=base.max(end), (step.clamp(1.0, 3.0), accent));
     }
-    for &i in cuts {
+    for &i in &curve.boundaries {
         ui.painter().vline(rect.left() + step * i as f32, rect.y_range(), (1.0, ink));
     }
     if let Some(at) = hover.hover_pos() {
         let i = ((at.x - rect.left()) / step.max(0.001)) as usize;
-        if let Some(delta) = stops.get(i) {
-            hover.on_hover_text(format!("{} {} · {:+.3} EV", tl!("Frame"), i + 1, delta));
+        if let Some(value) = values.get(i) {
+            hover.on_hover_text(format!("{} {} · {} {:.3}{unit}", tl!("Frame"), i + 1, crate::i18n::t(channel.label()), value));
         }
     }
 }

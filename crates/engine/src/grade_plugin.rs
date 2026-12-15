@@ -1,5 +1,6 @@
 mod pulse;
-use craft_plugin_lab::pulse::{Curve, Pulse, Reading};
+pub use craft_plugin_lab::pulse::{Channel, Curve};
+use craft_plugin_lab::pulse::{Pulse, Reading};
 use std::{
     path::Path,
     sync::{Arc, OnceLock},
@@ -114,7 +115,7 @@ impl Target {
     fn offer(&self, s: &Session) -> Result<Consent, String> {
         let offer = s.plugin_review.offer_one_of(
             &[Reference::Grade, Reference::Pulse],
-            Capabilities { field_v1: true, field_v2: true, field_v3: true, sliders: true, colors: true, lut: true, ..Default::default() },
+            Capabilities { field_v1: true, field_v2: true, field_v3: true, outputs: true, sliders: true, colors: true, lut: true, ..Default::default() },
         )?;
         if matches!(offer.settings, Settings::Pulse { .. }) {
             pulse::plan(&s.project, self)?;
@@ -160,15 +161,15 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn exposure(&self) -> Option<(&[f32], &[usize])> {
+    pub fn curve(&self) -> Option<&Curve> {
         match &self.proposal {
-            Proposal::Exposure(curve) => Some((&curve.stops, &curve.boundaries)),
+            Proposal::Exposure(curve) => Some(curve),
             Proposal::Table(_) => None,
         }
     }
 
     pub fn has_changes(&self) -> bool {
-        self.exposure().is_none_or(|(stops, _)| stops.iter().any(|v| v.abs() >= 0.0001))
+        self.curve().is_none_or(Curve::has_changes)
     }
 }
 
@@ -247,7 +248,7 @@ impl Enabled {
             return Err("Preview the latest controls first.".into());
         }
         if !preview.has_changes() {
-            return Err("No exposure change is needed.".into());
+            return Err("There is no change in the grading tracks.".into());
         }
         let label = if self.is_pulse() { "Apply Pulse" } else { "Apply Color Grade" };
         let current = Target::capture(s)?;
@@ -282,8 +283,7 @@ fn attach(project: &mut Project, target: &Target, name: &str, proposal: &Proposa
             effect.params.insert("input_lut".into(), Param::new(ParamValue::Text(format!("lib:{id}"))));
         }
         Proposal::Exposure(curve) => {
-            let param = pulse::keys(project, target, &curve.stops).map_err(EngineError::Other)?;
-            effect.params.insert("exposure".into(), param);
+            pulse::keys(project, target, curve, &mut effect).map_err(EngineError::Other)?;
         }
     }
     let q = project.sequence_mut(target.sequence).ok_or(EngineError::NoSequence)?;

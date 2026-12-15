@@ -1,4 +1,4 @@
-use super::{STALE, Target};
+use super::{Channel, Curve, STALE, Target};
 use crate::media_pool::PoolProvider;
 use craft_plugin_lab::pulse::{MAX_FRAMES, MAX_SIDE, Reading};
 use craft_plugin_review::Cancellation;
@@ -82,17 +82,40 @@ pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Canc
     Ok(frames)
 }
 
-pub(super) fn keys(project: &Project, target: &Target, stops: &[f32]) -> Result<filmcraft_project::Param, String> {
+pub(super) fn keys(project: &Project, target: &Target, curve: &Curve, effect: &mut filmcraft_project::EffectInstance) -> Result<(), String> {
     let plan = plan(project, target)?;
-    if stops.len() != plan.count {
-        return Err(STALE.into());
-    }
     let (_, clip) = project.sequence(target.sequence).and_then(|q| q.find_item(target.clip)).ok_or(STALE)?;
-    let mut param = filmcraft_project::Param::new(ParamValue::Float(0.0));
-    param.keyframes.reserve(stops.len());
-    for (i, &stop) in stops.iter().enumerate() {
-        let t = plan.rate.tick_of(plan.first + i as i64);
-        param.put_keyframe(clip.effect_time_at(t), ParamValue::Float(f64::from(stop)));
+    let mut times = Vec::new();
+    for (channel, values) in curve.tracks() {
+        if values.len() != plan.count || values.iter().any(|v| !v.is_finite()) {
+            return Err(STALE.into());
+        }
+        let id = match channel {
+            Channel::Exposure => "exposure",
+            Channel::Temperature => "temperature",
+            Channel::Tint => "tint",
+            Channel::Saturation => "saturation",
+            Channel::Contrast => "contrast",
+            Channel::Highlights => "highlights",
+            Channel::Shadows => "shadows",
+        };
+        let param = effect.params.get_mut(id).ok_or_else(|| format!("Color Grading lacks the {id} control."))?;
+        param.value = ParamValue::Float(f64::from(values[0]));
+        if values.iter().all(|v| *v == values[0]) {
+            continue;
+        }
+        if times.is_empty() {
+            times.reserve_exact(plan.count);
+            for i in 0..plan.count {
+                let time = clip.effect_time_at(plan.rate.tick_of(plan.first + i as i64));
+                if times.last().is_some_and(|previous| *previous >= time) {
+                    return Err("Use a clip with increasing source frame times.".into());
+                }
+                times.push(time);
+            }
+        }
+        param.keyframes.reserve_exact(plan.count);
+        param.keyframes.extend(times.iter().zip(values).map(|(&time, &value)| filmcraft_project::Keyframe::new(time, ParamValue::Float(f64::from(value)))));
     }
-    Ok(param)
+    Ok(())
 }

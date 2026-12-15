@@ -157,8 +157,8 @@ the 8 × 6 measurements for this grant. They can still read the current program 
 
 Inspect the exposure bars before applying. Hover to read the signed stop correction for a
 frame. Vertical markers show shot boundaries inferred from image changes. Apply inserts
-one Color Grading effect with native exposure keyframes, leaving other clips and audio alone.
-A flat correction cannot be applied. Cancel discards all measurements. Shot detection can
+one Color Grading effect with editable controls, leaving other clips and audio alone.
+A proposal with every channel at neutral cannot be applied. Cancel discards all measurements. Shot detection can
 mistake rapid motion or intentional flashes for cuts.
 
 **Dialogue** is available in desktop FilmCraft. In a 48 kHz editing sequence, select one normal-speed
@@ -393,3 +393,14 @@ case-insensitive, while metadata lookup never falls back to a different case var
 The metadata map and project file format are unchanged. Older preferences that used the
 new reserved `metadata:` prefix as a literal heading must select that field again using
 its qualified selector; no original metadata value is rewritten.
+
+### Pulse color tracks
+
+Import **Daybreak.craftplugin** to move from cool to warm over an adjustable interval,
+or **Footlights.craftplugin** for a correction driven by each frame’s brightness. Check the
+permission for color and tone, then enable for this clip. Use the channel buttons to
+inspect Exposure, Temperature, Tint, Saturation, Contrast, Highlights and Shadows.
+The center line represents the neutral value, 100% for saturation and zero elsewhere.
+Hover a bar to read the exact setting. Changing the displayed track keeps the preview.
+Changing a slider requires a new preview. Apply stores varying tracks as native keys,
+constant tracks as single controls. One Undo removes the effect.
