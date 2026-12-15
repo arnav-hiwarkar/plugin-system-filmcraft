@@ -151,15 +151,20 @@ intact. Moving the playhead or editing the project requires a fresh review. Canc
 with 3–360 complete frames at the sequence rate. Use a plain single-camera clip with no
 speed change, hold, additional effect or transition. Keep the source at or below 16,777,216
 pixels per frame and 2,200,000,000 across the selection. The playhead must be inside the clip.
-Choose **Import bundled Pulse** or the Lantern package, review and enable. Metering reads
-the clip at up to 192 pixels on the long side from original media. Later previews reuse
-the 8 × 6 measurements for this grant when rendering the requested program frame.
+Choose **Import bundled Pulse** or the Lantern package and allow measurements of this clip before
+enabling. Recipes that use color, tone and shot inputs or adjacent measurements require separate
+choices. Metering reads the clip at up to 192 pixels on the long side from original media. An image
+sequence also reads its first file to open the source. Later previews reuse the 8 × 6 measurements
+for this grant when rendering the selected clip at the requested frame.
 
 Click or drag across the Pulse strip, or use the **Review sequence frame** slider. The cursor reads
 the proposed setting and measured brightness for that sequence frame. The upper line shows measured
 brightness in EV. The lower bars show the selected correction relative to its neutral setting.
 Vertical lines mark inferred cuts, and the shaded span follows the selected shot. Choose
-**Preview review frame** to render that frame privately. The editor playhead stays where it was.
+**Preview review frame** to render that frame privately. If you allowed the private filmstrip before
+enabling, it shows original and proposed grades in time order for the review frame and its
+immediate neighbors. The grid stops at the selected trim and any inferred cut, with at most six
+144-pixel thumbnails. The package sees measurements only. The editor playhead stays where it was.
 Apply inserts one Color Grading effect with editable controls, leaving other clips and audio alone.
 A proposal with every channel at neutral cannot be applied. Cancel discards all measurements. Shot detection can
 mistake rapid motion or intentional flashes for cuts.
@@ -169,7 +174,8 @@ multi-camera video clip without transitions. Show two synchronized cameras inclu
 angle, each with a continuous picture and an embedded mono or stereo microphone feed.
 Open **Clip → Multi-Camera → Dialogue…** (`multicam.dialogueDialog`) and choose **Import bundled Dialogue**
 or **Import .craftplugin…**. Review the package ID, digest, version, and permission while the plug-in is
-off. **Enable for this clip** lets the package compare microphones over their common range
+off. Allow each named microphone before choosing **Enable for this clip**. Dialogue compares the
+microphones over their common range
 (0.5 seconds to 10 minutes, at least the requested shot length). A package like Interview
 can weight the two microphone levels and inhibit cuts at particular times. Only normalized
 levels and elapsed fraction are available to its field. The minimum shot length and the
@@ -202,6 +208,22 @@ markers are preserved. A Dialogue marker with the same time range and name is sk
 all-duplicate proposal creates no undo step. Camera picks, audio and clip timing stay intact.
 **Back to Camera Shots** returns to the picture proposal. Preview and adoption require direct
 interaction with the desktop dialog.
+
+To lower a separate background clip during microphone activity, select it alongside the multicamera
+picture before opening Dialogue. Select exactly one online, enabled, normal-speed audio clip on an
+unlocked and unmuted track. Its native Volume level must be active and static, and the clip needs
+overlap with the complete microphone analysis windows. Review the track, clip and overlapping time
+range while Dialogue is Off. Choose **Allow Volume keyframes** to give FilmCraft permission to propose
+that single edit. The package keeps its existing microphone inputs and receives no access to the
+destination clip's audio.
+
+After analysis, choose **Review audio ducking…**, set the threshold and reduction, and choose
+**Preview Volume keyframes**. Sustained activity on either microphone triggers a reduction with
+200 ms fades inside the reviewed span. The table lists the proposed sequence times and absolute
+Volume levels. **Apply Audio Ducking** adds only these keys to the selected audio clip as one undo
+step. Changing settings requires a new preview. Cancel or Escape discards the proposal. A change
+to the import, selection, media or project requires new consent. Choose Camera Cuts, Region Markers
+or Audio Ducking for each review.
 
 Essential Sound: `essentialSound.inspect`, `essentialSound.setType {type: dialogue|music|sfx|ambience}`,
 `essentialSound.clearType`, `essentialSound.set {key, value}` or `{values: {key: value}}` (keys such as
