@@ -12,6 +12,7 @@ use crate::FilmcraftApp;
 enum Action {
     File,
     Bundled,
+    Pulse,
     Enable,
     Preview,
 }
@@ -61,9 +62,13 @@ impl GradeDialog {
             ui.label(tl!("Enabled for this clip and frame"));
             if self.task.is_some() {
                 ui.spinner();
-                ui.label(tl!("Rendering the private program frame…"));
+                if enabled.is_pulse() {
+                    ui.label(tl!("Measuring exposure and previewing the program frame… Cancel to discard."));
+                } else {
+                    ui.label(tl!("Rendering the private program frame…"));
+                }
             } else {
-                let mut dirty = ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Grade strength"))).changed();
+                let mut dirty = ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.0).text(tl!("Strength"))).changed();
                 for (control, value) in enabled.controls().iter().zip(&mut self.values) {
                     dirty |= ui.add(egui::Slider::new(value, control.min..=control.max).text(control.label.as_str())).changed();
                 }
@@ -74,6 +79,14 @@ impl GradeDialog {
                 if dirty {
                     self.preview = None;
                     self.image = None;
+                }
+                if let Some(preview) = &self.preview
+                    && let Some((stops, boundaries)) = preview.exposure()
+                {
+                    exposure_graph(ui, stops, boundaries);
+                    if !preview.has_changes() {
+                        ui.label(tl!("No exposure change. Adjust the controls or cancel."));
+                    }
                 }
                 if let Some(image) = &self.image {
                     ui.add(egui::Image::from_texture(image).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Program frame with the proposed grade")));
@@ -87,6 +100,9 @@ impl GradeDialog {
                 if ui.button(tl!("Import .craftplugin…")).clicked() {
                     self.action = Some(Action::File);
                 }
+                if ui.button(tl!("Import bundled Pulse")).clicked() {
+                    self.action = Some(Action::Pulse);
+                }
                 if ui.button(tl!("Import bundled Grade")).clicked() {
                     self.action = Some(Action::Bundled);
                 }
@@ -97,7 +113,12 @@ impl GradeDialog {
                 ui.label(format!("{}   {a}.{b}.{c}", status.id));
                 ui.label(format!("SHA-256  {}", status.digest));
                 ui.label(consent.offer.permission);
-                ui.label(tl!("Apply embeds a color table and adds Color Grading to this clip. Audio remains unchanged."));
+                if let Settings::Pulse { radius, max_stops, .. } = consent.offer.settings {
+                    ui.label(format!("{} ±{} · {} ±{:.2} EV", tl!("Window in frames"), radius, tl!("Exposure limit"), max_stops));
+                    ui.label(tl!("Checks the full clip for flicker. Review the curve before adding exposure keys."));
+                } else {
+                    ui.label(tl!("Apply embeds a color table and adds Color Grading to this clip. Audio remains unchanged."));
+                }
                 if ui.button(tl!("Enable for this clip")).clicked() {
                     self.action = Some(Action::Enable);
                 }
@@ -125,7 +146,7 @@ impl GradeDialog {
                 Picked::Paths(paths) if paths.len() == 1 => self.consent = Some(self.target.import(&mut app.session, paths.first().map(|p| p.as_path()))?),
                 Picked::Cancelled => {}
                 Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
-                _ => return Err(tl!("Choose one local Grade package.").into()),
+                _ => return Err(tl!("Choose one local Grade or Pulse package.").into()),
             }
         }
         if let Some(task) = &self.task {
@@ -140,7 +161,7 @@ impl GradeDialog {
         }
         let Some(action) = self.action.take() else { return Ok(()) };
         if app.synthetic_pass {
-            return Err(tl!("Choose and enable a grade in the editor window.").into());
+            return Err(tl!("Choose and enable a package in the editor window.").into());
         }
         self.error = None;
         ctx.request_repaint();
@@ -148,7 +169,7 @@ impl GradeDialog {
             Action::File => {
                 self.consent = None;
                 let (tx, rx) = channel();
-                let request = PickRequest::open("plugin.grade").title(tl!("Import Grade Package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
+                let request = PickRequest::open("plugin.grade").title(tl!("Import Color Package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
                 let wake = ctx.clone();
                 app.pick(request, move |_, picked| {
                     let _ = tx.send(picked);
@@ -156,13 +177,20 @@ impl GradeDialog {
                 })?;
                 self.pick = Some(rx);
             }
+            Action::Pulse => {
+                self.consent = None;
+                self.consent = Some(self.target.import_pulse(&mut app.session)?);
+            }
             Action::Bundled => {
                 self.consent = None;
                 self.consent = Some(self.target.import(&mut app.session, None)?);
             }
             Action::Enable => {
                 let consent = self.consent.take().ok_or("Review a package first.")?;
-                let Settings::Grade { strength, .. } = consent.offer.settings else { return Err("Choose a Grade package.".into()) };
+                let strength = match consent.offer.settings {
+                    Settings::Grade { strength, .. } | Settings::Pulse { strength, .. } => strength,
+                    _ => return Err("Choose a Grade or Pulse package.".into()),
+                };
                 let enabled = consent.enable(&app.session)?;
                 self.values = enabled.controls().iter().map(|c| c.default).collect();
                 self.strength = strength;
@@ -170,12 +198,37 @@ impl GradeDialog {
                 self.action = Some(Action::Preview);
             }
             Action::Preview => {
-                let enabled = self.enabled.as_mut().ok_or("Enable this grade first.")?;
+                let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
                 let wake = ctx.clone();
                 self.task = Some(enabled.preview(&app.session, &self.values, self.strength, move || wake.request_repaint())?);
             }
         }
         Ok(())
+    }
+}
+
+fn exposure_graph(ui: &mut egui::Ui, stops: &[f32], cuts: &[usize]) {
+    let peak = stops.iter().copied().map(f32::abs).fold(0.0, f32::max);
+    ui.label(format!("{} {} · {} {} · {} {:.2} EV", stops.len(), tl!("frames"), cuts.len(), tl!("boundaries"), tl!("Peak"), peak));
+    let (rect, hover) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(448.0), 68.0), egui::Sense::hover());
+    let step = rect.width() / stops.len().max(1) as f32;
+    let base = rect.center().y;
+    let ink = ui.visuals().text_color();
+    let accent = ui.visuals().selection.stroke.color;
+    ui.painter().hline(rect.x_range(), base, (1.0, ink.gamma_multiply(0.45)));
+    for (i, delta) in stops.iter().enumerate() {
+        let x = rect.left() + step * (i as f32 + 0.5);
+        let end = base - 30.0 * delta / peak.max(0.01);
+        ui.painter().vline(x, base.min(end)..=base.max(end), (step.clamp(1.0, 3.0), accent));
+    }
+    for &i in cuts {
+        ui.painter().vline(rect.left() + step * i as f32, rect.y_range(), (1.0, ink));
+    }
+    if let Some(at) = hover.hover_pos() {
+        let i = ((at.x - rect.left()) / step.max(0.001)) as usize;
+        if let Some(delta) = stops.get(i) {
+            hover.on_hover_text(format!("{} {} · {:+.3} EV", tl!("Frame"), i + 1, delta));
+        }
     }
 }
 
@@ -195,7 +248,7 @@ impl StackDialog for GradeDialog {
         if synthetic {
             ui.disable();
         }
-        let mut ready = self.preview.is_some();
+        let mut ready = self.preview.as_ref().is_some_and(Preview::has_changes);
         let can_apply = ready;
         let result = FormDialog::new(tl!("Color Grade Plugin"), Bind::bound(&mut ready))
             .alt_resets(false)
@@ -204,14 +257,14 @@ impl StackDialog for GradeDialog {
             .ok_reason(tl!("Preview the current grade first."))
             .show(ui, |ui, _, value| {
                 self.body(ui);
-                *value = self.preview.is_some();
+                *value = self.preview.as_ref().is_some_and(Preview::has_changes);
                 *value
             });
         if synthetic {
             self.action = None;
             return None;
         }
-        if result.accepted.is_some() && self.preview.is_some() {
+        if result.accepted.is_some() && self.preview.as_ref().is_some_and(Preview::has_changes) {
             return self.enabled.take().zip(self.preview.take()).map(DialogResult::Ok);
         }
         result.closed.map(|_| DialogResult::Cancel)

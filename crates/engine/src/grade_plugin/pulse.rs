@@ -1,0 +1,98 @@
+use super::{STALE, Target};
+use crate::media_pool::PoolProvider;
+use craft_plugin_lab::pulse::{MAX_FRAMES, MAX_SIDE, Reading};
+use craft_plugin_review::Cancellation;
+use filmcraft_project::{ItemKind, ParamValue, Project};
+use filmcraft_time::{FrameRate, Tick};
+
+pub(super) struct Plan {
+    first: i64,
+    count: usize,
+    rate: FrameRate,
+    scale: f32,
+}
+
+pub(super) fn plan(project: &Project, target: &Target) -> Result<Plan, String> {
+    let q = project.sequence(target.sequence).ok_or(STALE)?;
+    let (track_id, item) = q.find_item(target.clip).ok_or(STALE)?;
+    let track = q.track(track_id).ok_or(STALE)?;
+    let media = match &project.item(item.item).ok_or(STALE)?.kind {
+        ItemKind::Media(media)
+            if !media.offline && matches!(media.info.kind, filmcraft_media::MediaKind::Movie | filmcraft_media::MediaKind::ImageSequence) =>
+        {
+            media
+        }
+        _ => return Err("Pulse needs an online video file or image sequence.".into()),
+    };
+    let video = media.info.video.as_ref().ok_or("Choose a clip with video.")?;
+    let rate = q.settings.frame_rate;
+    let remapped =
+        item.effect("time_remap").and_then(|e| e.params.get("speed")).is_some_and(|p| p.is_animated() || !matches!(&p.value,ParamValue::Float(v) if *v==100.0));
+    if item.reverse
+        || item.speed != 1.0
+        || item.frame_hold.is_some()
+        || remapped
+        || item.multicam.is_some()
+        || item.has_standard_effects()
+        || track.transitions.iter().any(|t| t.from == Some(item.id) || t.to == Some(item.id))
+    {
+        return Err("Use an unretimed, single-camera clip without transitions or added effects.".into());
+    }
+    if media.frame_rate() != rate
+        || video.frame_rate != rate
+        || rate.snap(item.start) != item.start
+        || rate.snap(item.end()) != item.end()
+        || rate.snap(item.source_in) != item.source_in
+        || item.source_in < Tick::ZERO
+        || item.source_out() > media.info.duration
+    {
+        return Err("Match the source and sequence frame rate and trim to complete source frames.".into());
+    }
+    let count = rate.frame_at(item.end()).saturating_sub(rate.frame_at(item.start));
+    if !(3..=MAX_FRAMES as i64).contains(&count) {
+        return Err("Pulse accepts 3–360 frames. Trim the selected clip first.".into());
+    }
+    let raster = u64::from(video.width) * u64::from(video.height);
+    if raster == 0 || raster > 4096 * 4096 || raster.saturating_mul(count as u64) > 2_200_000_000 {
+        return Err("Reduce the source resolution or shorten the clip before metering.".into());
+    }
+    let scale = (MAX_SIDE as f32 / q.settings.width.max(q.settings.height).max(1) as f32).min(1.0);
+    Ok(Plan { first: rate.frame_at(item.start), count: count as usize, rate, scale })
+}
+
+pub(super) fn measure(provider: &PoolProvider, target: &Target, cancelled: &Cancellation) -> Result<Vec<Reading>, String> {
+    let plan = plan(&provider.project, target)?;
+    let mut frames = Vec::with_capacity(plan.count);
+    for i in 0..plan.count {
+        if cancelled.is_cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        if provider.pool.last_change() != target.media {
+            return Err(STALE.into());
+        }
+        let time = plan.rate.tick_of(plan.first + i as i64);
+        let opts = filmcraft_render::RenderOptions { scale: plan.scale, working_output: true, effects: false, ..Default::default() };
+        let picture = filmcraft_render::render_clip(&provider.project, target.sequence, target.clip, time, opts, provider)
+            .ok_or("A frame could not be read. No exposure keys were prepared.")?;
+        frames.push(Reading::measure(picture.w, picture.h, &picture.px)?);
+    }
+    if provider.pool.last_change() != target.media || !provider.offline_used().is_empty() {
+        return Err("Media changed or is offline. Reopen and review again.".into());
+    }
+    Ok(frames)
+}
+
+pub(super) fn keys(project: &Project, target: &Target, stops: &[f32]) -> Result<filmcraft_project::Param, String> {
+    let plan = plan(project, target)?;
+    if stops.len() != plan.count {
+        return Err(STALE.into());
+    }
+    let (_, clip) = project.sequence(target.sequence).and_then(|q| q.find_item(target.clip)).ok_or(STALE)?;
+    let mut param = filmcraft_project::Param::new(ParamValue::Float(0.0));
+    param.keyframes.reserve(stops.len());
+    for (i, &stop) in stops.iter().enumerate() {
+        let t = plan.rate.tick_of(plan.first + i as i64);
+        param.put_keyframe(clip.effect_time_at(t), ParamValue::Float(f64::from(stop)));
+    }
+    Ok(param)
+}

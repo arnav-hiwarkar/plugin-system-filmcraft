@@ -147,6 +147,20 @@ then Preview again. Apply adds a native Color Grading effect and stores its 17³
 in the same undo step. Identical tables share a library entry. The audio and original effects stay
 intact. Moving the playhead or editing the project requires a fresh review. Cancel drops the proposal.
 
+**Pulse** shares **Clip → Color Grade Plugin…**. Select an online movie or image sequence
+with 3–360 complete frames at the sequence rate. Use a plain single-camera clip with no
+speed change, hold, additional effect or transition. Keep the source at or below 16,777,216
+pixels per frame and 2,200,000,000 across the selection. The playhead must be inside the clip.
+Choose **Import bundled Pulse** or the Lantern package, review and enable. Metering reads
+the clip at up to 192 pixels on the long side from original media. Later previews reuse
+the 8 × 6 measurements for this grant. They can still read the current program frame.
+
+Inspect the exposure bars before applying. Hover to read the signed stop correction for a
+frame. Vertical markers show shot boundaries inferred from image changes. Apply inserts
+one Color Grading effect with native exposure keyframes, leaving other clips and audio alone.
+A flat correction cannot be applied. Cancel discards all measurements. Shot detection can
+mistake rapid motion or intentional flashes for cuts.
+
 **Dialogue** is available in desktop FilmCraft. In a 48 kHz editing sequence, select one normal-speed
 multi-camera video clip without transitions. Show two synchronized cameras including the current
 angle, each with a continuous picture and an embedded mono or stereo microphone feed.

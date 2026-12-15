@@ -1,4 +1,9 @@
-use std::{path::Path, sync::Arc};
+mod pulse;
+use craft_plugin_lab::pulse::{Curve, Pulse, Reading};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use craft_plugin_review::{Capabilities, Grant, Offer, recipe::Grade, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings};
@@ -84,13 +89,27 @@ impl Target {
         Ok(())
     }
 
+    pub fn import_pulse(&self, s: &mut Session) -> Result<Consent, String> {
+        self.check(s)?;
+        s.plugin_review.import(Reference::Pulse.bundled())?;
+        self.offer(s)
+    }
+
     pub fn import(&self, s: &mut Session, path: Option<&Path>) -> Result<Consent, String> {
         self.check(s)?;
         match path {
             Some(path) => s.plugin_review.import_file(path)?,
             None => s.plugin_review.import(Reference::Grade.bundled())?,
         };
-        let offer = s.plugin_review.offer_with(Reference::Grade, Capabilities { field_v1: true, sliders: true, ..Default::default() })?;
+        self.offer(s)
+    }
+
+    fn offer(&self, s: &Session) -> Result<Consent, String> {
+        let offer =
+            s.plugin_review.offer_one_of(&[Reference::Grade, Reference::Pulse], Capabilities { field_v1: true, sliders: true, ..Default::default() })?;
+        if matches!(offer.settings, Settings::Pulse { .. }) {
+            pulse::plan(&s.project, self)?;
+        }
         Ok(Consent { target: self.clone(), offer })
     }
 }
@@ -107,7 +126,7 @@ impl Consent {
             return Err(STALE.into());
         }
         let grant = s.plugin_review.enable(&self.offer, self.target.clone())?;
-        Ok(Enabled { grant, target: self.target, offer: self.offer, request: None })
+        Ok(Enabled { grant, target: self.target, offer: self.offer, request: None, metered: Arc::new(OnceLock::new()) })
     }
 }
 
@@ -116,16 +135,38 @@ pub struct Enabled {
     target: Target,
     offer: Offer,
     request: Option<Arc<()>>,
+    metered: Arc<OnceLock<Vec<Reading>>>,
+}
+
+enum Proposal {
+    Table(Arc<str>),
+    Exposure(Curve),
 }
 
 pub struct Preview {
     request: Arc<()>,
-    table: Arc<str>,
+    proposal: Proposal,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
 }
 
+impl Preview {
+    pub fn exposure(&self) -> Option<(&[f32], &[usize])> {
+        match &self.proposal {
+            Proposal::Exposure(curve) => Some((&curve.stops, &curve.boundaries)),
+            Proposal::Table(_) => None,
+        }
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.exposure().is_none_or(|(stops, _)| stops.iter().any(|v| v.abs() >= 0.0001))
+    }
+}
+
 impl Enabled {
+    pub fn is_pulse(&self) -> bool {
+        matches!(self.offer.settings, Settings::Pulse { .. })
+    }
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.target.check(s).inspect_err(|_| self.grant.cancel())?;
         self.grant.check(&s.plugin_review, &self.target).map(drop)
@@ -138,7 +179,8 @@ impl Enabled {
     pub fn preview(&mut self, s: &Session, values: &[f32], strength: f32, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
-        let Settings::Grade { contrast, saturation, .. } = self.offer.settings else { return Err("Choose a grade package.".into()) };
+        let settings = self.offer.settings;
+        let metered = self.metered.clone();
         let field = self.grant.field_with(&s.plugin_review, &self.target, values)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
@@ -151,8 +193,20 @@ impl Enabled {
                 if cancelled.is_cancelled() {
                     return Err("Preview cancelled.".into());
                 }
-                let table: Arc<str> = Grade::bake(field.as_ref(), contrast, saturation, strength)?.cube().into();
-                attach(Arc::make_mut(&mut provider.project), &target, &name, &table).map_err(|e| e.to_string())?;
+                let proposal = match settings {
+                    Settings::Grade { contrast, saturation, .. } => Proposal::Table(Grade::bake(field.as_ref(), contrast, saturation, strength)?.cube().into()),
+                    Settings::Pulse { radius, max_stops, cut, .. } => {
+                        if metered.get().is_none() {
+                            let readings = pulse::measure(&provider, &target, &cancelled)?;
+                            let _ = metered.set(readings);
+                        }
+                        let readings = metered.get().ok_or("Meter the clip again.")?;
+                        let curve = Pulse { radius, max_stops, cut, strength }.correct(readings, field.as_ref())?;
+                        Proposal::Exposure(curve)
+                    }
+                    _ => return Err("Choose a Grade or Pulse package.".into()),
+                };
+                attach(Arc::make_mut(&mut provider.project), &target, &name, &proposal).map_err(|e| e.to_string())?;
                 if cancelled.is_cancelled() {
                     return Err("Preview cancelled.".into());
                 }
@@ -164,7 +218,7 @@ impl Enabled {
                 if !provider.offline_used().is_empty() {
                     return Err("Relink offline media before previewing a grade.".into());
                 }
-                Ok(Preview { request, table, size: [w, h], rgba })
+                Ok(Preview { request, proposal, size: [w, h], rgba })
             },
             wake,
         )
@@ -175,11 +229,15 @@ impl Enabled {
         if !self.request.as_ref().is_some_and(|r| Arc::ptr_eq(r, &preview.request)) {
             return Err("Preview the latest controls first.".into());
         }
+        if !preview.has_changes() {
+            return Err("No exposure change is needed.".into());
+        }
+        let label = if self.is_pulse() { "Apply Pulse" } else { "Apply Color Grade" };
         let current = Target::capture(s)?;
         self.grant.finish(&s.plugin_review, &current)?;
         let media = s.media.clone();
-        s.edit("Apply Color Grade", |project, _| {
-            attach(project, &current, &self.offer.status.id, &preview.table)?;
+        s.edit(label, |project, _| {
+            attach(project, &current, &self.offer.status.id, &preview.proposal)?;
             if media.last_change() != current.media {
                 return Err(EngineError::Other(STALE.into()));
             }
@@ -192,18 +250,27 @@ impl Enabled {
     }
 }
 
-fn attach(project: &mut Project, target: &Target, name: &str, table: &Arc<str>) -> crate::Result<()> {
-    let id = if let Some(lut) = project.luts.iter().find(|l| l.format == "cube" && l.text.as_ref() == table.as_ref()) {
-        lut.id.clone()
-    } else {
-        let id = format!("lut{}", project.alloc_id());
-        project.luts.push(ProjectLut { id: id.clone(), name: name.into(), source_path: None, format: "cube".into(), text: table.clone() });
-        id
-    };
+fn attach(project: &mut Project, target: &Target, name: &str, proposal: &Proposal) -> crate::Result<()> {
+    let mut effect = find_effect("lumetri").ok_or_else(|| EngineError::Other("Color Grading is unavailable.".into()))?.instance();
+    match proposal {
+        Proposal::Table(table) => {
+            let id = if let Some(lut) = project.luts.iter().find(|l| l.format == "cube" && l.text.as_ref() == table.as_ref()) {
+                lut.id.clone()
+            } else {
+                let id = format!("lut{}", project.alloc_id());
+                project.luts.push(ProjectLut { id: id.clone(), name: name.into(), source_path: None, format: "cube".into(), text: table.clone() });
+                id
+            };
+
+            effect.params.insert("input_lut".into(), Param::new(ParamValue::Text(format!("lib:{id}"))));
+        }
+        Proposal::Exposure(curve) => {
+            let param = pulse::keys(project, target, &curve.stops).map_err(EngineError::Other)?;
+            effect.params.insert("exposure".into(), param);
+        }
+    }
     let q = project.sequence_mut(target.sequence).ok_or(EngineError::NoSequence)?;
     let (_, item) = q.find_item_mut(target.clip).ok_or_else(|| EngineError::Other(STALE.into()))?;
-    let mut effect = find_effect("lumetri").ok_or_else(|| EngineError::Other("Color Grading is unavailable.".into()))?.instance();
-    effect.params.insert("input_lut".into(), Param::new(ParamValue::Text(format!("lib:{id}"))));
     item.effects.push(effect);
     Ok(())
 }
