@@ -5,7 +5,7 @@ impl Session {
         self.plugin_review.import(bytes)
     }
 
-    pub fn compare_plugin_review_receipt(&mut self, line: &str) -> Result<PluginReviewStatus, String> {
+    pub fn compare_plugin_receipt(&mut self, line: &str) -> Result<PluginReviewStatus, String> {
         self.plugin_review.compare(line)
     }
 
