@@ -50,11 +50,11 @@ pub fn preview(
     let opts = RenderOptions { scale, ..Default::default() };
     let (w, h) = crate::output_size(seq, scale);
     let request = LayerRequest { opts, want: LayerWant { tc: &tc, allow_region: false }, review: Some(effect) };
-    let layer = crate::item_layer_with_review(project, seq, item, time, sources, request)?.ok_or("The selected clip frame could not be read.")?;
-    let (mut img, opacity, _) = layer.into_full(w, h);
+    let layer = crate::item_layer_with_review(project, seq, item, time, sources, request)?;
     if cancelled() {
         return Err("Preview cancelled.");
     }
+    let (mut img, opacity, _) = layer.ok_or("The selected clip frame could not be read.")?.into_full(w, h);
     if (img.w, img.h) != (w, h) {
         return Err("Could not allocate the optical review frame.");
     }

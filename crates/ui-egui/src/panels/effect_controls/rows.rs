@@ -219,20 +219,20 @@ pub(crate) fn effect_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipI
     let fx_id = effect.effect.clone();
     let presets: Vec<String> = app.session.presets.all().into_iter().filter(|p| p.effects.iter().any(|x| x.effect == fx_id)).map(|p| p.name).collect();
     Menu::context(crate::i18n::t(def.name).to_owned(), &out.items.response).show(ui, |ui, _| {
-        save = MenuItem::new(tl!("Save Preset…")).automation_key(format!("effectControls.effect.{}.savePreset", effect.effect)).show(ui).ran;
-        // Presets that configure this effect: choosing one replaces this instance's settings in
-        // place instead of adding a duplicate effect below it.
-        Menu::submenu_row_keyed(ui, tl!("Apply Preset"), format!("effectControls.effect.{fx_id}.applyPreset"), true, None, |ui, _| {
-            if presets.is_empty() {
-                let _ = MenuItem::new(tl!("No Presets for This Effect")).show(ui);
-            }
-            for name in &presets {
-                let item = MenuItem::new(crate::i18n::t(name).to_owned()).automation_key(format!("effectControls.effect.{fx_id}.applyPreset.{name}"));
-                if item.show(ui).ran {
-                    apply_preset = Some(name.clone());
+        if fx_id != filmcraft_project::effect::OPTICAL_STACK {
+            save = MenuItem::new(tl!("Save Preset…")).automation_key(format!("effectControls.effect.{}.savePreset", effect.effect)).show(ui).ran;
+            Menu::submenu_row_keyed(ui, tl!("Apply Preset"), format!("effectControls.effect.{fx_id}.applyPreset"), true, None, |ui, _| {
+                if presets.is_empty() {
+                    let _ = MenuItem::new(tl!("No Presets for This Effect")).show(ui);
                 }
-            }
-        });
+                for name in &presets {
+                    let item = MenuItem::new(crate::i18n::t(name).to_owned()).automation_key(format!("effectControls.effect.{fx_id}.applyPreset.{name}"));
+                    if item.show(ui).ran {
+                        apply_preset = Some(name.clone());
+                    }
+                }
+            });
+        }
         reset = MenuItem::new(tl!("Reset Effect")).automation_key(format!("effectControls.effect.{}.resetEffect", effect.effect)).show(ui).ran;
         if !def.intrinsic {
             ui.separator();

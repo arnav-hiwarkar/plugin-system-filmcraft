@@ -153,6 +153,28 @@ GPU for this comparison. The panel reports **GPU** on success and **CPU** when t
 unavailable or cannot complete the comparison. The program-frame grade uses FilmCraft's native
 float renderer, and Apply uses the native color table.
 
+**Optical Stack** uses the same **Clip → Color Grade Plugin…** dialog. Select an enabled
+clip backed by an online local movie or still, then park the playhead inside it. Import an
+API 1.27 or newer Grade package with spatial optics. Review the permission to read neighboring
+pixels on this clip and choose **Enable for this clip**. FilmCraft previews the selected clip
+in isolation. Turn off existing effects that read other frames or tracks before reviewing.
+The source must fit within 4096 × 2304 pixels total, with at most 16384 pixels on either side.
+
+The stack renders before Motion and compositing, on premultiplied linear pixels in the sequence's
+Rec. 709 or Rec. 2020 working primaries. HDR PQ and HLG previews use the Program monitor's SDR
+display conversion. Color table and Pulse packages still require standard Rec. 709.
+
+Adjust the package controls and Strength, then preview the result before applying. Apply saves
+the bound passes in one native Optical Stack effect and opens Effect Controls. The saved project
+renders with the embedded stack after reopening. In **Effect Controls → Optical Stack**,
+use the **Strength** stopwatch to add a key at the playhead. Move the playhead in the
+effect's keyframe lane and change Strength to add another key. The lane supports the usual
+keyframe navigation and interpolation controls. One Undo removes the adoption.
+
+If the selected clip, playhead, project or media changes during review, reopen the dialog and
+review again. Relink missing media before previewing. Optical Stack is a native project effect.
+To use the same package on another clip, import and enable it for that clip.
+
 **Pulse** shares **Clip → Color Grade Plugin…**. Select an online movie or image sequence
 with 3–360 complete frames at the sequence rate. Use a plain single-camera clip with no
 speed change, hold, additional effect or transition. Keep the source at or below 16,777,216

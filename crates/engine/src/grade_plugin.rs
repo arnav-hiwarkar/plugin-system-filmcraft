@@ -1,3 +1,4 @@
+mod optics;
 mod pulse;
 mod sample;
 pub use craft_plugin_lab::pulse::{Channel, Curve};
@@ -10,8 +11,7 @@ use std::{
 
 use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings, control_widget};
-use filmcraft_color::WorkingSpace;
-use filmcraft_project::{ClipId, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
+use filmcraft_project::{ClipId, EffectInstance, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
 use filmcraft_time::Tick;
 
 use crate::{EngineError, Session};
@@ -59,9 +59,6 @@ impl Target {
         }
         let sequence = s.state.active_sequence.ok_or("Open a sequence.")?;
         let q = s.active_sequence().ok_or("Open a sequence.")?;
-        if q.settings.color.working != WorkingSpace::Rec709 || q.settings.color.wide_gamut {
-            return Err("Color Grade packages require a standard Rec. 709 sequence.".into());
-        }
         let mut selected = s.state.selection.iter().filter_map(|id| q.video_tracks.iter().find_map(|track| track.item(*id).map(|item| (track, item))));
         let Some((track, item)) = selected.next().filter(|_| selected.next().is_none()) else {
             return Err("Select one video clip to grade.".into());
@@ -121,9 +118,21 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV6)?;
-        let pulse = if matches!(offer.settings, Settings::Pulse { .. }) { Some(pulse::plan(&s.project, self)?.range(self.time)) } else { None };
-        Ok(Consent { target: self.clone(), offer, pulse })
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV7)?;
+        let sequence = s.project.sequence(self.sequence).ok_or(STALE)?;
+        let recipe = if offer.required.optics {
+            ClipRecipe::Optics(optics::Source::capture(s, self)?)
+        } else {
+            if !sequence.settings.color.is_plain() {
+                return Err("Color Grade LUT and Pulse packages require a standard Rec. 709 sequence.".into());
+            }
+            if matches!(offer.settings, Settings::Pulse { .. }) {
+                ClipRecipe::Pulse(pulse::plan(&s.project, self)?.range(self.time))
+            } else {
+                ClipRecipe::Grade
+            }
+        };
+        Ok(Consent { target: self.clone(), offer, recipe })
     }
 }
 
@@ -155,7 +164,30 @@ pub struct PulseAccess {
 pub struct Consent {
     target: Target,
     offer: Offer,
-    pulse: Option<PulseRange>,
+    recipe: ClipRecipe,
+}
+
+#[derive(Clone)]
+enum ClipRecipe {
+    Grade,
+    Pulse(PulseRange),
+    Optics(optics::Source),
+}
+
+impl ClipRecipe {
+    fn pulse_range(&self) -> Option<PulseRange> {
+        match self {
+            Self::Pulse(range) => Some(*range),
+            _ => None,
+        }
+    }
+
+    fn optical_source(&self) -> Option<&optics::Source> {
+        match self {
+            Self::Optics(source) => Some(source),
+            _ => None,
+        }
+    }
 }
 
 impl Consent {
@@ -164,17 +196,18 @@ impl Consent {
     }
 
     pub fn pulse_range(&self) -> Option<PulseRange> {
-        self.pulse
+        self.recipe.pulse_range()
     }
 
     pub fn check_access(&self, access: PulseAccess) -> Result<(), &'static str> {
-        if self.pulse.is_some() && !access.measure {
+        let pulse = self.pulse_range().is_some();
+        if pulse && !access.measure {
             return Err("Allow measurements of this selected clip before enabling Pulse.");
         }
-        if self.pulse.is_some() && (self.offer.required.frame_signals || self.offer.required.neighbors) && !access.signals {
+        if pulse && (self.offer.required.frame_signals || self.offer.required.neighbors) && !access.signals {
             return Err("Allow color, tone and shot measurements for this Pulse package before enabling.");
         }
-        if self.offer.required.neighbors && (!access.neighbors || self.pulse.is_none()) {
+        if self.offer.required.neighbors && (!access.neighbors || !pulse) {
             return Err("Allow adjacent frame measurements for this Pulse package before enabling.");
         }
         Ok(())
@@ -186,13 +219,17 @@ impl Consent {
             return Err(STALE.into());
         }
         self.check_access(access)?;
+        if let Some(source) = self.recipe.optical_source() {
+            source.check(&s.media, &*s.services)?;
+        }
         let grant = s.plugin_review.enable(&self.offer, self.target.clone())?;
+        let filmstrip = self.pulse_range().is_some() && access.filmstrip;
         Ok(Enabled {
             grant,
             target: self.target,
             offer: self.offer,
-            pulse: self.pulse,
-            filmstrip: self.pulse.is_some() && access.filmstrip,
+            recipe: self.recipe,
+            filmstrip,
             request: None,
             pulse_cache: pulse::Cache::default(),
             grade_snapshot: None,
@@ -204,7 +241,7 @@ pub struct Enabled {
     grant: Grant<Target>,
     target: Target,
     offer: Offer,
-    pulse: Option<PulseRange>,
+    recipe: ClipRecipe,
     filmstrip: bool,
     request: Option<Arc<()>>,
     pulse_cache: pulse::Cache,
@@ -226,6 +263,7 @@ struct BakedGrade {
 enum Proposal {
     Table(Arc<str>),
     Exposure(Arc<Curve>),
+    Optics(EffectInstance),
 }
 
 pub struct Preview {
@@ -245,6 +283,7 @@ pub struct Preview {
 pub enum PreviewView {
     Program { compare_sdr: bool },
     Pulse { frame: i64 },
+    Optics,
 }
 
 pub struct FrameComparison {
@@ -262,7 +301,7 @@ impl Preview {
     pub fn curve(&self) -> Option<&Curve> {
         match &self.proposal {
             Proposal::Exposure(curve) => Some(curve),
-            Proposal::Table(_) => None,
+            Proposal::Table(_) | Proposal::Optics(_) => None,
         }
     }
 
@@ -273,16 +312,22 @@ impl Preview {
 
 impl Enabled {
     pub fn is_pulse(&self) -> bool {
-        self.pulse.is_some()
+        matches!(self.recipe, ClipRecipe::Pulse(_))
+    }
+
+    pub fn is_optics(&self) -> bool {
+        matches!(self.recipe, ClipRecipe::Optics(_))
     }
 
     pub fn pulse_range(&self) -> Option<PulseRange> {
-        self.pulse
+        self.recipe.pulse_range()
     }
 
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.target.check(s).inspect_err(|_| self.grant.cancel())?;
-        if self.is_pulse() && s.media.offline_status(self.target.source).is_some() {
+        if (self.is_pulse() && s.media.offline_status(self.target.source).is_some())
+            || self.recipe.optical_source().is_some_and(|source| source.is_offline(&s.media))
+        {
             self.grant.cancel();
             return Err(STALE.into());
         }
@@ -326,9 +371,10 @@ impl Enabled {
     ) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
-        let (sequence_frame, compare_sdr) = match (self.pulse, view) {
-            (Some(range), PreviewView::Pulse { frame }) if (range.first..=range.last).contains(&frame) => (Some(frame), false),
-            (None, PreviewView::Program { compare_sdr }) => (None, compare_sdr),
+        let (sequence_frame, compare_sdr) = match (&self.recipe, view) {
+            (ClipRecipe::Pulse(range), PreviewView::Pulse { frame }) if (range.first..=range.last).contains(&frame) => (Some(frame), false),
+            (ClipRecipe::Grade, PreviewView::Program { compare_sdr }) => (None, compare_sdr),
+            (ClipRecipe::Optics(_), PreviewView::Optics) => (None, false),
             _ => return Err("Choose a preview for the enabled package and clip range.".into()),
         };
         let settings = match self.offer.settings {
@@ -339,18 +385,22 @@ impl Enabled {
         let mut pulse_cache = self.pulse_cache.clone();
         let signals = self.offer.required.frame_signals || self.offer.required.neighbors;
         let pulse_controls = pulse_control_key(&settings, values);
-        let grade_controls = if self.is_pulse() { Vec::new() } else { std::iter::once(strength.to_bits()).chain(values.iter().map(|v| v.to_bits())).collect() };
+        let grade_controls = if matches!(self.recipe, ClipRecipe::Grade) {
+            std::iter::once(strength.to_bits()).chain(values.iter().map(|v| v.to_bits())).collect()
+        } else {
+            Vec::new()
+        };
         let program = self.grant.program(&s.plugin_review, &self.target, values, settings)?;
         let cancelled = self.grant.cancellation();
         let target = self.target.clone();
         let name = self.offer.status.id.clone();
-        let range = self.pulse;
+        let recipe = self.recipe.clone();
         let filmstrip = self.filmstrip;
         let request = Arc::new(());
         self.request = Some(request.clone());
         let mut grade_snapshot = self.grade_snapshot.take();
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).recording();
-        let mut provider = if range.is_some() { provider.private_sources([target.source]) } else { provider.own_sources() };
+        let mut provider = if matches!(recipe, ClipRecipe::Grade) { provider.own_sources() } else { provider.private_sources([target.source]) };
         PreviewTask::start_interruptible(
             move |interrupt| {
                 let _request = cancelled.for_request(interrupt.clone())?;
@@ -362,9 +412,16 @@ impl Enabled {
                     if provider.pool.last_change() != target.media {
                         return Err(STALE.into());
                     }
+                    if let Some(source) = recipe.optical_source() {
+                        source.check(&provider.pool, &*provider.services).inspect_err(|_| cancelled.cancel())?;
+                    }
                     let mut sdr_sample = None;
-                    let proposal = match settings {
-                        Settings::Grade { .. } => {
+                    let proposal = match (&recipe, settings) {
+                        (ClipRecipe::Optics(_), Settings::Grade { .. }) => {
+                            let stack = program.optics().ok_or("The enabled package has no optical stack.")?;
+                            Proposal::Optics(filmcraft_render::optics::bake_effect(stack)?)
+                        }
+                        (ClipRecipe::Grade, Settings::Grade { .. }) => {
                             let base = Arc::downgrade(&provider.project);
                             if grade_snapshot.as_ref().is_some_and(|snapshot| !Weak::ptr_eq(&snapshot.base, &base)) {
                                 grade_snapshot = None;
@@ -406,7 +463,7 @@ impl Enabled {
                             }
                             Proposal::Table(snapshot.baked.table.clone())
                         }
-                        Settings::Pulse { radius, max_stops, cut, .. } => {
+                        (ClipRecipe::Pulse(_), Settings::Pulse { radius, max_stops, cut, .. }) => {
                             let readings = pulse_cache.prepare(&provider, &target, &cancelled, signals)?;
                             let curve =
                                 pulse_cache.correction(pulse_controls, || Pulse { radius, max_stops, cut, strength }.correct(&readings, program.field()))?;
@@ -414,10 +471,16 @@ impl Enabled {
                         }
                         _ => return Err("Choose a Grade or Pulse package.".into()),
                     };
-                    let (size, rgba, comparison) = if let (Some(range), Some(frame), Proposal::Exposure(curve)) = (range, sequence_frame, &proposal) {
+                    let (size, rgba, comparison) = if let (Some(range), Some(frame), Proposal::Exposure(curve)) =
+                        (recipe.pulse_range(), sequence_frame, &proposal)
+                    {
                         let review = pulse::ReviewFrame { range, frame, filmstrip };
                         let (image, comparison) = pulse_cache.render(&mut provider, &target, review, curve, &name, &cancelled)?;
                         (image.size, image.rgba, comparison)
+                    } else if let Proposal::Optics(effect) = &proposal {
+                        let img =
+                            filmcraft_render::optics::preview(&provider.project, target.sequence, target.clip, target.time, target.scale, &provider, effect)?;
+                        ([img.w, img.h], img.over_black_with_alpha_rgba8().into(), Vec::new())
                     } else {
                         let snapshot = grade_snapshot.as_mut().ok_or(STALE)?;
                         let opts = filmcraft_render::RenderOptions { scale: target.scale, captions: true, ..Default::default() };
@@ -427,8 +490,11 @@ impl Enabled {
                     if stop() || provider.pool.last_change() != target.media {
                         return Err(STALE.into());
                     }
+                    if let Some(source) = recipe.optical_source() {
+                        source.check(&provider.pool, &*provider.services).inspect_err(|_| cancelled.cancel())?;
+                    }
                     if !provider.offline_used().is_empty() {
-                        return Err("Relink offline media before previewing a grade.".into());
+                        return Err("Relink offline media before previewing.".into());
                     }
                     let readings = pulse_cache.readings.clone();
                     let media = pulse_cache.media.clone();
@@ -445,20 +511,30 @@ impl Enabled {
         if !preview.has_changes() {
             return Err("There is no change in the grading tracks.".into());
         }
-        let label = if self.is_pulse() { "Apply Pulse" } else { "Apply Color Grade" };
+        let label = match &self.recipe {
+            ClipRecipe::Optics(_) => "Apply Optical Stack",
+            ClipRecipe::Pulse(_) => "Apply Pulse",
+            ClipRecipe::Grade => "Apply Color Grade",
+        };
         let current = Target::capture(s)?;
         self.grant.finish(&s.plugin_review, &current)?;
         let media = s.media.clone();
         let services = s.services.clone();
-        s.edit(label, |project, _| {
-            attach(project, &current, &self.offer.status.id, &preview.proposal)?;
+        s.edit(label, |project, state| {
+            if let Some(source) = self.recipe.optical_source() {
+                source.check(&media, &*services).map_err(EngineError::Other)?;
+            }
             if let Some(snapshot) = &preview.media
                 && pulse::MediaSnapshot::read(project, &media, &*services, &current, &|| false).map_err(EngineError::Other)?.as_ref() != Some(snapshot.as_ref())
             {
                 return Err(EngineError::Other(STALE.into()));
             }
+            let selected = attach(project, &current, &self.offer.status.id, &preview.proposal)?;
             if media.last_change() != current.media {
                 return Err(EngineError::Other(STALE.into()));
+            }
+            if selected.is_some() {
+                state.selected_effect = selected;
             }
             Ok(())
         })
@@ -501,10 +577,11 @@ fn pulse_control_key(settings: &Settings, values: &[f32]) -> Vec<u32> {
     [radius as u32, max_stops.to_bits(), cut.to_bits(), strength.to_bits()].into_iter().chain(values.iter().map(|v| v.to_bits())).collect()
 }
 
-fn attach(project: &mut Project, target: &Target, name: &str, proposal: &Proposal) -> crate::Result<()> {
-    let mut effect = find_effect("lumetri").ok_or_else(|| EngineError::Other("Color Grading is unavailable.".into()))?.instance();
-    match proposal {
+fn attach(project: &mut Project, target: &Target, name: &str, proposal: &Proposal) -> crate::Result<Option<crate::EffectSel>> {
+    let effect = match proposal {
+        Proposal::Optics(effect) => effect.clone(),
         Proposal::Table(table) => {
+            let mut effect = grading_effect()?;
             let id = if let Some(lut) = project.luts.iter().find(|l| l.format == "cube" && l.text.as_ref() == table.as_ref()) {
                 lut.id.clone()
             } else {
@@ -514,13 +591,21 @@ fn attach(project: &mut Project, target: &Target, name: &str, proposal: &Proposa
             };
 
             effect.params.insert("input_lut".into(), Param::new(ParamValue::Text(format!("lib:{id}"))));
+            effect
         }
         Proposal::Exposure(curve) => {
+            let mut effect = grading_effect()?;
             pulse::keys(project, target, curve, &mut effect).map_err(EngineError::Other)?;
+            effect
         }
-    }
+    };
     let q = project.sequence_mut(target.sequence).ok_or(EngineError::NoSequence)?;
     let (_, item) = q.find_item_mut(target.clip).ok_or_else(|| EngineError::Other(STALE.into()))?;
+    let index = item.effects.len();
     item.effects.push(effect);
-    Ok(())
+    Ok(if matches!(proposal, Proposal::Optics(_)) { crate::EffectSel::of(item.id, &item.effects, index) } else { None })
+}
+
+fn grading_effect() -> crate::Result<EffectInstance> {
+    find_effect("lumetri").map(|def| def.instance()).ok_or_else(|| EngineError::Other("Color Grading is unavailable.".into()))
 }

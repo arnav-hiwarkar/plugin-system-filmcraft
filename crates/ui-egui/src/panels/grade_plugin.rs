@@ -199,7 +199,7 @@ impl GradeDialog {
                 for (control, value) in enabled.controls().iter().zip(&mut self.values) {
                     dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
                 }
-                if !enabled.is_pulse() {
+                if !enabled.is_pulse() && !enabled.is_optics() {
                     let label = if GPU_SDR_SAMPLE_ENABLED { tl!("Compare SDR sample (try GPU)") } else { tl!("Compare SDR sample") };
                     dirty |= ui.checkbox(&mut self.compare_sdr, label).on_hover_text(tl!("Compare the look on 8-bit reference ramps.")).changed();
                 }
@@ -225,11 +225,14 @@ impl GradeDialog {
                 {
                     if let Some(frame) = preview.sequence_frame {
                         ui.label(tlf!("Private clip preview · frame {frame}", frame));
+                    } else if enabled.is_optics() {
+                        ui.label(tl!("Private preview of the selected clip"));
                     } else {
                         ui.label(tl!("Program-frame grade · native float rendering"));
                     }
                     if self.comparison.is_empty() {
-                        ui.add(egui::Image::from_texture(&image.handle).max_size(egui::vec2(448.0, 260.0)).alt_text(tl!("Frame with the proposed grade")));
+                        let alt = if enabled.is_optics() { tl!("Selected clip with the proposed optical stack") } else { tl!("Frame with the proposed grade") };
+                        ui.add(egui::Image::from_texture(&image.handle).max_size(egui::vec2(448.0, 260.0)).alt_text(alt));
                     } else {
                         show_comparison(ui, &self.comparison);
                         egui::CollapsingHeader::new(tl!("Larger view of the graded frame")).show(ui, |ui| {
@@ -286,6 +289,8 @@ impl GradeDialog {
                     }
                     ui.checkbox(&mut self.pulse_access.filmstrip, tl!("Allow a private before-and-after filmstrip"));
                     ui.label(tl!("FilmCraft renders the review frame and available neighbors within the same detected shot and clip trim."));
+                } else if package.required.optics {
+                    ui.label(tl!("Apply saves one Optical Stack on this clip. Animate Strength in Effect Controls."));
                 } else {
                     ui.label(tl!("Apply embeds a color table and adds Color Grading to this clip. Audio remains unchanged."));
                 }
@@ -317,7 +322,7 @@ impl GradeDialog {
                 Picked::Paths(paths) if paths.len() == 1 => self.consent = Some(self.target.import(&mut app.session, paths.first().map(|p| p.as_path()))?),
                 Picked::Cancelled => {}
                 Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
-                _ => return Err(tl!("Choose one local Grade or Pulse package.").into()),
+                _ => return Err(tl!("Choose one local color package.").into()),
             }
         }
         if let Some(task) = &self.task {
@@ -410,8 +415,13 @@ impl GradeDialog {
             }
             Action::Preview => {
                 let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
-                let view =
-                    if enabled.is_pulse() { PreviewView::Pulse { frame: self.review_frame } } else { PreviewView::Program { compare_sdr: self.compare_sdr } };
+                let view = if enabled.is_optics() {
+                    PreviewView::Optics
+                } else if enabled.is_pulse() {
+                    PreviewView::Pulse { frame: self.review_frame }
+                } else {
+                    PreviewView::Program { compare_sdr: self.compare_sdr }
+                };
                 let wake = ctx.clone();
                 self.task = Some(enabled.preview(&app.session, &self.values, self.strength, view, move || wake.request_repaint())?);
             }
@@ -446,7 +456,7 @@ impl StackDialog for GradeDialog {
             .alt_resets(false)
             .ok_label(tl!("Apply"))
             .ok_enabled(can_apply)
-            .ok_reason(tl!("Preview the current grade first."))
+            .ok_reason(tl!("Preview the current clip first."))
             .show(ui, |ui, _, value| {
                 self.body(ui);
                 *value = self.ready();
@@ -467,10 +477,15 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let host = super::dialogs::host(ctx);
     if let Some(result) = host.with(|h| h.take::<GradeDialog>()) {
         if let DialogResult::Ok((enabled, preview)) = result {
+            let optics = enabled.is_optics();
             app.ui.status = if app.synthetic_pass {
                 tl!("Apply the grade yourself in the editor window.").to_owned()
             } else {
                 match enabled.apply(&mut app.session, preview) {
+                    Ok(()) if optics => {
+                        app.show_panel(crate::dock::PanelKind::EffectControls);
+                        tl!("Added Optical Stack. Animate Strength in Effect Controls.").to_owned()
+                    }
                     Ok(()) => tl!("Added Color Grading. Undo removes the edit.").to_owned(),
                     Err(e) => e,
                 }
