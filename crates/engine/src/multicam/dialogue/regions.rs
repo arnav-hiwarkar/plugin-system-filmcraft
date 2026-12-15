@@ -57,8 +57,8 @@ impl Preview {
             previous_end = region.end;
             let name = match region.kind {
                 RegionKind::Quiet => "Quiet".to_owned(),
-                RegionKind::Left => format!("Voice · {}", self.cameras[0]),
-                RegionKind::Right => format!("Voice · {}", self.cameras[1]),
+                RegionKind::Left => format!("Mic · {}", self.cameras[0]),
+                RegionKind::Right => format!("Mic · {}", self.cameras[1]),
                 RegionKind::Both => "Overlap".to_owned(),
             };
             rows.push(RegionRow {
