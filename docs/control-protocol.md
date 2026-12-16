@@ -139,6 +139,8 @@ the other value commands do. `ui.menu.invoke` of `clip.synchronize`, `clip.merge
 `clip.createMulticam` replies `{"dialog": "synchronize"|"merge"|"multicam"}`; of `mixer.showHideTracks`,
 `{"dialog": "showHideTracks", "popover": "showHideTracks"}`.
 
+The v16 visual panel supports author tabs and groups, conditional controls, dials, XY pads, curves, named segments, toggle buttons and parameter meters. Try Chromapath on a Grade or DipGuard on a clip with neighboring measurements approved. The host owns the dialog. Dialogue retains its v9 form. Try HostBed for separate camera voting and background Volume controls. Neither the panel nor the control protocol grants consent.
+
 **Color Grade Plugin** lives under **Clip → Color Grade Plugin…** on desktop. Select a single enabled
 video clip on an unlocked visible track and park the playhead over it in a standard Rec. 709 sequence.
 Import the bundled Grade or choose a `.craftplugin` such as Harbor. Review the identity and target.

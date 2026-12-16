@@ -553,7 +553,7 @@ fn mc_session_from(audio: &str, files: &[PathBuf]) -> (Session, Vec<ItemId>, Ite
 #[test]
 fn dialogue_review_separates_microphone_access_from_volume_edits() {
     use crate::multicam::dialogue::{self, DuckingTuning, Target};
-    let (mut s, items, src, _) = mc_session("camera1");
+    let (mut s, items, src, edit) = mc_session("camera1");
     s.execute("multicam.editCameras", json!({"sequence":src.0,"cameras":[{"angle":2,"enabled":false}]})).unwrap();
     // One independent source on A2 is the only permitted Volume destination.
     s.execute("timeline.place", json!({"item":items[2].0,"track":"A2","seconds":0.0})).unwrap();
@@ -625,7 +625,9 @@ fn dialogue_review_separates_microphone_access_from_volume_edits() {
     s.execute("file.saveAs", json!({"path":path})).unwrap();
     let mut fresh = Session::default();
     fresh.execute("file.open", json!({"path":path})).unwrap();
-    let clip = &fresh.active_sequence().unwrap().audio_tracks[1].items[0];
+    // Reopen can select the multicam source sequence. Inspect the granted edit and clip by identity.
+    let reopened = fresh.project.sequence(edit).unwrap();
+    let clip = reopened.audio_tracks[1].items.iter().find(|clip| clip.id.0 == selected[1]).unwrap();
     assert_eq!(clip.effect("volume").unwrap().param("level").unwrap().keyframes, saved_keys);
 }
 
