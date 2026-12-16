@@ -15,7 +15,7 @@ pub enum Format {
     /// built-in encoder: a platform hardware encoder registers one ([`register_encoder`](crate::register_encoder)) and says so
     /// with [`register_format_probe`](crate::register_format_probe); [`available`](crate::available) is false without it. HDR sequences export as HDR
     /// (Main 10, PQ / HLG) only where an encoder also says so with [`register_hdr_probe`](crate::register_hdr_probe)
-    /// ([`hdr_available`](crate::hdr_available)); elsewhere they are tone-mapped to SDR.
+    /// ([`hdr_available`](crate::hdr_available)); select SDR explicitly if Main 10 is unavailable.
     #[serde(rename = "hevc", alias = "Hevc")]
     Hevc,
     /// AV1 Main + AAC, through a platform encoder or the optional software MP4 encoder.

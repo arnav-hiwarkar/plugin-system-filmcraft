@@ -80,9 +80,10 @@ SUBCOMMANDS
   export <out> [--preset name] [--format f] [--range r] [--start s --end s] [--settings json]
          [--gpu-rendering auto|off] [--hardware-encoding auto|off (H.264)]
          [--av1-encoder auto|hardware|software] [--bitrate-kbps N | --crf N]
+                                --sdr explicitly tone-maps a PQ or HLG sequence to Rec. 709.
                                 --av1-encoder selects AV1. Auto tries native hardware first.
                                 Software requires CRAFT_SVT_AV1=1 on the encoding host.
-         [--scale f] [--quality 0-100] [--no-audio] [--queue] [--allow-offline]
+         [--scale f] [--quality 0-100] [--no-audio] [--sdr] [--queue] [--allow-offline]
                                 export the active sequence and wait for it to finish: with an
                                 export preset (`export --list-presets`; built-in or the user's), or
                                 a format (h264|hevc|av1|prores|dnxhr|apv|mjpeg|mxf-op1a|mxf-opatom|png|tiff|bmp|gif|wav|aiff|aac|mp3, guessed
@@ -537,6 +538,12 @@ fn encoder_options(a: &Args, out: &str, p: &mut Value) -> Result<(), String> {
     } else if !a.flag("--preset") && !a.flag("--av1-encoder") && p["settings"].get("format").is_none() {
         p["format"] = json!(format_for(out).ok_or("export: give --preset or --format (unknown extension)")?);
     }
+    if a.opt("--sdr").is_some() {
+        return Err("--sdr takes no value. Omit the flag to preserve HDR.".into());
+    }
+    if a.flag("--sdr") {
+        p["sdr"] = json!(true);
+    }
     for key in ["--av1-encoder", "--hardware-encoding", "--bitrate-kbps", "--crf"] {
         if a.flag(key) && a.opt(key).is_none() {
             return Err(format!("{key} requires a value"));
@@ -826,6 +833,8 @@ mod format_tests {
             let mut p = serde_json::json!({});
             super::encoder_options(&args, "out.mp4", &mut p).map(|()| p)
         };
+        assert_eq!(options("export --sdr out.mp4 --format hevc").unwrap()["sdr"], true);
+        assert!(options("export out.mp4 --sdr=false").is_err());
         let nested = options(r#"export out.mp4 --settings {"format":"av1","av1Encoder":"hardware"}"#).unwrap();
         assert!(nested.get("format").is_none());
         assert_eq!(nested["settings"]["format"], "av1");

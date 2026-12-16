@@ -247,16 +247,17 @@ fn timecode_config(rate: FrameRate, drop_frame: bool, reel: &str) -> Option<film
     })
 }
 
-/// Whether an export is HDR: an HDR working space, SDR not asked for, and a format whose encoder
-/// writes HDR (`hdr_available` says so for H.265 and AV1, which have no built-in encoder).
-pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_available: impl Fn(Format) -> bool) -> bool {
-    working_hdr
-        && !sdr
-        && match format {
-            Format::H264 | Format::ProRes | Format::DnxHr | Format::Apv => true,
-            Format::Hevc | Format::Av1 => hdr_available(format),
-            _ => false,
-        }
+/// A failed HDR probe cannot authorize an implicit SDR conversion.
+pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_available: impl Fn(Format) -> bool) -> Result<bool> {
+    if !working_hdr || sdr {
+        return Ok(false);
+    }
+    match format {
+        Format::H264 | Format::ProRes | Format::DnxHr | Format::Apv => Ok(true),
+        Format::Hevc | Format::Av1 if hdr_available(format) => Ok(true),
+        Format::Hevc | Format::Av1 => Err(ExportError::Unsupported(format!("{format:?} HDR requires a 10-bit encoder. Select SDR to tone-map this sequence."))),
+        _ => Ok(false),
+    }
 }
 
 fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
@@ -360,10 +361,8 @@ impl Exporter {
         }
         settings.validate()?;
         let q = project.sequence(seq).ok_or(ExportError::NoSequence)?;
-        // HDR sequences export HDR (H.264 / ProRes / DNxHR / APV, and H.265 where a registered encoder
-        // writes Main 10) unless SDR is asked for; elsewhere H.265 is tone-mapped 8-bit SDR
         let pipe = q.settings.color;
-        let hdr_out = hdr_output(pipe.working.is_hdr(), settings.sdr, settings.video_format(), |format| settings.can_encode_hdr(format));
+        let hdr_out = hdr_output(pipe.working.is_hdr(), settings.sdr, settings.video_format(), |format| settings.can_encode_hdr(format))?;
         let mut settings = settings.clone();
         settings.signal = match (hdr_out, pipe.working) {
             (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal::PQ,

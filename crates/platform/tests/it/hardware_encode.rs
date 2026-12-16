@@ -14,14 +14,14 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use filmcraft_export::{
-    BitrateMode, EncodedPacket, EncoderFrame, ExportSettings, Format, H264Pass, H264Profile, HardwareEncoding, Progress, VideoEncoder, export, hw_encode_stats,
-    rgba_to_yuv420_8,
+    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportSettings, Format, H264Pass, H264Profile, HardwareEncoding, Progress, VideoEncoder, export,
+    hw_encode_stats, rgba_to_yuv420_8,
 };
 use filmcraft_frame::PixelData;
 use filmcraft_isobmff::{CodecConfig, SampleEntry};
 use filmcraft_media::generators::GeneratorSource;
 use filmcraft_media::{DemoScene, MediaSource};
-use filmcraft_platform::hardware_encode::{HardwareEncoder, config_for, hevc_available, videotoolbox_encoder_factory};
+use filmcraft_platform::hardware_encode::{HardwareEncoder, config_for, hevc_available, hevc_hdr_available, videotoolbox_encoder_factory};
 use filmcraft_platform::videotoolbox_encode::{VtConfig, VtEncoder, VtProfile, VtRate};
 use filmcraft_project::{ItemKind, Label, MediaClip, MediaRef, Project, SequenceSettings, TrackKind};
 use filmcraft_render::SourceMap;
@@ -549,13 +549,47 @@ fn hevc_declines_what_the_hardware_path_does_not_take() {
     assert_eq!((config.profile, config.keyframe_interval, config.rate), (VtProfile::HevcMain, 30, VtRate::Vbr { target_kbps: 6000, max_kbps: 9000 }));
     let declined = |s: &ExportSettings, what: &str| assert!(config_for(W, H, FPS, s).is_err(), "{what} must not use the hardware encoder");
     declined(&ExportSettings { bitrate_mode: BitrateMode::Vbr2Pass, ..ok.clone() }, "two-pass VBR");
-    declined(&ExportSettings { signal: filmcraft_export::ColorSignal::PQ, ..ok.clone() }, "HDR");
+    declined(&ExportSettings { signal: ColorSignal { matrix: 1, ..ColorSignal::PQ }, ..ok.clone() }, "HDR with a BT.709 matrix");
+    for signal in [ColorSignal::PQ, ColorSignal::HLG] {
+        let cfg = config_for(W, H, FPS, &ExportSettings { signal, ..ok.clone() }).unwrap();
+        assert_eq!(cfg.profile, VtProfile::HevcMain10);
+    }
     declined(&ExportSettings { pixel_aspect: Some((4, 3)), ..ok.clone() }, "non-square pixels");
     assert!(config_for(321, 181, FPS, &ok).is_err() && config_for(640, 361, FPS, &ok).is_err(), "odd sizes");
     assert!(config_for(W, H, FrameRate { num: 0, den: 1 }, &ok).is_err());
     // constant bitrate, and the H.264 profile setting does not matter
     let c = config_for(W, H, FPS, &ExportSettings { bitrate_mode: BitrateMode::Cbr, bitrate_kbps: 4000, h264_profile: H264Profile::Baseline, ..ok }).unwrap();
     assert_eq!((c.profile, c.rate), (VtProfile::HevcMain, VtRate::Cbr { kbps: 4000 }));
+}
+
+#[test]
+fn hevc_hdr_export_preserves_main10_and_transfer_or_fails() {
+    use filmcraft_color::WorkingSpace;
+    filmcraft_platform::register();
+    assert_eq!(filmcraft_export::hdr_available(Format::Hevc), hevc_hdr_available());
+    for (name, working, transfer) in [("pq.mp4", WorkingSpace::Rec2100Pq, 16), ("hlg.mp4", WorkingSpace::Rec2100Hlg, 18)] {
+        let (mut p, seq, m) = project(3);
+        Arc::get_mut(&mut p).unwrap().sequence_mut(seq).unwrap().settings.color.working = working;
+        let path = tmp(name);
+        let settings = ExportSettings { path: path.clone(), include_audio: false, sdr: false, ..hevc_settings() };
+        let result = export(&p, seq, &settings, &m, &Progress::default());
+        if !hevc_hdr_available() {
+            assert!(result.is_err(), "HDR must not silently export as SDR");
+            continue;
+        }
+        assert_eq!(result.unwrap().frames, 3);
+        let bytes = std::fs::read(&path).unwrap();
+        let file = filmcraft_isobmff::open(bytes.as_slice()).unwrap();
+        let vt = file.track_of_kind(filmcraft_isobmff::TrackKind::Video).unwrap();
+        let entry = &file.tracks[vt].entries[0];
+        let CodecConfig::Hevc(cfg) = &entry.codec else { panic!("expected HEVC") };
+        assert_eq!((cfg.general_profile_idc, cfg.chroma_format_idc, cfg.bit_depth_luma, cfg.bit_depth_chroma), (2, 1, 10, 10));
+        let video = entry.video.as_ref().unwrap();
+        assert!(matches!(video.color, Some(filmcraft_isobmff::ColorInfo::Nclx { primaries: 9, transfer: t, matrix: 9, full_range: false }) if t == transfer));
+        assert_eq!(video.mastering_display.is_some(), transfer == 16);
+        assert_eq!(video.content_light.is_some(), transfer == 16);
+        assert_eq!(inspect(&path).1, 3);
+    }
 }
 
 #[test]

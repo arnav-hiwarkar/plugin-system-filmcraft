@@ -200,8 +200,10 @@ adapters and media, and draft decode, use the conventional CPU-backed frames.
 
 ## Hardware H.265 (HEVC) encoding (macOS)
 
-The same session wrapper, created for `kCMVideoCodecType_HEVC` with the HEVC Main profile
-(`VtProfile::HevcMain`: the profile also says which codec the session is). `Format::Hevc` has no
+The shared VideoToolbox session uses HEVC Main for SDR and Main 10 for PQ or HLG.
+HDR exports convert the encoded Rec. 2020 picture into video-range 10-bit 4:2:0, write
+P010 Core Video surfaces, and validate the profile and bit depth from the first picture.
+The track carries the sequence transfer function. `Format::Hevc` has no
 built-in encoder, which changes three things from H.264:
 
 - **Choosing the format is the opt-in.** No `hardware_encoding` setting: Export ▸ Format ▸ H.265
@@ -212,8 +214,8 @@ built-in encoder, which changes three things from H.264:
   (`warm_hevc_probe`), so the first draw of the format list does not create the session on the UI
   thread.
 - **There is no fallback encoder.** What the hardware path does not take is an error, not a
-  different encoder: two-pass VBR is refused up front (`ExportSettings::validate`), HDR sequences
-  are exported as SDR (the H.265 path is 8-bit), and odd sizes, non-square pixels or a machine
+  different encoder: two-pass VBR is refused up front (`ExportSettings::validate`), HDR requires
+  a Main 10 session unless you explicitly choose SDR, and odd sizes, non-square pixels or a machine
   without the encoder end in "H.265 (HEVC) encoder not available yet".
 
 The sessions are created with a hardware encoder *required*, and `VtEncoder::uses_hardware()` asks

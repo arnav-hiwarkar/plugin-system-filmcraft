@@ -60,6 +60,8 @@ pub mod videotoolbox;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod videotoolbox_encode;
+#[cfg(any(target_os = "windows", test))]
+mod windows_encoder;
 
 pub use hybrid::HybridDecoder;
 pub use memory::total_physical_memory;
@@ -102,6 +104,7 @@ pub fn register() -> Availability {
             }
         });
         filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, hardware_encode::hevc_available);
+        filmcraft_export::register_hdr_probe(filmcraft_export::Format::Hevc, hardware_encode::hevc_hdr_available);
         // the probe creates a hardware session (about 0.1 s): answer it now, off the UI thread,
         // before the first draw of the format list asks
         hardware_encode::warm_hevc_probe();
@@ -132,17 +135,12 @@ pub fn register() -> Availability {
     #[cfg(target_os = "windows")]
     {
         static ENCODERS: std::sync::Once = std::sync::Once::new();
-        // Hardware encoders in front of the software encoder. Each registration goes in front of
-        // the ones before it, so AMF is asked first; it steps aside for H.264 and H.265 where NVENC
-        // is present (`amf::export::factory`), so a machine with an AMD iGPU as its default adapter
-        // and an NVIDIA card encodes on the card. Asking NVENC first instead would count its
-        // "no NVIDIA GPU" answer as a declined hardware export on every AMD machine.
+        // Front insertion puts the dual-GPU factory ahead of opt-in AMD AV1.
         ENCODERS.call_once(|| {
             if amf::export::av1_enabled() {
                 filmcraft_export::register_encoder(amf::export::av1_factory);
             }
-            filmcraft_export::register_encoder(nvenc::export::factory);
-            filmcraft_export::register_encoder(amf::export::factory);
+            filmcraft_export::register_encoder(windows_encoder::factory);
         });
         filmcraft_codecs::register_video_decoder(media_foundation_factory);
         filmcraft_codecs::hw::set_hw_backend("Media Foundation");

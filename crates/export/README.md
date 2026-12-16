@@ -179,3 +179,11 @@ CRAFT_SVT_AV1=1 cargo nextest run -p filmcraft-export -E 'test(av1_is_an_mp4_for
 Choose H.264 with Hardware Encoding set to Auto, or choose HEVC. FilmCraft and EffectCraft use the same in-process VideoToolbox encoder for compatible 8-bit Rec. 709 pictures. FilmCraft tries RGB input first and falls back to planar conversion if the session cannot take the first RGB frame. H.264 can also fall back to the built-in software encoder. HEVC requires a compatible registered encoder. The app reports which encoder actually ran. GPU compositing is a separate choice, and an effect may still need the CPU.
 
 For AV1 on this Mac use the separately enabled SVT-AV1 software path. VideoToolbox H.264 and HEVC require no helper or plugin permission. A plugin cannot launch an encoder.
+
+### HDR hardware selection
+
+On a Rec. 2100 PQ or HLG timeline, HEVC and AV1 exports require a 10-bit encoder.
+Use **Tone-map to SDR (Rec. 709)**, CLI `--sdr` or `"sdr":true` to tone-map. On Apple silicon choose H.265 to request
+VideoToolbox Main 10. On Windows, HEVC chooses the device using the requested
+bit depth and can retry AMD after NVIDIA session setup fails. No switch is
+allowed after the first frame. Experimental AMD AV1 accepts SDR only.

@@ -512,10 +512,21 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
     match s.video_format() {
         f @ (Format::H264 | Format::Hevc | Format::Av1) => {
             let hevc = f != Format::H264;
+            if seq_hdr {
+                Field::new(tl!("Output colour")).show(ui, |ui, _| {
+                    Checkbox::new(Bind::bound(&mut s.sdr)).label(tl!("Tone-map to SDR (Rec. 709)")).automation_key("export.video.sdr").show(ui);
+                });
+            }
             let cqp_before = offers_hw_rate_control(s, seq_hdr);
             if hevc {
                 if f == Format::Av1 {
-                    let profile = if seq_hdr && !s.sdr && s.can_encode_hdr(f) { tl!("Main (10-bit, HDR)") } else { tl!("Main (8-bit)") };
+                    let profile = if !seq_hdr || s.sdr {
+                        tl!("Main (8-bit)")
+                    } else if s.can_encode_hdr(f) {
+                        tl!("Main (10-bit, HDR)")
+                    } else {
+                        tl!("HDR unavailable. Choose SDR or a 10-bit encoder.")
+                    };
                     Field::new(tl!("Profile")).value(profile).show(ui, |ui, _| readout(ui, profile));
                     Field::new(tl!("Encoder")).show(ui, |ui, _| {
                         let hardware = filmcraft_engine::export::registered_available(f);
@@ -538,7 +549,8 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
                     let label = match (filmcraft_engine::export::hdr_available(Format::Hevc), seq_hdr && !s.sdr) {
                         (true, true) => tl!("Main 10 (10-bit, HDR)"),
                         (true, false) => tl!("Main (8-bit; Main 10 for HDR sequences)"),
-                        (false, _) => tl!("Main (8-bit)"),
+                        (false, false) => tl!("Main (8-bit)"),
+                        (false, true) => tl!("HDR unavailable. Choose SDR or a 10-bit encoder."),
                     };
                     Field::new(tl!("Profile")).value(label).show(ui, |ui, _| {
                         readout(ui, label);

@@ -124,23 +124,23 @@ fn which_exports_are_hdr() {
     let hevc_only = |f: Format| f == Format::Hevc;
     // H.264, ProRes, DNxHR and APV follow the working space, whatever the probes say
     for f in [Format::H264, Format::ProRes, Format::DnxHr, Format::Apv] {
-        assert!(hdr_output(true, false, f, never), "{f:?}");
-        assert!(!hdr_output(false, false, f, hevc_only), "{f:?}: SDR working space");
-        assert!(!hdr_output(true, true, f, hevc_only), "{f:?}: SDR asked for");
+        assert!(hdr_output(true, false, f, never).unwrap(), "{f:?}");
+        assert!(!hdr_output(false, false, f, hevc_only).unwrap(), "{f:?}: SDR working space");
+        assert!(!hdr_output(true, true, f, hevc_only).unwrap(), "{f:?}: SDR asked for");
     }
     // H.265 only where a registered encoder writes HDR
-    assert!(!hdr_output(true, false, Format::Hevc, never), "no probe: tone-mapped SDR, as with VideoToolbox");
-    assert!(hdr_output(true, false, Format::Hevc, hevc_only));
-    assert!(!hdr_output(true, true, Format::Hevc, hevc_only), "settings.sdr forces SDR");
-    assert!(!hdr_output(false, false, Format::Hevc, hevc_only));
+    assert!(hdr_output(true, false, Format::Hevc, never).is_err());
+    assert!(hdr_output(true, false, Format::Hevc, hevc_only).unwrap());
+    assert!(!hdr_output(true, true, Format::Hevc, hevc_only).unwrap(), "settings.sdr forces SDR");
+    assert!(!hdr_output(false, false, Format::Hevc, hevc_only).unwrap());
     // AV1 only where a registered encoder writes HDR
     let av1_only = |f: Format| f == Format::Av1;
-    assert!(!hdr_output(true, false, Format::Av1, never), "no probe: tone-mapped SDR");
-    assert!(hdr_output(true, false, Format::Av1, av1_only));
-    assert!(!hdr_output(true, true, Format::Av1, av1_only), "settings.sdr forces SDR");
-    assert!(!hdr_output(false, false, Format::Av1, av1_only));
+    assert!(hdr_output(true, false, Format::Av1, never).is_err());
+    assert!(hdr_output(true, false, Format::Av1, av1_only).unwrap());
+    assert!(!hdr_output(true, true, Format::Av1, av1_only).unwrap(), "settings.sdr forces SDR");
+    assert!(!hdr_output(false, false, Format::Av1, av1_only).unwrap());
     // formats without HDR output
-    assert!(!hdr_output(true, false, Format::Mjpeg, |_| true));
+    assert!(!hdr_output(true, false, Format::Mjpeg, |_| true).unwrap());
 }
 
 #[test]
