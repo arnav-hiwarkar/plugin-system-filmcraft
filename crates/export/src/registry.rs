@@ -203,8 +203,8 @@ pub(crate) fn reset_frame_renderers_for_tests() {
 
 /// Pick the first registered factory that can build a renderer for this host.
 pub(crate) fn build_frame_renderer() -> Option<Box<dyn FrameRenderer>> {
-    let g = frame_renderer_factories().read().unwrap_or_else(PoisonError::into_inner);
-    g.iter().filter_map(|f| f()).next()
+    let factories = frame_renderer_factories().read().unwrap_or_else(PoisonError::into_inner).clone();
+    factories.into_iter().find_map(|factory| std::panic::catch_unwind(factory).ok().flatten())
 }
 
 /// The most renderers kept between exports: one export's pool.

@@ -507,6 +507,11 @@ fn gpu_hook_scenarios() {
     gpu_hook_declining_and_producing();
     gpu_hook_hostile_frame_sizes();
     gpu_hook_panicking_renderer_retires_pool();
+    crate::reset_frame_renderers_for_tests();
+    crate::register_frame_renderer(|| panic!("device creation failed"));
+    assert!(crate::registry::build_frame_renderer().is_none());
+    crate::register_frame_renderer(|| Some(Box::new(FakeRenderer(filmcraft_render::plan::DeviceCaps::NONE))));
+    assert!(crate::registry::build_frame_renderer().is_some());
     gpu_hook_cpu_adjustment_layer_fallback();
     gpu_hook_gpu_adjustment_layer_caps();
     reuse_scenario();
@@ -848,6 +853,14 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
     assert_eq!((f32_calls, rgba8_calls), (1, 0), "hdr_out = true disables rgba8_direct and calls float render");
     assert!(rgba.is_empty() && hdr_f32.len() == 320 * 180 * 3, "hdr_out produces encoded float RGB");
 
+    let cpu = crate::pipeline::Pipeline::new(p.clone(), seq, &ExportSettings { gpu_rendering: crate::GpuRendering::Off, ..s_hdr.clone() }, true).unwrap();
+    let reference = cpu.frame(0, &m);
+    for mode in [2, 3] {
+        RGBA8_MODE.store(mode, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(pipe.frame(0, &m), reference);
+    }
+    RGBA8_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+
     // 7f. Video limiter (`video_limiter.enabled = true`) -> uses `render_rgba8` and clamps
     //     identically to `limit_rgba8` on the float `finish()` path.
     let (f32_calls, rgba8_calls, stats) = run("final-limited", 4, &|s| {
@@ -892,7 +905,15 @@ impl FrameRenderer for FinalFrameRenderer {
         RENDER_F32_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let w = (320.0 * opts.scale).round().max(1.0) as usize;
         let h = (180.0 * opts.scale).round().max(1.0) as usize;
-        Some(filmcraft_render::Image::new(w, h))
+        let mut img = filmcraft_render::Image::new(w, h);
+        match RGBA8_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+            2 => img.w -= 1,
+            3 => {
+                img.px.pop();
+            }
+            _ => {}
+        }
+        Some(img)
     }
 
     fn caps(&self) -> filmcraft_render::plan::DeviceCaps {

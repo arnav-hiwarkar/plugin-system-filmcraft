@@ -135,6 +135,7 @@ pub(crate) struct Pipeline {
     /// provide them; pooled because `frame` runs on several export threads at once.
     renderer: Option<RendererPool>,
     gpu_requested: bool,
+    render_size: (usize, usize),
     cpu_used: std::sync::atomic::AtomicBool,
     pub seq: ItemId,
     /// Output frame rate (frame `f` is at `rate.tick_of(f)`).
@@ -265,6 +266,7 @@ impl Pipeline {
         Ok(Pipeline {
             renderer,
             gpu_requested,
+            render_size: (w as usize, h as usize),
             cpu_used: std::sync::atomic::AtomicBool::new(false),
             seq_rate: q.settings.frame_rate,
             start_tc: q.start_timecode,
@@ -359,7 +361,9 @@ impl Pipeline {
             }
             None => None,
         };
-        let img = match gpu {
+        let img = match gpu
+            .filter(|img| (img.w, img.h) == self.render_size && img.w.checked_mul(img.h).and_then(|pixels| pixels.checked_mul(4)) == Some(img.px.len()))
+        {
             Some(img) => {
                 note_gpu_frame();
                 img
