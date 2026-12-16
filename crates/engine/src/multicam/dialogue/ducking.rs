@@ -116,6 +116,11 @@ pub struct DuckingKey {
     pub level_db: f64,
 }
 
+pub(super) struct Levels {
+    microphones: Vec<[f32; 2]>,
+    envelope: Vec<f32>,
+}
+
 pub struct DuckingReview {
     pub tuning: DuckingTuning,
     keys: Vec<DuckingKey>,
@@ -138,6 +143,12 @@ impl Preview {
 
     pub fn ducking_review(&self) -> Option<&DuckingReview> {
         self.ducking.as_ref()
+    }
+
+    pub fn ducking_meter(&self, index: usize) -> Option<[f32; 2]> {
+        let key = self.ducking.as_ref()?.keys.get(index)?;
+        let sample = usize::try_from((key.time - self.target.start).to_units_floor(SR)).ok()?;
+        self.ducking_levels.as_ref()?.microphones.get(sample / WINDOW).copied()
     }
 
     pub fn clear_ducking_review(&mut self) {
@@ -165,6 +176,20 @@ impl Preview {
             return Err(refuse("Choose a threshold from -90 to -6 dBFS and a reduction from 1 to 24 dB."));
         }
         let cancel = self.grant.as_ref().ok_or_else(stale)?.cancellation();
+        if self.ducking_levels.is_none() {
+            let count = self.target.measured_samples() / WINDOW;
+            let mut microphones = Vec::with_capacity(count);
+            let mut envelope = Vec::with_capacity(count);
+            for levels in self.tracks.levels() {
+                if cancel.is_cancelled() {
+                    return Err(refuse("Analysis cancelled."));
+                }
+                let pair = levels.map(|level| 20.0 * level.max(1e-6).log10());
+                envelope.push(pair[0].max(pair[1]));
+                microphones.push(pair);
+            }
+            self.ducking_levels = Some(Levels { microphones, envelope });
+        }
         let mut keys: Vec<DuckingKey> = if let Some(curve) = &self.automation {
             let from = audio.start - self.target.start;
             let floor = from.to_units_floor(SR);
@@ -181,19 +206,9 @@ impl Preview {
                 })
                 .collect()
         } else {
-            if self.ducking_envelope.is_none() {
-                let mut envelope = Vec::with_capacity(self.target.measured_samples() / WINDOW);
-                for [left, right] in self.tracks.levels() {
-                    if cancel.is_cancelled() {
-                        return Err(refuse("Analysis cancelled."));
-                    }
-                    envelope.push(20.0 * left.max(right).max(1e-6).log10());
-                }
-                self.ducking_envelope = Some(envelope);
-            }
             let offset = (audio.start - self.target.start).seconds();
             let duration = (audio.end - audio.start).seconds();
-            let envelope = self.ducking_envelope.as_deref().ok_or_else(stale)?;
+            let envelope = &self.ducking_levels.as_ref().ok_or_else(stale)?.envelope;
             let regions: Vec<_> = activity(envelope, WINDOW_SECONDS, tuning.floor_db, (WINDOW_SECONDS * 2.0).next_down(), 0.0)
                 .into_iter()
                 .map(|(first, last)| ((first - offset).max(FADE_SECONDS), (last - offset).min(duration - FADE_SECONDS)))
@@ -229,11 +244,46 @@ impl Preview {
         Ok(())
     }
 
-    pub fn adjust_ducking_key(&mut self, s: &Session, tuning: DuckingTuning, index: usize, samples: i64, gain_db: f64) -> Result<()> {
-        let base = self.checked_audio(s)?.level_db;
+    fn editable_keys(&mut self, s: &Session, tuning: DuckingTuning) -> Result<(AudioTarget, &mut Vec<DuckingKey>)> {
+        let audio = self.checked_audio(s)?.clone();
         let review =
             self.ducking.as_mut().filter(|review| review.tuning == tuning).ok_or_else(|| refuse("Preview the current ducking settings before editing."))?;
-        let keys = &mut review.keys;
+        Ok((audio, &mut review.keys))
+    }
+
+    pub fn insert_ducking_key(&mut self, s: &Session, tuning: DuckingTuning, sample: i64, reduction_db: f64) -> Result<usize> {
+        let (audio, keys) = self.editable_keys(s, tuning)?;
+        if keys.len() >= craft_plugin_lab::dialogue::Automation::MAX_KEYS {
+            return Err(refuse("Remove a Volume key before adding another. The limit is 2048."));
+        }
+        if !(0..=(audio.end - audio.start).to_units_floor(SR)).contains(&sample) || !(0.0..=tuning.reduction_db).contains(&reduction_db) {
+            return Err(refuse("Choose a sample in the reviewed overlap and a reduction within the preview limit."));
+        }
+        let time = audio.start + Tick::from_units(sample, SR);
+        let index = keys.partition_point(|key| key.time < time);
+        let gap = Tick::from_units(1, SR);
+        if index == 0 || index == keys.len() || time - keys[index - 1].time < gap || keys[index].time - time < gap {
+            return Err(refuse("Insert between the fixed endpoints, at least one sample from each neighbor."));
+        }
+        keys.insert(index, DuckingKey { time, level_db: (audio.level_db - reduction_db).max(-96.0) });
+        Ok(index)
+    }
+
+    pub fn remove_ducking_key(&mut self, s: &Session, tuning: DuckingTuning, index: usize) -> Result<()> {
+        let (audio, keys) = self.editable_keys(s, tuning)?;
+        if index == 0 || index >= keys.len().saturating_sub(1) {
+            return Err(refuse("Choose an interior Volume key. The first and last keys are fixed."));
+        }
+        if !keys.iter().enumerate().any(|(i, key)| i != index && key.level_db < audio.level_db) {
+            return Err(refuse("Keep at least one reduced key or cancel ducking."));
+        }
+        keys.remove(index);
+        Ok(())
+    }
+
+    pub fn adjust_ducking_key(&mut self, s: &Session, tuning: DuckingTuning, index: usize, samples: i64, gain_db: f64) -> Result<()> {
+        let (audio, keys) = self.editable_keys(s, tuning)?;
+        let base = audio.level_db;
         if index == 0 || index >= keys.len().saturating_sub(1) {
             return Err(refuse("Choose an interior Volume key. The first and last keys are fixed."));
         }

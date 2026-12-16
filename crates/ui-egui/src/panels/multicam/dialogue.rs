@@ -102,6 +102,10 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             }
         }
         let (ok_label, can_apply) = match &*view {
+            Stage::Analyzing => {
+                rows.push(Param::read_only_text("analysis.stop", "", "").hide_caption().action("analysis.stop", tl!("Stop analysis and turn off")));
+                (tl!("Apply"), false)
+            }
             Stage::Ready { preview, review: Review::Shots } => {
                 rows.push(Param::read_only_text("detection", "", "").hide_caption().action("tune", tl!("Adjust detection…")));
                 rows.push(Param::read_only_text("regions", "", "").hide_caption().action("regions", tl!("Review microphone regions…")));
@@ -351,6 +355,8 @@ impl Owner {
             }
         };
         let analysis = consent.enable_with(&app.session, &values).map_err(|e| e.to_string())?;
+        self.progress = Arc::new(AtomicUsize::new(0));
+        self.shown = 0;
         self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
         let wake = self.ctx.clone();
@@ -523,6 +529,15 @@ impl FormOwner for Owner {
             form.set_notes(vec![tl!("Review and enable Dialogue yourself in this window.").into()]);
             return ActionDone::Stay;
         }
+        if id == "analysis.stop" && self.task.is_some() {
+            self.stop();
+            *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Off;
+            let note = tl!("Analysis stopped. Import again to review permissions. No edits were applied.");
+            form.set_notes(vec![note.into()]);
+            announce(&self.ctx, note.to_owned(), Politeness::Polite);
+            self.ctx.request_repaint();
+            return ActionDone::Stay;
+        }
         let review = match id {
             "regions" | "scan" | "shots" => Some(self.regions(app, form, id)),
             key if key.starts_with("regions.") => Some(self.regions(app, form, id)),
@@ -658,6 +673,13 @@ impl FormOwner for Owner {
                 form.set_notes(vec![note.into()]);
             }
             return ActionDone::Stay;
+        }
+        if self.task.is_some() {
+            while let Some(id) = form.take_action() {
+                if id == "analysis.stop" {
+                    return self.action(app, form, &id);
+                }
+            }
         }
         let Some(task) = self.task.as_ref() else { return ActionDone::Stay };
         let Some(outcome) = task.poll() else {

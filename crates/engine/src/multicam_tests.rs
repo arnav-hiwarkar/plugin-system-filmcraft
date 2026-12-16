@@ -580,8 +580,23 @@ fn dialogue_review_separates_microphone_access_from_volume_edits() {
     let tune = DuckingTuning { floor_db: -85.0, reduction_db: 8.0 };
     let cancelled = consent(&s).enable_with(&s, &[]).unwrap();
     assert!(cancelled.run(|_| false).is_err());
+    let mut interrupted = consent(&s);
+    interrupted.toggle_ducking();
+    let analysis = interrupted.enable_with(&s, &[]).unwrap();
+    let stop = analysis.cancellation();
+    assert!(
+        analysis
+            .run(|_| {
+                stop.cancel();
+                true
+            })
+            .is_err()
+    );
+    assert!(std::sync::Arc::ptr_eq(&s.project, &original));
     let mut read_only = consent(&s).enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
     assert!(read_only.review_ducking(&s, tune).is_err());
+    assert!(read_only.ducking_meter(0).is_none());
+    assert!(read_only.insert_ducking_key(&s, tune, 100, 2.0).is_err());
     let settings = read_only.region_defaults();
     read_only.review_regions(&s, settings).unwrap();
     assert_eq!(read_only.toggle_region(&s, settings, 0).unwrap(), 1);
@@ -604,6 +619,25 @@ fn dialogue_review_separates_microphone_access_from_volume_edits() {
     preview.adjust_ducking_key(&s, tune, 1, -1, 1.0).unwrap();
     let key = &preview.ducking_review().unwrap().keys()[1];
     assert_eq!((key.time, key.level_db), (edited_time, edited_level));
+    let (_, (start, _)) = preview.ducking_scope().unwrap();
+    let proposed = preview.ducking_review().unwrap().keys();
+    let sample = (edited_time - start).to_units_floor(48000) + (proposed[2].time - edited_time).to_units_floor(48000) / 2;
+    let base = proposed[0].level_db;
+    let inserted_time = start + Tick::from_units(sample, 48000);
+    assert!(preview.remove_ducking_key(&s, tune, 0).is_err());
+    assert!(preview.remove_ducking_key(&s, tune, keys - 1).is_err());
+    assert!(preview.insert_ducking_key(&s, tune, i64::MAX, 1.0).is_err());
+    assert!(preview.insert_ducking_key(&s, tune, sample, tune.reduction_db + 1.0).is_err());
+    assert!(preview.insert_ducking_key(&s, tune, sample, f64::NAN).is_err());
+    assert_eq!(preview.insert_ducking_key(&s, tune, sample, 2.0).unwrap(), 2);
+    let meter = preview.ducking_meter(2).unwrap();
+    assert!(meter.into_iter().all(|db| db.is_finite() && db <= 0.0));
+    assert!(preview.insert_ducking_key(&s, tune, sample, 1.0).is_err());
+    preview.remove_ducking_key(&s, tune, 2).unwrap();
+    assert_eq!(preview.ducking_review().unwrap().keys().len(), keys);
+    assert_eq!(preview.insert_ducking_key(&s, tune, sample, 1.0).unwrap(), 2);
+    assert_eq!(preview.ducking_meter(2), Some(meter));
+    let keys = keys + 1;
     assert!(std::sync::Arc::ptr_eq(&s.project, &original));
     assert_eq!(preview.apply_ducking(&mut s, tune).unwrap(), keys);
     let old = original.sequence(s.state.active_sequence.unwrap()).unwrap();
@@ -615,6 +649,8 @@ fn dialogue_review_separates_microphone_access_from_volume_edits() {
     let saved_keys = clip.effect("volume").unwrap().param("level").unwrap().keyframes.clone();
     assert_eq!(saved_keys[1].time, clip.source_time_at(edited_time));
     assert_eq!(saved_keys[1].value.as_f64(), Some(edited_level));
+    assert_eq!(saved_keys[2].time, clip.source_time_at(inserted_time));
+    assert_eq!(saved_keys[2].value.as_f64(), Some(base - 1.0));
     assert!(preview.check(&s).is_err());
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(s.active_sequence().unwrap().audio_tracks, old.audio_tracks);
@@ -658,6 +694,8 @@ fn dialogue_review_rejects_a_replaced_destination_before_volume_edit() {
     std::fs::rename(&files[2], dir.path().join("previous.mov")).unwrap();
     std::fs::write(&files[2], b"changed").unwrap();
     assert!(preview.adjust_ducking_key(&s, tuning, 1, -1, 1.0).is_err());
+    assert!(preview.insert_ducking_key(&s, tuning, 100, 1.0).is_err());
+    assert!(preview.remove_ducking_key(&s, tuning, 1).is_err());
     assert!(preview.apply_ducking(&mut s, tuning).is_err());
     assert!(std::sync::Arc::ptr_eq(&s.project, &original));
 }

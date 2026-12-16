@@ -7,6 +7,8 @@ use crate::FilmcraftApp;
 
 const SHIFT: &str = "ducking.shift";
 const GAIN: &str = "ducking.gain";
+const SAMPLE: &str = "ducking.sample";
+const DEPTH: &str = "ducking.depth";
 const FLOOR: &str = "ducking.floor";
 const REDUCTION: &str = "ducking.reduction";
 pub(super) const TUNING_FIELDS: [&str; 2] = [FLOOR, REDUCTION];
@@ -63,6 +65,14 @@ pub(super) fn show(rows: &mut Vec<Param>, preview: &Preview, fields: &DialogFiel
     ));
     rows.push(Param::new(SHIFT, tl!("Shift (samples)"), ParamKind::number(Some(-48000.0), Some(48000.0), 0.0, 1.0, 0)).not_remembered());
     rows.push(Param::new(GAIN, tl!("Level change (dB)"), ParamKind::number(Some(-24.0), Some(24.0), 0.0, 0.1, 1)).not_remembered());
+    let span = (end - start).to_units_floor(48000) as f64;
+    rows.push(Param::new(SAMPLE, tl!("New key sample from overlap start"), ParamKind::number(Some(0.0), Some(span), 0.0, 1.0, 0)).not_remembered());
+    rows.push(Param::new(DEPTH, tl!("New key reduction (dB)"), ParamKind::number(Some(0.0), Some(review.tuning.reduction_db), 0.0, 0.1, 1)).not_remembered());
+    rows.push(Param::read_only_text("ducking.insert", "", "").hide_caption().action("ducking.insert", tl!("Insert Volume key")));
+    rows.push(Param::content_line(
+        "ducking.meters",
+        tl!("Mic 1 and 2 show unweighted RMS for the 100 ms window at each key, in the order listed on the permission screen. Silence reads −120 dBFS."),
+    ));
     let keys = review.keys();
     let total = keys.len();
     let pages = total.div_ceil(PAGE);
@@ -84,6 +94,15 @@ pub(super) fn show(rows: &mut Vec<Param>, preview: &Preview, fields: &DialogFiel
         } else {
             row
         });
+        if let Some([left, right]) = preview.ducking_meter(index) {
+            let levels = tlf!("Mic 1 {a} · Mic 2 {b} dBFS", a = format!("{left:.1}"), b = format!("{right:.1}"));
+            let meter = Param::read_only_text(format!("ducking.meter.{index}"), tlf!("Key {number}", number = index + 1), levels);
+            rows.push(if index > 0 && index + 1 < total {
+                meter.action(format!("ducking.remove.{index}"), tlf!("Remove key {number}", number = index + 1))
+            } else {
+                meter
+            });
+        }
     }
     true
 }
@@ -97,6 +116,8 @@ impl Owner {
             ("ducking", Review::Shots) if preview.ducking_scope().is_some() => {
                 form.set_field(SHIFT, FieldValue::Number(0.0));
                 form.set_field(GAIN, FieldValue::Number(0.0));
+                form.set_field(SAMPLE, FieldValue::Number(0.0));
+                form.set_field(DEPTH, FieldValue::Number(0.0));
                 form.set_field(FLOOR, FieldValue::Number(-45.0));
                 form.set_field(REDUCTION, FieldValue::Number(12.0));
                 *review = Review::Ducking { page: 0 };
@@ -111,16 +132,30 @@ impl Owner {
                 let tuning = tuning(form.fields()).ok_or_else(|| tl!("Check the ducking settings.").to_owned())?;
                 *review = Review::Ducking { page: 0 };
                 preview.review_ducking(&app.session, tuning).map_err(|e| e.to_string())?;
+                form.set_field(DEPTH, FieldValue::Number(0.0));
                 Ok(tl!("Review the timeline times and levels. Applying these Volume keyframes takes one undo step.").into())
             }
-            (action, Review::Ducking { page }) if action.starts_with("ducking.adjust.") => {
+            ("ducking.insert", Review::Ducking { .. }) => {
+                let fields = form.fields();
+                let current = tuning(fields).ok_or_else(|| tl!("Check the ducking settings.").to_owned())?;
+                let sample = fields.number(SAMPLE).filter(|v| v.fract() == 0.0).ok_or_else(|| tl!("Enter a whole number of samples.").to_owned())?;
+                let depth = fields.number(DEPTH).ok_or_else(|| tl!("Enter a reduction for the new key.").to_owned())?;
+                let index = preview.insert_ducking_key(&app.session, current, sample as i64, depth).map_err(|e| e.to_string())?;
+                *review = Review::Ducking { page: index / PAGE };
+                Ok(tlf!("Inserted key {number}. Review both adjacent fades before applying.", number = index + 1))
+            }
+            (action, Review::Ducking { page }) if action.starts_with("ducking.adjust.") || action.starts_with("ducking.remove.") => {
                 let index = action
-                    .strip_prefix("ducking.adjust.")
-                    .and_then(|v| v.parse::<usize>().ok())
+                    .rsplit_once('.')
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
                     .filter(|i| *i / PAGE == page)
                     .ok_or_else(|| tl!("Choose a key on this page.").to_owned())?;
                 let fields = form.fields();
                 let current = tuning(fields).ok_or_else(|| tl!("Check the ducking settings.").to_owned())?;
+                if action.starts_with("ducking.remove.") {
+                    preview.remove_ducking_key(&app.session, current, index).map_err(|e| e.to_string())?;
+                    return Ok(tlf!("Removed key {number}. Review the new fade between its neighbors.", number = index + 1));
+                }
                 let shift = fields.number(SHIFT).filter(|v| v.fract() == 0.0).ok_or_else(|| tl!("Enter a whole number of samples.").to_owned())?;
                 let gain = fields.number(GAIN).ok_or_else(|| tl!("Enter a level change.").to_owned())?;
                 preview.adjust_ducking_key(&app.session, current, index, shift as i64, gain).map_err(|e| e.to_string())?;
