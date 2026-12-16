@@ -173,3 +173,9 @@ cargo nextest run -p filmcraft-cli -p filmcraft-engine -p filmcraft-ui-egui -E '
 cargo nextest run -p filmcraft-export -E 'test(av1_) | test(svt::) | test(hdr_tests::) | test(job::tests::)'
 CRAFT_SVT_AV1=1 cargo nextest run -p filmcraft-export -E 'test(av1_is_an_mp4_format_that_needs_a_registered_encoder)'
 ```
+
+### Mac hardware sessions
+
+Choose H.264 with Hardware Encoding set to Auto, or choose HEVC. FilmCraft and EffectCraft use the same in-process VideoToolbox encoder for compatible 8-bit Rec. 709 pictures. FilmCraft tries RGB input first and falls back to planar conversion if the session cannot take the first RGB frame. H.264 can also fall back to the built-in software encoder. HEVC requires a compatible registered encoder. The app reports which encoder actually ran. GPU compositing is a separate choice, and an effect may still need the CPU.
+
+For AV1 on this Mac use the separately enabled SVT-AV1 software path. VideoToolbox H.264 and HEVC require no helper or plugin permission. A plugin cannot launch an encoder.

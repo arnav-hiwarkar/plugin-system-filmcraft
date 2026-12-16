@@ -223,3 +223,6 @@ set_env = { RUST_MIN_STACK = "8388608" }
 
 # BEGIN port-kit framework patch
 # END port-kit framework patch
+
+[profile.dev.package.craft-videotoolbox]
+opt-level = 3

@@ -190,8 +190,6 @@ pub struct HardwareEncoder {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
-    /// Compressed frames returned so far.
-    decoded: i64,
 }
 
 impl HardwareEncoder {
@@ -201,7 +199,7 @@ impl HardwareEncoder {
     }
 
     fn around(vt: VtEncoder) -> Self {
-        HardwareEncoder { vt, y: Vec::new(), u: Vec::new(), v: Vec::new(), decoded: 0 }
+        HardwareEncoder { vt, y: Vec::new(), u: Vec::new(), v: Vec::new() }
     }
 
     /// Whether VideoToolbox converts the RGBA pictures itself (else the CPU converts them to 4:2:0 first).
@@ -224,26 +222,10 @@ impl HardwareEncoder {
         self.vt.encode(f.index, &self.y, &self.u, &self.v).map_err(ExportError::Encode)
     }
 
-    /// MP4 samples from compressed frames. Without frame reordering every frame is presented at
-    /// its decode time, so composition offsets are 0; a frame whose time is not `n × duration`
-    /// after the first (a dropped or reordered frame) is an error, never a file with wrong times.
-    fn samples(&mut self, packets: Vec<VtPacket>) -> filmcraft_export::Result<Vec<EncodedPacket>> {
+    /// The shared session checks frame order and timestamps before handing packets to either muxer.
+    fn samples(&self, packets: Vec<VtPacket>) -> Vec<EncodedPacket> {
         let duration = self.vt.config().frame_duration;
-        let mut out = Vec::with_capacity(packets.len());
-        for p in packets {
-            let n = self.decoded;
-            self.decoded += 1;
-            if n.checked_mul(i64::from(duration)) != Some(p.pts) || p.pts != p.dts {
-                return Err(ExportError::Encode(format!(
-                    "VideoToolbox returned frame {n} at time {} (decode time {}), expected {}",
-                    p.pts,
-                    p.dts,
-                    n.saturating_mul(i64::from(duration))
-                )));
-            }
-            out.push(EncodedPacket { data: p.data, key: p.key, duration, composition_offset: 0 });
-        }
-        Ok(out)
+        packets.into_iter().map(|p| EncodedPacket { data: p.data, key: p.key, duration, composition_offset: 0 }).collect()
     }
 }
 
@@ -309,12 +291,12 @@ impl VideoEncoder for HardwareEncoder {
                 hevc_config(&params).map_err(ExportError::Encode)?;
             }
         }
-        self.samples(packets)
+        Ok(self.samples(packets))
     }
 
     fn flush(&mut self) -> filmcraft_export::Result<Vec<EncodedPacket>> {
         let packets = self.vt.flush().map_err(ExportError::Encode)?;
-        self.samples(packets)
+        Ok(self.samples(packets))
     }
 
     fn hardware(&self) -> Option<&'static str> {
