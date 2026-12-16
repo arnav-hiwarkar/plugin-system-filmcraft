@@ -353,7 +353,7 @@ fn effected(item: &TrackItem, src: SourceAudio, a0: i64, n: usize, sr: u32, w: u
     let valid = std::cell::Cell::new(true);
     let checked = |start, frames| {
         let buffer = src(start, frames);
-        if buffer.as_ref().is_none_or(|b| b.channels.is_empty()) {
+        if buffer.as_ref().is_none_or(|b| b.channels.is_empty() || b.channels.iter().any(|channel| channel.len() < frames)) {
             valid.set(false);
         }
         buffer

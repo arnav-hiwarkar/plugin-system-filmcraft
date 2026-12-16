@@ -322,6 +322,7 @@ enum History {
 }
 const SHORT_HISTORY_SECONDS: i64 = 10;
 const MAX_AUDIO_STATES: usize = 8;
+const ECHO_WINDOW: usize = 262_144;
 const MAX_STATE_KEY_BYTES: usize = 64 * 1024;
 
 fn chain_text(item: &TrackItem) -> Option<&str> {
@@ -339,6 +340,28 @@ struct Chain {
     /// Next timeline sample this chain will output.
     next_out: i64,
     forward_gap: i64,
+    recent: VecDeque<[f32; 2]>,
+}
+
+impl Chain {
+    fn remember(&mut self, block: &[Vec<f32>]) {
+        let [left, right] = block else { return };
+        let take = left.len().min(ECHO_WINDOW);
+        let discard = (self.recent.len() + take).saturating_sub(ECHO_WINDOW);
+        self.recent.drain(..discard);
+        let offset = left.len() - take;
+        self.recent.extend(left[offset..].iter().zip(&right[offset..]).map(|(&l, &r)| [l, r]));
+    }
+
+    fn prefix(&self, start: i64, n: usize) -> Vec<Vec<f32>> {
+        let back = self.next_out.saturating_sub(start) as usize;
+        let mut channels = vec![Vec::with_capacity(n), Vec::with_capacity(n)];
+        for &[l, r] in self.recent.range(self.recent.len() - back..).take(n) {
+            channels[0].push(l);
+            channels[1].push(r);
+        }
+        channels
+    }
 }
 
 /// Retain the allocation identity without keeping the media source itself alive.
@@ -485,7 +508,10 @@ pub(crate) fn process_for_source(
         let mut states = audio_states().lock().unwrap_or_else(|e| e.into_inner());
         states
             .iter()
-            .position(|(k, ch)| Some(k) == audio_key.as_ref() && (0..=ch.forward_gap).contains(&a0.saturating_sub(ch.next_out)))
+            .enumerate()
+            .filter(|(_, (k, ch))| Some(k) == audio_key.as_ref() && (-(ch.recent.len() as i64)..=ch.forward_gap).contains(&a0.saturating_sub(ch.next_out)))
+            .min_by_key(|(_, (_, ch))| a0.saturating_sub(ch.next_out))
+            .map(|(i, _)| i)
             .and_then(|i| states.remove(i))
             .map(|(_, ch)| ch)
     } else {
@@ -527,9 +553,14 @@ pub(crate) fn process_for_source(
                 };
                 pre = pre.max(elapsed.min(forward_gap).saturating_add(latency as i64));
             }
-            Chain { audio, fx, latency, next_out: a0.saturating_sub(pre), forward_gap }
+            Chain { audio, fx, latency, next_out: a0.saturating_sub(pre), forward_gap, recent: VecDeque::new() }
         }
     };
+    let remember = audio_key.is_some()
+        && chain.forward_gap == i64::MAX
+        && item.speed == 1.0
+        && !item.reverse
+        && !item.effects.iter().any(|e| e.effect == crate::remix::EFFECT);
     while text.is_some() && chain.next_out < a0 {
         if filmcraft_media::cancel::cancelled() {
             return vec![vec![0.0; n]; width];
@@ -539,24 +570,44 @@ pub(crate) fn process_for_source(
         let mut block = read(start, count);
         run(&mut chain, item, start, &mut block, sr);
         chain.next_out += count as i64;
+        if remember && a0.saturating_sub(chain.next_out) < ECHO_WINDOW as i64 {
+            chain.remember(&block);
+        } else {
+            chain.recent.clear();
+        }
     }
     if text.is_some() && filmcraft_media::cancel::cancelled() {
         return vec![vec![0.0; n]; width];
     }
-    let skip = (a0 - chain.next_out) as usize;
-    let in0 = chain.next_out + chain.latency as i64;
-    let mut input = read(in0, n + skip);
-    run(&mut chain, item, in0, &mut input, sr);
-    chain.next_out = a0 + n as i64;
-    let out = if skip == 0 { input } else { input.iter().map(|c| c[skip..].to_vec()).collect() };
+    let mut out = if chain.next_out > a0 { chain.prefix(a0, n) } else { Vec::new() };
+    let cached = out.first().map_or(0, Vec::len);
+    if cached < n || out.is_empty() {
+        let skip = (a0 + cached as i64 - chain.next_out) as usize;
+        let in0 = chain.next_out + chain.latency as i64;
+        let mut input = read(in0, n - cached + skip);
+        run(&mut chain, item, in0, &mut input, sr);
+        chain.next_out = a0 + n as i64;
+        if remember {
+            chain.remember(&input);
+        }
+        if out.is_empty() {
+            out = if skip == 0 { input } else { input.iter().map(|c| c[skip..].to_vec()).collect() };
+        } else {
+            for (channel, tail) in out.iter_mut().zip(input) {
+                channel.extend(tail);
+            }
+        }
+    }
     if text.is_some() {
+        if filmcraft_media::cancel::cancelled() {
+            return vec![vec![0.0; n]; width];
+        }
         if let Some(key) = audio_key
             && valid()
             && (chain.audio.is_some() || !chain.fx.is_empty())
-            && !filmcraft_media::cancel::cancelled()
         {
             let mut states = audio_states().lock().unwrap_or_else(|e| e.into_inner());
-            states.retain(|(k, _)| k != &key && k.source.0.strong_count() > 0);
+            states.retain(|(k, old)| k.source.0.strong_count() > 0 && (k != &key || (remember && old.next_out.abs_diff(chain.next_out) > ECHO_WINDOW as u64)));
             if states.len() >= MAX_AUDIO_STATES {
                 states.pop_front();
             }

@@ -1106,3 +1106,64 @@ fn audio_chain_bounds_cold_history_and_reuses_only_matching_forward_state() {
     pull(&item, start + rate);
     assert_eq!(count.get(), (63 * rate) as usize + 100);
 }
+
+#[test]
+fn audio_chain_reuses_long_echo_windows_and_only_decodes_the_unseen_tail() {
+    use crate::audio_fx::process_for_source;
+    use std::cell::Cell;
+
+    let mut rig = Rig::new(&[noise]);
+    let replacement = Rig::new(&[dc]);
+    let mut item = rig.track(0).items[0].clone();
+    item.start = Tick(0);
+    item.duration = Tick(100 * TICKS_PER_SECOND);
+    item.effects.push(filmcraft_project::EffectInstance::new_audio_chain(
+        r#"{"version":1,"stages":[{"LowPass":{"hz":1300}},{"Echo":{"delay_ms":897,"feedback":-0.92,"mix":0.77}}]}"#.into(),
+    ));
+    let source = rig.map.0.get(&item.item).unwrap();
+    let other = replacement.map.0.values().next().unwrap();
+    let decoded = Cell::new(0);
+    let read = |at: i64, frames: usize| {
+        decoded.set(decoded.get() + frames);
+        (0..2).map(|ch| (0..frames).map(|i| noise(at + i as i64, ch)).collect()).collect()
+    };
+    let end = 75 * 8000 + 719;
+    let reference = crate::audio_fx::process(&item, 0, end + 4000, 8000, &read);
+    decoded.set(0);
+    let check = |start: usize, frames, expected_reads, reader: &filmcraft_media::SharedSource| {
+        let actual = process_for_source(&item, start as i64, frames, 8000, &read, Some(reader), &|| true);
+        assert_eq!(decoded.replace(0), expected_reads);
+        assert_eq!(actual.len(), 2);
+        for (got, channel) in actual.iter().zip(&reference) {
+            assert_eq!(got, &channel[start..start + frames]);
+        }
+    };
+    check(end - 719, 719, end, source);
+    check(end - 19003, 517, 0, source);
+    check(end - 311, 919, 608, source);
+    check(8303, 100, 8403, source);
+    check(end - 100, 708, 0, source);
+    check(8197, 329, 123, source);
+    check(8197, 329, 8526, other);
+    let failed = |at, n| {
+        let mut block: Vec<Vec<f32>> = read(at, n);
+        for samples in &mut block {
+            samples.fill(0.0);
+        }
+        block
+    };
+    process_for_source(&item, 8526, 97, 8000, &failed, Some(other), &|| false);
+    decoded.set(0);
+    check(8526, 97, 8623, other);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort = |at, n| {
+        if n != 0 {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        read(at, n)
+    };
+    let output = filmcraft_media::cancel::with_cancel(&cancelled, || process_for_source(&item, 8600, 100, 8000, &abort, Some(other), &|| true));
+    assert_eq!(decoded.replace(0), 77);
+    assert!(output.iter().flatten().all(|&x| x == 0.0));
+    check(8600, 100, 8700, other);
+}
