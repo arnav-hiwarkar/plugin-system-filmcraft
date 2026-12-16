@@ -131,6 +131,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
     command_forms::pump(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
+    super::audio_chain::pump(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
     super::grade_plugin::pump(app, ctx);
     super::save_prompts::pump(app, ctx);
     command_forms::colors(app, ctx);

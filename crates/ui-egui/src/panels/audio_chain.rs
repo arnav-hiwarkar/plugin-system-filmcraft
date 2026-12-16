@@ -1,0 +1,236 @@
+use crate::FilmcraftApp;
+use craft::host::{PickRequest, Picked};
+use craft::ui::contract::Bind;
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::patterns::form_dialogs::FormDialog;
+use filmcraft_engine::audio_chain::{Consent, Preview, PreviewTask, Target};
+use serde_json::{Value, json};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+enum Step {
+    Choose,
+    Picking(Receiver<Picked>),
+    Review(Consent),
+    Rendering(PreviewTask<Preview>),
+    Ready(Preview),
+    Stale,
+}
+
+enum Action {
+    Choose,
+    Allow,
+    Stop,
+}
+
+struct AudioDialog {
+    target: Target,
+    step: Step,
+    action: Option<Action>,
+    error: Option<String>,
+}
+
+pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let target = Target::capture(&app.session)?;
+    super::dialogs::host(ctx).with(|host| {
+        if host.get::<AudioDialog>().is_none() {
+            host.open(AudioDialog { target, step: Step::Choose, action: None, error: None });
+        }
+    });
+    Ok(json!({"dialog":"plugin.audioChain"}))
+}
+
+fn waveform(ui: &mut egui::Ui, label: &str, peaks: &[f32], scale: f32) {
+    let peak = peaks.iter().copied().fold(0.0f32, f32::max);
+    ui.label(format!("{label} · {peak:.3}"));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.), egui::Sense::hover());
+    let width = rect.width() / peaks.len().max(1) as f32;
+    let stroke = egui::Stroke::new(width.max(1.), ui.visuals().text_color());
+    for (i, value) in peaks.iter().enumerate() {
+        let x = rect.left() + width * (i as f32 + 0.5);
+        let half = rect.height() * 0.5 * (value / scale);
+        ui.painter().vline(x, rect.center().y - half..=rect.center().y + half, stroke);
+    }
+}
+
+impl AudioDialog {
+    fn ready(&self) -> bool {
+        matches!(self.step, Step::Ready(_)) && self.action.is_none()
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(440.);
+        ui.label(self.target.label());
+        if let Some(error) = &self.error {
+            ui.label(error.as_str());
+        }
+        match &self.step {
+            Step::Stale => return,
+            Step::Picking(_) => {
+                ui.label(tl!("Choose one local JSON file."));
+                return;
+            }
+            Step::Rendering(_) => {
+                ui.label(tl!("Reading the selected clip privately…"));
+                if ui.button(tl!("Stop preview")).clicked() {
+                    self.action = Some(Action::Stop);
+                }
+                return;
+            }
+            Step::Review(consent) => {
+                egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
+                    for stage in consent.stages() {
+                        ui.label(stage);
+                    }
+                });
+                ui.label(tl!("Allow a private waveform preview of the first two seconds of this clip. No audio leaves the editor."));
+                if ui.button(tl!("Allow once and preview")).clicked() {
+                    self.action = Some(Action::Allow);
+                }
+            }
+            Step::Ready(preview) => {
+                let seconds = format!("{:.2}", preview.seconds);
+                ui.label(tlf!("First {seconds} s · linear peaks before clip effects and gain", seconds));
+                let scale = preview.before.iter().chain(&preview.after).copied().fold(1.0f32, f32::max);
+                waveform(ui, tl!("Source"), &preview.before, scale);
+                waveform(ui, tl!("With chain"), &preview.after, scale);
+                ui.label(tl!("Apply replaces any audio chain on this entire clip for playback and export."));
+            }
+            Step::Choose => {
+                ui.label(tl!("Choose a local audio chain. Only built-in processing stages are accepted."));
+            }
+        }
+        if ui.button(tl!("Choose JSON file…")).clicked() {
+            self.action = Some(Action::Choose);
+        }
+    }
+
+    fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
+        if matches!(self.step, Step::Stale) {
+            return Ok(());
+        }
+        if let Err(e) = self.target.check(&app.session) {
+            self.step = Step::Stale;
+            self.action = None;
+            return Err(e);
+        }
+        if let Some(action) = self.action.take() {
+            if app.synthetic_pass {
+                return Err(tl!("Review this chain in the editor window.").into());
+            }
+            self.error = None;
+            ctx.request_repaint();
+            let previous = std::mem::replace(&mut self.step, Step::Choose);
+            match action {
+                Action::Choose => {
+                    let (tx, rx) = channel();
+                    let wake = ctx.clone();
+                    app.pick(PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), &["json"]), move |_, answer| {
+                        let _ = tx.send(answer);
+                        wake.request_repaint();
+                    })?;
+                    self.step = Step::Picking(rx);
+                }
+                Action::Allow => {
+                    if let Step::Review(consent) = previous {
+                        let wake = ctx.clone();
+                        self.step = Step::Rendering(consent.preview(&app.session, move || wake.request_repaint())?);
+                    }
+                }
+                Action::Stop => {}
+            }
+        }
+        match &self.step {
+            Step::Picking(rx) => {
+                let answer = match rx.try_recv() {
+                    Ok(p) => p,
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => Picked::Cancelled,
+                };
+                self.step = Step::Choose;
+                ctx.request_repaint();
+                match answer {
+                    Picked::Paths(paths) if paths.len() == 1 => self.step = Step::Review(self.target.import(&app.session, &paths[0])?),
+                    Picked::Cancelled => {}
+                    Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
+                    _ => return Err(tl!("Choose one local audio chain.").into()),
+                }
+            }
+            Step::Rendering(task) => {
+                if let Some(result) = task.poll() {
+                    self.step = Step::Choose;
+                    ctx.request_repaint();
+                    let preview = result?;
+                    preview.check(&app.session)?;
+                    self.step = Step::Ready(preview);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl StackDialog for AudioDialog {
+    type Result = Preview;
+    fn id(&self) -> DialogId {
+        dialog_id("plugin.audioChain")
+    }
+    fn key(&self) -> Option<&str> {
+        Some("plugin.audioChain")
+    }
+    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<Preview>> {
+        let synthetic = craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass();
+        if synthetic {
+            ui.disable();
+        }
+        let mut ready = self.ready();
+        let can_apply = ready;
+        let result = FormDialog::new(tl!("Audio Chain"), Bind::bound(&mut ready))
+            .alt_resets(false)
+            .ok_label(tl!("Apply"))
+            .ok_enabled(can_apply)
+            .ok_reason(tl!("Preview the selected clip first."))
+            .show(ui, |ui, _, value| {
+                self.body(ui);
+                *value = self.ready();
+                *value
+            });
+        if synthetic {
+            self.action = None;
+            return None;
+        }
+        if result.accepted.is_some()
+            && self.ready()
+            && let Step::Ready(preview) = std::mem::replace(&mut self.step, Step::Choose)
+        {
+            return Some(DialogResult::Ok(preview));
+        }
+        result.closed.map(|_| DialogResult::Cancel)
+    }
+}
+
+pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let host = super::dialogs::host(ctx);
+    if let Some(result) = host.with(|h| h.take::<AudioDialog>()) {
+        if let DialogResult::Ok(preview) = result {
+            app.ui.status = if app.synthetic_pass {
+                tl!("Apply the audio chain in the editor window.").to_owned()
+            } else {
+                match preview.apply(&mut app.session) {
+                    Ok(()) => tl!("Applied Audio Chain. Undo restores the previous sound.").to_owned(),
+                    Err(e) => e,
+                }
+            };
+        }
+        ctx.request_repaint();
+        return;
+    }
+    host.with(|h| {
+        if let Some(dialog) = h.get_mut::<AudioDialog>()
+            && let Err(e) = dialog.update(app, ctx)
+        {
+            dialog.error = Some(e);
+            ctx.request_repaint();
+        }
+    });
+}
