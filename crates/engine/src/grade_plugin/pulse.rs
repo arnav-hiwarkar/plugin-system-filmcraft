@@ -37,6 +37,7 @@ pub struct PulseEdit {
     pub last: i64,
     pub radius: u32,
     pub fade: u32,
+    pub protect: bool,
 }
 
 impl PulseEdit {
@@ -54,14 +55,21 @@ impl PulseEdit {
                 return Err("Preview cancelled.");
             }
             let frame = range.first + index as i64;
-            if !(self.first..=self.last).contains(&frame) {
+            if (self.first..=self.last).contains(&frame) == self.protect {
                 curve.stops[index] = 0.0;
                 continue;
             }
             let (_, shot) = range.shot_at(frame, curve);
             let radius = i64::from(self.radius);
-            let start = frame.saturating_sub(radius).max(self.first).max(*shot.start());
-            let end = frame.saturating_add(radius).min(self.last).min(*shot.end());
+            let (left, right, distance) = if !self.protect {
+                (self.first, self.last, (frame - self.first).min(self.last - frame))
+            } else if frame < self.first {
+                (range.first, self.first - 1, self.first - frame)
+            } else {
+                (self.last + 1, range.last, frame - self.last)
+            };
+            let start = frame.saturating_sub(radius).max(left).max(*shot.start());
+            let end = frame.saturating_add(radius).min(right).min(*shot.end());
             let mut weighted = 0.0;
             let mut total = 0.0;
             for neighbor in start..=end {
@@ -69,7 +77,6 @@ impl PulseEdit {
                 weighted += (input[(neighbor - range.first) as usize] - value) * weight;
                 total += weight;
             }
-            let distance = (frame - self.first).min(self.last - frame);
             let mix = if self.fade == 0 { 1.0 } else { (distance as f32 / self.fade as f32).min(1.0) };
             curve.stops[index] = (value + weighted / total) * mix;
         }
@@ -123,7 +130,7 @@ impl Cache {
         name: &str,
         cancelled: &Cancellation,
     ) -> Result<(Image, Vec<FrameComparison>), String> {
-        self.use_curve(curve);
+        self.use_curve(review.range, curve);
         let sequence = provider.project.sequence(target.sequence).ok_or(STALE)?;
         let rate = sequence.settings.frame_rate;
         let scale = (THUMBNAIL_SIDE / sequence.settings.width.max(sequence.settings.height).max(1) as f32).min(1.0);
@@ -186,18 +193,21 @@ impl Cache {
         Ok((image, comparison))
     }
 
-    fn use_curve(&mut self, curve: &Arc<Curve>) {
-        if self.rendered_curve.as_ref().is_some_and(|previous| {
-            Arc::ptr_eq(previous, curve)
-                || previous.tracks().count() == curve.tracks().count()
-                    && previous.tracks().zip(curve.tracks()).all(|((left_channel, left), (right_channel, right))| {
-                        left_channel == right_channel && left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.to_bits() == b.to_bits())
-                    })
-        }) {
+    fn use_curve(&mut self, range: PulseRange, curve: &Arc<Curve>) {
+        if self.rendered_curve.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, curve)) {
             return;
         }
-        self.proposed.clear();
-        self.larger.clear();
+        let unchanged = |(frame, _): &(i64, Image)| {
+            let index = (*frame - range.first) as usize;
+            self.rendered_curve.as_ref().is_some_and(|previous| {
+                previous.tracks().count() == curve.tracks().count()
+                    && previous.tracks().zip(curve.tracks()).all(|((left_channel, left), (right_channel, right))| {
+                        left_channel == right_channel && left.get(index).zip(right.get(index)).is_some_and(|(a, b)| a.to_bits() == b.to_bits())
+                    })
+            })
+        };
+        self.proposed.retain(unchanged);
+        self.larger.retain(unchanged);
         self.rendered_curve = Some(curve.clone());
     }
 
@@ -426,11 +436,40 @@ mod tests {
         curve.stops = vec![1., 0., 1., 0., -1., -1., -1., 1.];
         curve.boundaries = vec![4];
         let range = PulseRange { first: 10, last: 17, playhead: 11 };
-        let edit = PulseEdit { first: 11, last: 16, radius: 1, fade: 1 };
+        let edit = PulseEdit { first: 11, last: 16, radius: 1, fade: 1, protect: false };
         assert!(PulseEdit { last: 18, ..edit }.validate(range).is_err());
         assert!(edit.shape(range, &mut curve, &|| true).is_err());
         edit.shape(range, &mut curve, &|| false).unwrap();
         assert_eq!(curve.stops, [0., 0., 0.5, 1. / 3., -1., -1., 0., 0.]);
+        curve.stops = vec![1., 1., -1., -1., 1., 1., -1., -1.];
+        let protected = PulseEdit { first: 12, last: 15, radius: 4, fade: 2, protect: true };
+        protected.shape(range, &mut curve, &|| false).unwrap();
+        assert_eq!(curve.stops, [1., 0.5, 0., 0., 0., 0., -0.5, -1.]);
+    }
+
+    #[test]
+    fn pulse_review_reuses_only_frames_with_identical_grade_values() {
+        use super::{Cache, Image, PulseRange, Reading};
+        let meter = Reading::measure(32, 32, &vec![0.5; 32 * 32 * 4]).unwrap();
+        let pulse = craft_plugin_lab::pulse::Pulse { radius: 2, max_stops: 1.0, cut: 0.65, strength: 1.0 };
+        let range = PulseRange { first: 17, last: 19, playhead: 18 };
+        let mut cache = Cache::default();
+        cache.use_curve(range, &Arc::new(pulse.correct(&[meter; 3], None).unwrap()));
+        let image = Image { size: [1, 1], rgba: Arc::from([0; 4]) };
+        for small in [true, false] {
+            for frame in 17..=19 {
+                cache.proposed(frame, small, || Ok(image.clone())).unwrap();
+            }
+        }
+        let mut changed = pulse.correct(&[meter; 3], None).unwrap();
+        changed.stops[1] += 0.5;
+        cache.use_curve(range, &Arc::new(changed));
+        for small in [true, false] {
+            let miss = || Err("needs rendering".to_owned());
+            assert!(cache.proposed(17, small, miss).is_ok());
+            assert!(cache.proposed(18, small, miss).is_err());
+            assert!(cache.proposed(19, small, miss).is_ok());
+        }
     }
 
     #[test]
@@ -458,6 +497,16 @@ mod tests {
         access.neighbors = true;
         let mut enabled = consent.enable(&s, access).unwrap();
         let range = enabled.pulse_range().unwrap();
+        let (done, ready) = mpsc::channel();
+        let interrupted = enabled
+            .preview(&s, &[], 1.0, PreviewView::Pulse { frame: range.first }, move || {
+                let _ = done.send(());
+            })
+            .unwrap();
+        drop(interrupted);
+        ready.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        enabled.check(&s).unwrap();
+        assert!(Arc::ptr_eq(&before, &s.project));
         let mut request = |frame, accept| {
             let (done, ready) = mpsc::channel();
             let task = enabled
@@ -546,7 +595,7 @@ mod tests {
                 let controls = enabled.package().defaults();
                 if spike_filter && movie == &dip {
                     let range = enabled.pulse_range().unwrap();
-                    let edit = super::PulseEdit { first: range.first, last: range.first, radius: 3, fade: 1 };
+                    let edit = super::PulseEdit { first: range.first, last: range.first, radius: 3, fade: 1, protect: false };
                     let view = PreviewView::ExposureRange { frame: range.first, edit };
                     let (done, ready) = mpsc::channel();
                     let job = enabled
@@ -559,6 +608,19 @@ mod tests {
                     enabled.accept_preview(&s, &mut masked).unwrap();
                     assert!(masked.comparison.is_empty());
                     assert!(masked.curve().unwrap().stops.iter().all(|&ev| ev == 0.0));
+                    let protected = PreviewView::ExposureRange { frame: range.first, edit: super::PulseEdit { protect: true, ..edit } };
+                    let (done, ready) = mpsc::channel();
+                    let job = enabled
+                        .preview(&s, &controls, 1., protected, move || {
+                            let _ = done.send(());
+                        })
+                        .unwrap();
+                    ready.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                    let mut restored = job.poll().unwrap().unwrap();
+                    enabled.accept_preview(&s, &mut restored).unwrap();
+                    assert_eq!(restored.curve().unwrap().stops[0], 0.0);
+                    assert!(restored.curve().unwrap().stops[1..].iter().any(|ev| ev.abs() > 0.0001));
+                    assert!(Arc::ptr_eq(&masked.rgba, &restored.rgba));
                     assert!(Arc::ptr_eq(&s.project, &before));
                 }
                 let (tx, rx) = mpsc::channel();

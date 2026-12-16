@@ -193,6 +193,15 @@ impl GradeDialog {
                 } else {
                     ui.label(if enabled.is_optics() { tl!("Rendering the private clip frame…") } else { tl!("Rendering the private program frame…") });
                 }
+                if ui.button(tl!("Stop preview and keep settings")).clicked() {
+                    self.task = None;
+                    self.action = None;
+                    self.discard_preview = false;
+                    self.preview = None;
+                    self.error = Some(tl!("Preview stopped. Preview again before applying.").to_owned());
+                    ui.ctx().request_repaint();
+                    return;
+                }
             }
             if self.task.is_none() || enabled.is_optics() {
                 let mut dirty = if let Some(range) = enabled.optical_range() {
@@ -253,13 +262,16 @@ impl GradeDialog {
                 if let Some(preview) = &self.preview
                     && let Some(range) = enabled.pulse_range()
                 {
-                    strip::show(ui, preview, &mut self.channel, range, &mut self.review_frame, enabled.package().required.neighbors);
+                    if strip::show(ui, preview, &mut self.channel, range, &mut self.review_frame, enabled.package().required.neighbors) {
+                        self.action = Some(Action::Preview);
+                    }
                     if !preview.has_changes() {
                         ui.label(tl!("No grading change. Adjust the controls or cancel."));
                     }
                 }
                 if let (Some(range), Some(edit)) = (enabled.pulse_range(), &mut self.exposure) {
-                    strip::edit_range(ui, range, self.review_frame, edit);
+                    let shot = self.preview.as_ref().and_then(Preview::curve).map(|curve| range.shot_at(self.review_frame, curve).1);
+                    strip::edit_range(ui, range, self.review_frame, edit, shot);
                     if self.exposure != self.reviewed {
                         ui.label(tl!("Exposure range changed. Preview again to update the graph and enable Apply."));
                     }
@@ -311,6 +323,9 @@ impl GradeDialog {
                     self.action = Some(Action::Bundled);
                 }
             });
+            ui.label(tl!(
+                "Use Pulse to correct flicker or protect a flash in 3–360 frames. For microphone levels and Volume keys, open Clip → Multi-Camera → Dialogue…"
+            ));
             if let Some(consent) = &self.consent {
                 let package = consent.package();
                 let status = &package.status;
@@ -429,12 +444,13 @@ impl GradeDialog {
                 self.strength_keys.clear();
                 self.review_frame =
                     enabled.optical_range().map(|range| range.playhead).or_else(|| enabled.pulse_range().map(|range| range.playhead)).unwrap_or(0);
-                self.exposure = enabled.pulse_range().map(|range| PulseEdit { first: range.first, last: range.last, radius: 0, fade: 0 });
+                self.exposure = enabled.pulse_range().map(|range| PulseEdit { first: range.first, last: range.last, radius: 0, fade: 0, protect: false });
                 self.reviewed = None;
                 self.enabled = Some(enabled);
                 self.action = Some(Action::Preview);
             }
             Action::Preview => {
+                self.preview = None;
                 let enabled = self.enabled.as_mut().ok_or("Enable this package first.")?;
                 let view = if enabled.is_optics() {
                     PreviewView::Optics { frame: self.review_frame, keys: self.strength_keys.clone(), compare_gpu: self.compare_optics }

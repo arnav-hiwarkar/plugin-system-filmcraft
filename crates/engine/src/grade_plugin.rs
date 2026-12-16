@@ -420,7 +420,7 @@ impl Enabled {
         let mut pulse_controls = pulse_control_key(&settings, values);
         if let Some(edit) = edit {
             let range = self.pulse_range().ok_or(STALE)?;
-            pulse_controls.extend([(edit.first - range.first) as u32, (edit.last - range.first) as u32, edit.radius, edit.fade]);
+            pulse_controls.extend([(edit.first - range.first) as u32, (edit.last - range.first) as u32, edit.radius, edit.fade, u32::from(edit.protect)]);
         }
         let grade_controls = if matches!(self.recipe, ClipRecipe::Grade) {
             std::iter::once(strength.to_bits()).chain(values.iter().map(|v| v.to_bits())).collect()

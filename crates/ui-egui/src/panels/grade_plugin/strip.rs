@@ -1,8 +1,8 @@
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use filmcraft_engine::grade_plugin::{Channel, Preview, PulseRange};
 
-pub(super) fn show(ui: &mut egui::Ui, preview: &Preview, selected: &mut Channel, range: PulseRange, frame: &mut i64, neighbors: bool) {
-    let Some(curve) = preview.curve() else { return };
+pub(super) fn show(ui: &mut egui::Ui, preview: &Preview, selected: &mut Channel, range: PulseRange, frame: &mut i64, neighbors: bool) -> bool {
+    let Some(curve) = preview.curve() else { return false };
     if curve.tracks().nth(1).is_some() {
         ui.horizontal_wrapped(|ui| {
             for (channel, _) in curve.tracks() {
@@ -10,8 +10,8 @@ pub(super) fn show(ui: &mut egui::Ui, preview: &Preview, selected: &mut Channel,
             }
         });
     }
-    let Some((channel, values)) = curve.tracks().find(|(channel, _)| *channel == *selected) else { return };
-    let Some(&first) = values.first() else { return };
+    let Some((channel, values)) = curve.tracks().find(|(channel, _)| *channel == *selected) else { return false };
+    let Some(&first) = values.first() else { return false };
     let label = crate::i18n::t(channel.label());
     let unit = match channel {
         Channel::Exposure => " EV",
@@ -106,6 +106,25 @@ pub(super) fn show(ui: &mut egui::Ui, preview: &Preview, selected: &mut Channel,
             }
         });
     }
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(shot_start > range.first, egui::Button::new(tl!("Preview previous shot"))).clicked() {
+            *frame = *range.shot_at(shot_start - 1, curve).1.start();
+            return true;
+        }
+        if ui.add_enabled(shot_last < range.last, egui::Button::new(tl!("Preview next shot"))).clicked() {
+            *frame = shot_last + 1;
+            return true;
+        }
+        let peak = (shot_first..shot_end).max_by(|&i, &j| (values[i] - neutral).abs().total_cmp(&(values[j] - neutral).abs()));
+        if let Some(i) = peak.filter(|&i| (values[i] - neutral).abs() >= 0.0001)
+            && ui.button(tlf!("Preview largest {label} change in shot", label)).clicked()
+        {
+            *frame = range.first + i as i64;
+            return true;
+        }
+        false
+    })
+    .inner
 }
 
 fn frame_value(frame: i64, channel: &str, value: f32, unit: &str, input: Option<f32>) -> String {
@@ -113,10 +132,30 @@ fn frame_value(frame: i64, channel: &str, value: f32, unit: &str, input: Option<
     if let Some(ev) = input { tlf!("{output} · measured {ev} EV", output, ev = format!("{ev:.2}")) } else { output }
 }
 
-pub(super) fn edit_range(ui: &mut egui::Ui, range: PulseRange, frame: i64, edit: &mut filmcraft_engine::grade_plugin::PulseEdit) {
+pub(super) fn edit_range(
+    ui: &mut egui::Ui,
+    range: PulseRange,
+    frame: i64,
+    edit: &mut filmcraft_engine::grade_plugin::PulseEdit,
+    shot: Option<std::ops::RangeInclusive<i64>>,
+) {
     ui.collapsing(tl!("Exposure range and smoothing"), |ui| {
-        ui.label(tl!("Exposure is neutral outside this range. Other grading tracks keep their full length."));
+        ui.checkbox(&mut edit.protect, tl!("Protect marked frames from exposure correction"));
+        ui.label(if edit.protect {
+            tl!("Exposure is neutral inside this range. Fades extend outwards. Other grading tracks keep their full length.")
+        } else {
+            tl!("Exposure is neutral outside this range. Other grading tracks keep their full length.")
+        });
         ui.horizontal_wrapped(|ui| {
+            if let Some(shot) = shot
+                && ui.button(tl!("Mark current shot")).clicked()
+            {
+                (edit.first, edit.last) = shot.into_inner();
+            }
+            if ui.button(tl!("Mark single frame")).clicked() {
+                edit.first = frame;
+                edit.last = frame;
+            }
             if ui.button(tl!("Start here")).clicked() {
                 edit.first = frame;
                 edit.last = edit.last.max(frame);
@@ -130,6 +169,7 @@ pub(super) fn edit_range(ui: &mut egui::Ui, range: PulseRange, frame: i64, edit:
                 edit.last = range.last;
                 edit.fade = 0;
                 edit.radius = 0;
+                edit.protect = false;
             }
         });
         ui.add(egui::Slider::new(&mut edit.first, range.first..=edit.last).text(tl!("First frame")));
