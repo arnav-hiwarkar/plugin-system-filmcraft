@@ -579,6 +579,10 @@ impl Exporter {
 
     /// Render, encode and mux the next batch (or finish the file).
     pub fn step(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
+        filmcraft_media::cancel::with_cancel(&progress.cancel, || self.step_inner(sources, progress))
+    }
+
+    fn step_inner(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
         if progress.cancel.load(Ordering::Relaxed) {
             self.ahead = None;
             return Err(ExportError::Cancelled);
@@ -619,6 +623,9 @@ impl Exporter {
         }
         let finishing = web_time::Instant::now();
         let mixed = self.audio.as_mut().and_then(|a| a.rest(sources));
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
         if filmcraft_media::pending::take() {
             return Ok(Step::Pending);
         }
@@ -768,6 +775,9 @@ impl Exporter {
             for &g in &cuts {
                 let until = self.sample_at_frame(g, sr);
                 mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
+            }
+            if filmcraft_media::cancel::cancelled() {
+                return Err(ExportError::Cancelled);
             }
             note_stage(Stage::Audio, t.elapsed());
         }

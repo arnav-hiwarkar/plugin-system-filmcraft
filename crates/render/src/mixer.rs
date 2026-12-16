@@ -904,7 +904,8 @@ pub fn mix_graph(project: &Project, seq: &Sequence, start: i64, frames: usize, s
                 .ok()
         });
         if let Some(pool) = pool {
-            return pool.install(|| mix_graph_at(project, seq, start, frames, sources, live, 0));
+            let context = filmcraft_media::cancel::Context::current();
+            return pool.install(|| context.run(|| mix_graph_at(project, seq, start, frames, sources, live, 0)));
         }
     }
     mix_graph_at(project, seq, start, frames, sources, live, 0)
@@ -962,6 +963,7 @@ pub(crate) fn mix_graph_at(
     // tracks: independent, in parallel
     let ntr = plan.strips.iter().take_while(|s| s.kind == Kind::Track).count();
     let (track_states, rest) = st.strips.split_at_mut(ntr);
+    let context = filmcraft_media::cancel::Context::current();
     let track_outs: Vec<Option<StripOut>> = track_states
         .par_iter_mut()
         .enumerate()
@@ -976,7 +978,10 @@ pub(crate) fn mix_graph_at(
                 return None;
             }
             let input = if has_clips {
-                let mut v = track_input_at(project, &s.track, crate::audio::Window { start: x0, frames: total, sr }, sources, &ovs, depth).channels;
+                let mut v = context
+                    .clone()
+                    .run(|| track_input_at(project, &s.track, crate::audio::Window { start: x0, frames: total, sr }, sources, &ovs, depth))
+                    .channels;
                 v.resize(s.width, vec![0.0; total]);
                 v
             } else {
@@ -1017,6 +1022,9 @@ pub(crate) fn mix_graph_at(
         if let Some(fin) = deliver(o, si, &mut bus, &mut meters) {
             out = fin;
         }
+    }
+    if filmcraft_media::cancel::cancelled() {
+        return AudioBuffer::silence(sr, out.len(), frames);
     }
     st.next_out = start + frames as i64;
     {

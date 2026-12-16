@@ -120,9 +120,10 @@ fn background_pool(threads: usize) -> Option<rayon::ThreadPool> {
 /// Run an export (blocking; call from a worker thread). With `settings.max_threads` set it runs on
 /// a pool of that many threads, so its rendering and software encoding use at most that many cores.
 pub fn export(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, sources: &dyn SourceProvider, progress: &Progress) -> Result<Report> {
+    let run = || filmcraft_media::cancel::with_cancel(&progress.cancel, || export_here(project, seq, settings, sources, progress));
     match capped_pool(settings.max_threads) {
-        Some(pool) => pool.install(|| export_here(project, seq, settings, sources, progress)),
-        None => export_here(project, seq, settings, sources, progress),
+        Some(pool) => pool.install(run),
+        None => run(),
     }
 }
 
