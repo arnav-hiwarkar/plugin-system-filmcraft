@@ -693,7 +693,7 @@ impl FormOwner for Owner {
         };
         self.task = None;
         let result = outcome.and_then(|preview| {
-            preview.check(&app.session).map_err(|e| e.to_string())?;
+            preview.check_media(&app.session).map_err(|e| e.to_string())?;
             Ok(preview)
         });
         let (stage, note) = match result {

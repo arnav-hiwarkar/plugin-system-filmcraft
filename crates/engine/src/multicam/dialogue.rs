@@ -110,7 +110,7 @@ pub struct Preview {
     rate: FrameRate,
     tracks: Arc<dialogue::Tracks>,
     regions: Option<RegionReview>,
-    audio: Option<GrantedAudio>,
+    audio: GrantedAudio,
     ducking: Option<DuckingReview>,
     ducking_levels: Option<ducking::Levels>,
     automation: Option<dialogue::Automation>,
@@ -204,7 +204,7 @@ impl Consent {
             }
             _ => RegionTuning::default(),
         };
-        let audio = audio.map(|target| GrantedAudio::capture(s, target, input.microphones)).transpose()?;
+        let audio = GrantedAudio::capture(s, audio, input.microphones)?;
         Ok(Analysis {
             audio,
             region_defaults,
@@ -362,7 +362,7 @@ fn input(s: &Session) -> Result<Input<'_>> {
 }
 
 pub struct Analysis {
-    audio: Option<GrantedAudio>,
+    audio: GrantedAudio,
     field: Option<Field>,
     grant: Grant<Target>,
     controls: Vec<Control>,
@@ -487,13 +487,14 @@ impl Analysis {
             return Err(refuse("Media is offline or changed. Relink and analyze again."));
         }
         let rate = q.settings.frame_rate;
-        let (shots, automation, votes) = propose(&tracks, &target, rate, &tuning, field.as_ref(), audio.is_some(), &cancel)?;
+        let (shots, automation, votes) = propose(&tracks, &target, rate, &tuning, field.as_ref(), audio.target.is_some(), &cancel)?;
         if stop() {
             return Err(refuse("Analysis cancelled."));
         }
         if provider.pool.last_change() != target.media_revision {
             return Err(stale());
         }
+        audio.check_files(&*provider.services)?;
         Ok(Preview {
             grant: Some(grant),
             target,
@@ -639,14 +640,14 @@ impl Preview {
 
     fn prepare_retune(&mut self, s: &Session, next: Tuning) -> Result<Retune> {
         self.retune_request = None;
-        self.check(s)?;
+        self.check_media(s)?;
         let grant = self.grant.as_ref().ok_or_else(stale)?;
         let unchanged = self.tuning.custom.iter().map(|v| v.to_bits()).eq(next.custom.iter().map(|v| v.to_bits()));
         let input = if unchanged {
             RetuneInput::Votes(self.votes.clone())
         } else {
             let field = grant.field_with(&s.plugin_review, &self.target, &next.custom).map_err(|e| refuse(&e))?;
-            RetuneInput::Package { tracks: self.tracks.clone(), field, capture_volume: self.audio.is_some() }
+            RetuneInput::Package { tracks: self.tracks.clone(), field, capture_volume: self.audio.target.is_some() }
         };
         let request = Arc::new(());
         self.retune_request = Some(request.clone());
@@ -654,7 +655,7 @@ impl Preview {
     }
 
     pub fn accept_retune(&mut self, s: &Session, result: Retuned) -> Result<()> {
-        self.check(s)?;
+        self.check_media(s)?;
         if !self.retune_request.as_ref().is_some_and(|request| Arc::ptr_eq(request, &result.request)) {
             return Err(refuse("Recalculate with the current detection settings."));
         }
@@ -695,8 +696,18 @@ impl Preview {
         Ok(())
     }
 
-    pub fn apply(&mut self, s: &mut Session, angles: &[u32]) -> Result<usize> {
+    /// Check at adoption, retuning and edits. Repainting uses the inexpensive grant check.
+    pub fn check_media(&self, s: &Session) -> Result<()> {
         self.check(s)?;
+        self.audio.check_files(&*s.services).inspect_err(|_| {
+            if let Some(grant) = &self.grant {
+                grant.cancel();
+            }
+        })
+    }
+
+    pub fn apply(&mut self, s: &mut Session, angles: &[u32]) -> Result<usize> {
+        self.check_media(s)?;
         let input = input(s)?;
         let target = input.target;
         if target != self.target {
@@ -729,6 +740,7 @@ impl Preview {
         let grant = self.grant.take().ok_or_else(|| refuse("This review has ended. Reopen Dialogue to start again."))?;
         grant.finish(&s.plugin_review, &target).map_err(|e| refuse(&e))?;
         let media = s.media.clone();
+        let services = s.services.clone();
         let count = s.edit_sequence("Dialogue", |seq, ctx, _| {
             let video = seq.track_mut(track).ok_or_else(|| refuse("Video track unavailable."))?;
             let index = video.items.iter().position(|item| item.id == clip).ok_or_else(stale)?;
@@ -754,6 +766,7 @@ impl Preview {
             if media.last_change() != target.media_revision {
                 return Err(stale());
             }
+            self.audio.check_files(&*services)?;
             Ok(changes.len())
         })?;
         s.sync_persistence();

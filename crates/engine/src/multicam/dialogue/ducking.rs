@@ -77,25 +77,28 @@ impl AudioTarget {
 }
 
 pub(super) struct GrantedAudio {
-    target: AudioTarget,
+    pub(super) target: Option<AudioTarget>,
     files: Vec<(String, FileStamp)>,
 }
 
 impl GrantedAudio {
-    pub(super) fn capture(s: &Session, target: AudioTarget, microphones: [&TrackItem; 2]) -> Result<Self> {
+    pub(super) fn capture(s: &Session, target: Option<AudioTarget>, microphones: [&TrackItem; 2]) -> Result<Self> {
         let mut files = Vec::new();
-        for id in [microphones[0].item, microphones[1].item, target.source] {
+        for id in microphones.map(|mic| mic.item).into_iter().chain(target.as_ref().map(|t| t.source)) {
             let media = s.project.item(id).and_then(|item| item.as_media()).ok_or_else(stale)?;
             if let MediaRef::File { path } = &media.media {
                 let file = s.media.follow(path).map_err(|_| stale())?;
-                let stamp = s.services.file_stamp(&file).map_err(|_| stale())?.ok_or_else(|| refuse("Cannot verify the files for Volume editing."))?;
+                if files.iter().any(|(other, _)| other == &file) {
+                    continue;
+                }
+                let stamp = s.services.file_stamp(&file).map_err(|_| stale())?.ok_or_else(|| refuse("Cannot verify the files for Dialogue."))?;
                 files.push((file, stamp));
             }
         }
         Ok(Self { target, files })
     }
 
-    fn check_files(&self, services: &dyn Services) -> Result<()> {
+    pub(super) fn check_files(&self, services: &dyn Services) -> Result<()> {
         for (file, stamp) in &self.files {
             if services.file_stamp(file).map_err(|_| stale())? != Some(*stamp) {
                 return Err(stale());
@@ -134,7 +137,7 @@ impl DuckingReview {
 
 impl Preview {
     pub fn ducking_scope(&self) -> Option<(&str, (Tick, Tick))> {
-        self.audio.as_ref().map(|audio| (audio.target.label(), audio.target.range()))
+        self.audio.target.as_ref().map(|audio| (audio.label(), audio.range()))
     }
 
     pub fn package_ducking(&self) -> bool {
@@ -156,17 +159,12 @@ impl Preview {
     }
 
     fn checked_audio(&self, s: &Session) -> Result<&AudioTarget> {
-        self.check(s)?;
-        let audio = self.audio.as_ref().ok_or_else(|| refuse("Allow Volume keyframes on a selected audio clip before enabling Dialogue."))?;
-        audio.check_files(&*s.services).inspect_err(|_| {
-            if let Some(grant) = &self.grant {
-                grant.cancel();
-            }
-        })?;
-        if AudioTarget::capture(s, &self.target).as_ref() != Some(&audio.target) {
+        self.check_media(s)?;
+        let audio = self.audio.target.as_ref().ok_or_else(|| refuse("Allow Volume keyframes on a selected audio clip before enabling Dialogue."))?;
+        if AudioTarget::capture(s, &self.target).as_ref() != Some(audio) {
             return Err(stale());
         }
-        Ok(&audio.target)
+        Ok(audio)
     }
 
     pub fn review_ducking(&mut self, s: &Session, tuning: DuckingTuning) -> Result<()> {
@@ -313,7 +311,7 @@ impl Preview {
         grant.finish(&s.plugin_review, &self.target).map_err(|e| refuse(&e))?;
         let media = s.media.clone();
         let services = s.services.clone();
-        let authorized = self.audio.as_ref().ok_or_else(stale)?;
+        let authorized = &self.audio;
         let count = s.edit_sequence("Apply Dialogue Ducking", |sequence, _, _| {
             if media.last_change() != self.target.media_revision {
                 return Err(stale());

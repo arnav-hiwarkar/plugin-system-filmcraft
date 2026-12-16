@@ -686,6 +686,17 @@ fn dialogue_review_rejects_a_replaced_destination_before_volume_edit() {
     let mut consent = dialogue::offer(&s, &target).unwrap();
     consent.toggle_microphone(0);
     consent.toggle_microphone(1);
+    // Reading the microphones also binds their files when no Volume write is allowed.
+    let camera = consent.enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
+    let source = dir.path().join("previous-microphone.mov");
+    std::fs::rename(&files[0], &source).unwrap();
+    std::fs::write(&files[0], b"changed microphone").unwrap();
+    assert!(camera.check_media(&s).is_err());
+    std::fs::rename(&source, &files[0]).unwrap();
+    assert!(camera.check(&s).is_err(), "restoring a file cannot revive stale consent");
+    let mut consent = dialogue::offer(&s, &target).unwrap();
+    consent.toggle_microphone(0);
+    consent.toggle_microphone(1);
     consent.toggle_ducking();
     let mut preview = consent.enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
     let tuning = DuckingTuning { floor_db: -85.0, reduction_db: 8.0 };

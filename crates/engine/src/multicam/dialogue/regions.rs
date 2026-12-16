@@ -61,7 +61,7 @@ impl Preview {
 
     pub fn review_regions(&mut self, s: &Session, tuning: RegionTuning) -> Result<()> {
         self.regions = None;
-        self.check(s)?;
+        self.check_media(s)?;
         let cancel = self.grant.as_ref().ok_or_else(stale)?.cancellation();
         let regions = self.tracks.regions(tuning.floor_db, tuning.overlap_db, tuning.min_windows, || cancel.is_cancelled()).map_err(refuse)?;
         let samples = self.target.measured_samples();
@@ -89,13 +89,13 @@ impl Preview {
                 peak_db: region.peak_db,
             });
         }
-        self.check(s)?;
+        self.check_media(s)?;
         self.regions = Some(RegionReview { tuning, rows, selected: BTreeSet::new() });
         Ok(())
     }
 
     pub fn toggle_region(&mut self, s: &Session, tuning: RegionTuning, index: usize) -> Result<usize> {
-        self.check(s)?;
+        self.check_media(s)?;
         let review = self
             .regions
             .as_mut()
@@ -108,7 +108,7 @@ impl Preview {
     }
 
     pub fn apply_region_markers(&mut self, s: &mut Session, tuning: RegionTuning) -> Result<usize> {
-        self.check(s)?;
+        self.check_media(s)?;
         let review = self
             .regions
             .as_ref()
@@ -138,6 +138,7 @@ impl Preview {
         let grant = self.grant.take().ok_or_else(stale)?;
         grant.finish(&s.plugin_review, target).map_err(|e| refuse(&e))?;
         let media = s.media.clone();
+        let services = s.services.clone();
         let count = s.edit_sequence("Add Dialogue Region Markers", |seq, ctx, _| {
             if media.last_change() != target.media_revision {
                 return Err(stale());
@@ -159,6 +160,7 @@ impl Preview {
             if media.last_change() != target.media_revision {
                 return Err(stale());
             }
+            self.audio.check_files(&*services)?;
             Ok(count)
         })?;
         s.sync_persistence();
