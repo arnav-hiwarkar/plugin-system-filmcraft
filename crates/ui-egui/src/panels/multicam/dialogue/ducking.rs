@@ -5,6 +5,8 @@ use filmcraft_time::Tick;
 use super::{Owner, PAGE, Review, Stage, ready_note};
 use crate::FilmcraftApp;
 
+const SHIFT: &str = "ducking.shift";
+const GAIN: &str = "ducking.gain";
 const FLOOR: &str = "ducking.floor";
 const REDUCTION: &str = "ducking.reduction";
 pub(super) const TUNING_FIELDS: [&str; 2] = [FLOOR, REDUCTION];
@@ -55,6 +57,12 @@ pub(super) fn show(rows: &mut Vec<Param>, preview: &Preview, fields: &DialogFiel
     rows.push(Param::read_only_text("ducking.preview", "", "").hide_caption().action("ducking.preview", tl!("Preview Volume keyframes")));
     rows.push(Param::read_only_text("ducking.back", "", "").hide_caption().action("ducking.back", tl!("Back to Camera Shots")));
     let Some(review) = preview.ducking_review().filter(|review| Some(review.tuning) == tuning(fields)) else { return false };
+    rows.push(Param::content_line(
+        "ducking.adjust",
+        tl!("Set a relative change, then choose Adjust beside an interior key. 480 samples = 10 ms. Preview again to reset edits."),
+    ));
+    rows.push(Param::new(SHIFT, tl!("Shift (samples)"), ParamKind::number(Some(-48000.0), Some(48000.0), 0.0, 1.0, 0)).not_remembered());
+    rows.push(Param::new(GAIN, tl!("Level change (dB)"), ParamKind::number(Some(-24.0), Some(24.0), 0.0, 0.1, 1)).not_remembered());
     let keys = review.keys();
     let total = keys.len();
     let pages = total.div_ceil(PAGE);
@@ -68,7 +76,14 @@ pub(super) fn show(rows: &mut Vec<Param>, preview: &Preview, fields: &DialogFiel
         rows.push(Param::read_only_text("ducking.next", "", "").hide_caption().action("ducking.next", tl!("Next page")));
     }
     for (index, key) in keys.iter().enumerate().skip(page * PAGE).take(PAGE) {
-        rows.push(Param::read_only_text(format!("ducking.key.{index}"), time(key.time), format!("{:.1} dB", key.level_db)));
+        let sample = (key.time - start).to_units_floor(48000);
+        let value = tlf!("{db} dB · sample {sample}", db = format!("{:.2}", key.level_db), sample);
+        let row = Param::read_only_text(format!("ducking.key.{index}"), time(key.time), value);
+        rows.push(if index > 0 && index + 1 < total {
+            row.action(format!("ducking.adjust.{index}"), tlf!("Adjust key {number}", number = index + 1))
+        } else {
+            row
+        });
     }
     true
 }
@@ -80,6 +95,8 @@ impl Owner {
         preview.check(&app.session).map_err(|e| e.to_string())?;
         match (action, *review) {
             ("ducking", Review::Shots) if preview.ducking_scope().is_some() => {
+                form.set_field(SHIFT, FieldValue::Number(0.0));
+                form.set_field(GAIN, FieldValue::Number(0.0));
                 form.set_field(FLOOR, FieldValue::Number(-45.0));
                 form.set_field(REDUCTION, FieldValue::Number(12.0));
                 *review = Review::Ducking { page: 0 };
@@ -95,6 +112,19 @@ impl Owner {
                 *review = Review::Ducking { page: 0 };
                 preview.review_ducking(&app.session, tuning).map_err(|e| e.to_string())?;
                 Ok(tl!("Review the timeline times and levels. Applying these Volume keyframes takes one undo step.").into())
+            }
+            (action, Review::Ducking { page }) if action.starts_with("ducking.adjust.") => {
+                let index = action
+                    .strip_prefix("ducking.adjust.")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|i| *i / PAGE == page)
+                    .ok_or_else(|| tl!("Choose a key on this page.").to_owned())?;
+                let fields = form.fields();
+                let current = tuning(fields).ok_or_else(|| tl!("Check the ducking settings.").to_owned())?;
+                let shift = fields.number(SHIFT).filter(|v| v.fract() == 0.0).ok_or_else(|| tl!("Enter a whole number of samples.").to_owned())?;
+                let gain = fields.number(GAIN).ok_or_else(|| tl!("Enter a level change.").to_owned())?;
+                preview.adjust_ducking_key(&app.session, current, index, shift as i64, gain).map_err(|e| e.to_string())?;
+                Ok(tlf!("Adjusted key {number}. Review the new sample position and level before applying.", number = index + 1))
             }
             ("ducking.previous" | "ducking.next", Review::Ducking { page }) => {
                 let last = preview.ducking_review().map_or(0, |proposal| proposal.keys().len().div_ceil(PAGE).saturating_sub(1));

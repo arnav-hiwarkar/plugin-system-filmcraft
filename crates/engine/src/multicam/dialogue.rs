@@ -7,7 +7,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use craft_plugin_lab::dialogue::{self, Angle, WINDOW};
 use craft_plugin_review::{Adapter, Grant, Offer, Settings, Status, VariationChoice, recipe::Field, reference::Reference};
 pub use craft_plugin_review::{Cancellation, Control, ControlKind, PreviewTask};
-use ducking::AudioTarget;
+use ducking::{AudioTarget, GrantedAudio};
 pub use ducking::{DuckingKey, DuckingReview, DuckingTuning};
 use filmcraft_frame::AudioBuffer;
 use filmcraft_media::SharedSource;
@@ -110,7 +110,7 @@ pub struct Preview {
     rate: FrameRate,
     tracks: Arc<dialogue::Tracks>,
     regions: Option<RegionReview>,
-    audio: Option<AudioTarget>,
+    audio: Option<GrantedAudio>,
     ducking: Option<DuckingReview>,
     ducking_envelope: Option<Vec<f32>>,
     automation: Option<dialogue::Automation>,
@@ -204,6 +204,7 @@ impl Consent {
             }
             _ => RegionTuning::default(),
         };
+        let audio = audio.map(|target| GrantedAudio::capture(s, target, input.microphones)).transpose()?;
         Ok(Analysis {
             audio,
             region_defaults,
@@ -361,7 +362,7 @@ fn input(s: &Session) -> Result<Input<'_>> {
 }
 
 pub struct Analysis {
-    audio: Option<AudioTarget>,
+    audio: Option<GrantedAudio>,
     field: Option<Field>,
     grant: Grant<Target>,
     controls: Vec<Control>,

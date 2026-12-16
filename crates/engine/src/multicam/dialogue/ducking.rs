@@ -1,10 +1,10 @@
 use craft_plugin_lab::dialogue::WINDOW;
 use filmcraft_audio_dsp::ducking::{activity, duck_keyframes};
-use filmcraft_project::{ClipId, ItemId, ItemKind, Keyframe, Param, ParamValue, TrackId, TrackItem};
+use filmcraft_project::{ClipId, FileStamp, ItemId, ItemKind, Keyframe, MediaRef, Param, ParamValue, TrackId, TrackItem};
 use filmcraft_time::Tick;
 
 use super::{Preview, SR, Target, normal, refuse, stale};
-use crate::{Result, Session};
+use crate::{Result, Services, Session};
 
 const FADE_SECONDS: f64 = 0.2;
 const WINDOW_SECONDS: f32 = WINDOW as f32 / SR as f32;
@@ -76,6 +76,35 @@ impl AudioTarget {
     }
 }
 
+pub(super) struct GrantedAudio {
+    target: AudioTarget,
+    files: Vec<(String, FileStamp)>,
+}
+
+impl GrantedAudio {
+    pub(super) fn capture(s: &Session, target: AudioTarget, microphones: [&TrackItem; 2]) -> Result<Self> {
+        let mut files = Vec::new();
+        for id in [microphones[0].item, microphones[1].item, target.source] {
+            let media = s.project.item(id).and_then(|item| item.as_media()).ok_or_else(stale)?;
+            if let MediaRef::File { path } = &media.media {
+                let file = s.media.follow(path).map_err(|_| stale())?;
+                let stamp = s.services.file_stamp(&file).map_err(|_| stale())?.ok_or_else(|| refuse("Cannot verify the files for Volume editing."))?;
+                files.push((file, stamp));
+            }
+        }
+        Ok(Self { target, files })
+    }
+
+    fn check_files(&self, services: &dyn Services) -> Result<()> {
+        for (file, stamp) in &self.files {
+            if services.file_stamp(file).map_err(|_| stale())? != Some(*stamp) {
+                return Err(stale());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct DuckingTuning {
     pub floor_db: f32,
@@ -100,7 +129,7 @@ impl DuckingReview {
 
 impl Preview {
     pub fn ducking_scope(&self) -> Option<(&str, (Tick, Tick))> {
-        self.audio.as_ref().map(|audio| (audio.label(), audio.range()))
+        self.audio.as_ref().map(|audio| (audio.target.label(), audio.target.range()))
     }
 
     pub fn package_ducking(&self) -> bool {
@@ -118,10 +147,15 @@ impl Preview {
     fn checked_audio(&self, s: &Session) -> Result<&AudioTarget> {
         self.check(s)?;
         let audio = self.audio.as_ref().ok_or_else(|| refuse("Allow Volume keyframes on a selected audio clip before enabling Dialogue."))?;
-        if AudioTarget::capture(s, &self.target).as_ref() != Some(audio) {
+        audio.check_files(&*s.services).inspect_err(|_| {
+            if let Some(grant) = &self.grant {
+                grant.cancel();
+            }
+        })?;
+        if AudioTarget::capture(s, &self.target).as_ref() != Some(&audio.target) {
             return Err(stale());
         }
-        Ok(audio)
+        Ok(&audio.target)
     }
 
     pub fn review_ducking(&mut self, s: &Session, tuning: DuckingTuning) -> Result<()> {
@@ -167,7 +201,10 @@ impl Preview {
                 .collect();
             duck_keyframes(&regions, 0.0, duration, audio.level_db, tuning.reduction_db, FADE_SECONDS)
                 .into_iter()
-                .map(|(seconds, level_db)| DuckingKey { time: (audio.start + Tick::from_seconds_f64(seconds)).min(audio.end - Tick(1)), level_db })
+                .map(|(seconds, level_db)| DuckingKey {
+                    time: (audio.start + Tick::from_seconds_f64(seconds)).min(audio.end - Tick(1)),
+                    level_db: level_db.max(-96.0),
+                })
                 .collect()
         };
         if keys.len() > craft_plugin_lab::dialogue::Automation::MAX_KEYS {
@@ -192,6 +229,32 @@ impl Preview {
         Ok(())
     }
 
+    pub fn adjust_ducking_key(&mut self, s: &Session, tuning: DuckingTuning, index: usize, samples: i64, gain_db: f64) -> Result<()> {
+        let base = self.checked_audio(s)?.level_db;
+        let review =
+            self.ducking.as_mut().filter(|review| review.tuning == tuning).ok_or_else(|| refuse("Preview the current ducking settings before editing."))?;
+        let keys = &mut review.keys;
+        if index == 0 || index >= keys.len().saturating_sub(1) {
+            return Err(refuse("Choose an interior Volume key. The first and last keys are fixed."));
+        }
+        if !(-SR..=SR).contains(&samples) || !(-24.0..=24.0).contains(&gain_db) || (samples == 0 && gain_db == 0.0) {
+            return Err(refuse("Choose a nonzero adjustment of up to one second and 24 dB."));
+        }
+        let time = keys[index].time + Tick::from_units(samples, SR);
+        if time <= keys[index - 1].time || time >= keys[index + 1].time {
+            return Err(refuse("Keep the key between its neighbors. Try a smaller sample shift."));
+        }
+        let level_db = keys[index].level_db + gain_db;
+        if gain_db != 0.0 && !((base - tuning.reduction_db).max(-96.0)..=base).contains(&level_db) {
+            return Err(refuse("Keep the level between the reviewed reduction limit and the original Volume."));
+        }
+        if level_db >= base && !keys.iter().enumerate().any(|(i, key)| i != index && key.level_db < base) {
+            return Err(refuse("Keep at least one reduced key or cancel ducking."));
+        }
+        keys[index] = DuckingKey { time, level_db };
+        Ok(())
+    }
+
     pub fn apply_ducking(&mut self, s: &mut Session, tuning: DuckingTuning) -> Result<usize> {
         let audio = self.checked_audio(s)?.clone();
         let review =
@@ -199,6 +262,8 @@ impl Preview {
         let grant = self.grant.take().ok_or_else(stale)?;
         grant.finish(&s.plugin_review, &self.target).map_err(|e| refuse(&e))?;
         let media = s.media.clone();
+        let services = s.services.clone();
+        let authorized = self.audio.as_ref().ok_or_else(stale)?;
         let count = s.edit_sequence("Apply Dialogue Ducking", |sequence, _, _| {
             if media.last_change() != self.target.media_revision {
                 return Err(stale());
@@ -213,6 +278,7 @@ impl Preview {
             if media.last_change() != self.target.media_revision {
                 return Err(stale());
             }
+            authorized.check_files(&*services)?;
             Ok(count)
         })?;
         s.sync_persistence();

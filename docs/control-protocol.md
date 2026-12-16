@@ -285,8 +285,16 @@ set the microphone balance, reduction depth and fade times. The threshold and ma
 remain under your control. The package sees only microphone measurements. FilmCraft uses the
 overlap of the approved clips, keeps the first and last samples at the original level and
 refuses curves over 2,048 keys. Retuning discards the previous curve.
-The table lists the proposed sequence times and absolute
-Volume levels. **Apply Audio Ducking** adds only these keys to the selected audio clip as one undo
+The table lists sequence times, absolute Volume levels and sample positions relative to the
+authorized overlap. Enter a signed **Shift (samples)** and **Level change (dB)**, then choose
+**Adjust key** on an interior row to reshape its adjacent fades. Each click adds the offsets
+to the current proposal. At 48 kHz, −480 moves the key 10 ms earlier. Keys cannot cross, and
+levels stay between the original Volume and the reviewed reduction limit, down to −96 dB.
+The first and last keys are fixed. **Preview Volume keyframes** regenerates the proposal and
+discards manual edits. FilmCraft checks file metadata for the microphones and destination
+before edits and adoption. It does not decode the destination for ducking.
+
+**Apply Audio Ducking** adds only these keys to the selected audio clip as one undo
 step. Changing settings requires a new preview. Cancel or Escape discards the proposal. A change
 to the import, selection, media or project requires new consent. Choose Camera Cuts, Region Markers
 or Audio Ducking for each review.

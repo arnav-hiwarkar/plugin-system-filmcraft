@@ -594,6 +594,16 @@ fn dialogue_review_separates_microphone_access_from_volume_edits() {
     preview.review_ducking(&s, tune).unwrap();
     let keys = preview.ducking_review().unwrap().keys().len();
     assert!((3..=2048).contains(&keys));
+    let key = &preview.ducking_review().unwrap().keys()[1];
+    let edited_time = key.time - Tick::from_units(1, 48000);
+    let edited_level = key.level_db + 1.0;
+    assert!(preview.adjust_ducking_key(&s, tune, 0, 1, 0.0).is_err());
+    assert!(preview.adjust_ducking_key(&s, tune, keys - 1, -1, 0.0).is_err());
+    assert!(preview.adjust_ducking_key(&s, tune, 1, -48000, 0.0).is_err());
+    assert!(preview.adjust_ducking_key(&s, tune, 1, 0, 24.0).is_err());
+    preview.adjust_ducking_key(&s, tune, 1, -1, 1.0).unwrap();
+    let key = &preview.ducking_review().unwrap().keys()[1];
+    assert_eq!((key.time, key.level_db), (edited_time, edited_level));
     assert!(std::sync::Arc::ptr_eq(&s.project, &original));
     assert_eq!(preview.apply_ducking(&mut s, tune).unwrap(), keys);
     let old = original.sequence(s.state.active_sequence.unwrap()).unwrap();
@@ -601,10 +611,53 @@ fn dialogue_review_separates_microphone_access_from_volume_edits() {
     assert_eq!(now.video_tracks, old.video_tracks);
     assert_eq!(now.audio_tracks[0], old.audio_tracks[0]);
     assert_ne!(now.audio_tracks[1], old.audio_tracks[1]);
+    let clip = &now.audio_tracks[1].items[0];
+    let saved_keys = clip.effect("volume").unwrap().param("level").unwrap().keyframes.clone();
+    assert_eq!(saved_keys[1].time, clip.source_time_at(edited_time));
+    assert_eq!(saved_keys[1].value.as_f64(), Some(edited_level));
     assert!(preview.check(&s).is_err());
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(s.active_sequence().unwrap().audio_tracks, old.audio_tracks);
     assert!(target.check(&s).is_err(), "undo must not restore the grant");
+    s.execute("edit.redo", json!({})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ducking.fcproj");
+    s.execute("file.saveAs", json!({"path":path})).unwrap();
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":path})).unwrap();
+    let clip = &fresh.active_sequence().unwrap().audio_tracks[1].items[0];
+    assert_eq!(clip.effect("volume").unwrap().param("level").unwrap().keyframes, saved_keys);
+}
+
+#[test]
+fn dialogue_review_rejects_a_replaced_destination_before_volume_edit() {
+    use crate::multicam::dialogue::{self, DuckingTuning, Target};
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["left.mov", "right.mov", "bed.mov"].map(|name| dir.path().join(name));
+    for (path, scene) in files.iter().zip([DemoScene::OceanSunset, DemoScene::CityNight, DemoScene::Aurora]) {
+        make_movie(path, scene, W, H, 96);
+    }
+    let (mut s, items, src, _) = mc_session_from("camera1", &files);
+    s.execute("multicam.editCameras", json!({"sequence":src.0,"cameras":[{"angle":2,"enabled":false}]})).unwrap();
+    s.execute("timeline.place", json!({"item":items[2].0,"track":"A2","seconds":0.0})).unwrap();
+    let q = s.active_sequence().unwrap();
+    let selected = [q.video_tracks[0].items[0].id.0, q.audio_tracks[1].items[0].id.0];
+    s.execute("timeline.select", json!({"clips":selected,"linked":false})).unwrap();
+    let target = Target::capture(&s).unwrap();
+    dialogue::import_bundled(&mut s).unwrap();
+    let mut consent = dialogue::offer(&s, &target).unwrap();
+    consent.toggle_microphone(0);
+    consent.toggle_microphone(1);
+    consent.toggle_ducking();
+    let mut preview = consent.enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
+    let tuning = DuckingTuning { floor_db: -85.0, reduction_db: 8.0 };
+    preview.review_ducking(&s, tuning).unwrap();
+    let original = s.project.clone();
+    std::fs::rename(&files[2], dir.path().join("previous.mov")).unwrap();
+    std::fs::write(&files[2], b"changed").unwrap();
+    assert!(preview.adjust_ducking_key(&s, tuning, 1, -1, 1.0).is_err());
+    assert!(preview.apply_ducking(&mut s, tuning).is_err());
+    assert!(std::sync::Arc::ptr_eq(&s.project, &original));
 }
 
 fn v1(s: &Session) -> Vec<(i64, u32)> {
