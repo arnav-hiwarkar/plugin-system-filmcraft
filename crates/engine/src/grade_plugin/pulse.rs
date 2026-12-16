@@ -164,6 +164,7 @@ impl Cache {
             let (_, shot) = review.range.shot_at(frame, curve);
             let first = frame.saturating_sub(radius).max(*shot.start());
             let last = frame.saturating_add(radius).min(*shot.end());
+            self.prioritize_window(first, last);
             for neighbor in first..=last {
                 if stopped(cancelled) {
                     return Err("Preview cancelled.".into());
@@ -221,6 +222,12 @@ impl Cache {
             return Err(STALE.into());
         }
         Ok((image, comparison))
+    }
+
+    fn prioritize_window(&mut self, first: i64, last: i64) {
+        for frames in [&mut self.original, &mut self.proposed] {
+            frames.make_contiguous().sort_by_key(|(frame, _)| (first..=last).contains(frame));
+        }
     }
 
     fn use_curve(&mut self, range: PulseRange, curve: &Arc<Curve>) {
@@ -660,6 +667,28 @@ mod tests {
         let mut fresh = Session::default();
         fresh.execute("file.open", json!({"path":saved})).unwrap();
         assert_eq!(effects(&fresh), applied);
+    }
+
+    #[test]
+    fn pulse_review_backward_step_renders_only_the_new_neighbor() {
+        use super::{CACHED_THUMBNAILS, Cache, Image, cached_image};
+        let mut cache = Cache::default();
+        for first in [1, 0] {
+            cache.prioritize_window(first, first + 8);
+            for frames in [&mut cache.original, &mut cache.proposed] {
+                let mut misses = Vec::new();
+                for frame in first..=first + 8 {
+                    cached_image::<CACHED_THUMBNAILS>(frames, frame, || {
+                        misses.push(frame);
+                        Ok(Image { size: [1, 1], rgba: Arc::from([0; 4]) })
+                    })
+                    .unwrap();
+                }
+                if first == 0 {
+                    assert_eq!(misses, [0]);
+                }
+            }
+        }
     }
 
     #[test]
