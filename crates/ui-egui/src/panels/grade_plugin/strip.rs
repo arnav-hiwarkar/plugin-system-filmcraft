@@ -112,3 +112,29 @@ fn frame_value(frame: i64, channel: &str, value: f32, unit: &str, input: Option<
     let output = tlf!("Frame {frame} · {channel} {value}{unit}", frame, channel, value = format!("{value:.3}"), unit);
     if let Some(ev) = input { tlf!("{output} · measured {ev} EV", output, ev = format!("{ev:.2}")) } else { output }
 }
+
+pub(super) fn edit_range(ui: &mut egui::Ui, range: PulseRange, frame: i64, edit: &mut filmcraft_engine::grade_plugin::PulseEdit) {
+    ui.collapsing(tl!("Exposure range and smoothing"), |ui| {
+        ui.label(tl!("Exposure is neutral outside this range. Other grading tracks keep their full length."));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tl!("Start here")).clicked() {
+                edit.first = frame;
+                edit.last = edit.last.max(frame);
+            }
+            if ui.button(tl!("End here")).clicked() {
+                edit.last = frame;
+                edit.first = edit.first.min(frame);
+            }
+            if ui.button(tl!("Reset range and fades")).clicked() {
+                edit.first = range.first;
+                edit.last = range.last;
+                edit.fade = 0;
+                edit.radius = 0;
+            }
+        });
+        ui.add(egui::Slider::new(&mut edit.first, range.first..=edit.last).text(tl!("First frame")));
+        ui.add(egui::Slider::new(&mut edit.last, edit.first..=range.last).text(tl!("Last frame")));
+        ui.add(egui::Slider::new(&mut edit.radius, 0..=12).text(tl!("Smooth within shot (radius in frames)")));
+        ui.add(egui::Slider::new(&mut edit.fade, 0..=60).text(tl!("Fade at each end (frames)")));
+    });
+}

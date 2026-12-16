@@ -31,6 +31,52 @@ pub(super) struct Cache {
     pub media: Option<Arc<MediaSnapshot>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PulseEdit {
+    pub first: i64,
+    pub last: i64,
+    pub radius: u32,
+    pub fade: u32,
+}
+
+impl PulseEdit {
+    pub(super) fn validate(self, range: PulseRange) -> Result<(), &'static str> {
+        if self.first < range.first || self.last > range.last || self.first > self.last || self.radius > 12 || self.fade > 60 {
+            return Err("Choose an ordered exposure range inside this clip, smoothing up to 12 frames and fades up to 60 frames.");
+        }
+        Ok(())
+    }
+
+    pub(super) fn shape(self, range: PulseRange, curve: &mut Curve, stop: &impl Fn() -> bool) -> Result<(), &'static str> {
+        let input = curve.stops.clone();
+        for (index, value) in input.iter().enumerate() {
+            if stop() {
+                return Err("Preview cancelled.");
+            }
+            let frame = range.first + index as i64;
+            if !(self.first..=self.last).contains(&frame) {
+                curve.stops[index] = 0.0;
+                continue;
+            }
+            let (_, shot) = range.shot_at(frame, curve);
+            let radius = i64::from(self.radius);
+            let start = frame.saturating_sub(radius).max(self.first).max(*shot.start());
+            let end = frame.saturating_add(radius).min(self.last).min(*shot.end());
+            let mut weighted = 0.0;
+            let mut total = 0.0;
+            for neighbor in start..=end {
+                let weight = (radius + 1 - (neighbor - frame).abs()) as f32;
+                weighted += (input[(neighbor - range.first) as usize] - value) * weight;
+                total += weight;
+            }
+            let distance = (frame - self.first).min(self.last - frame);
+            let mix = if self.fade == 0 { 1.0 } else { (distance as f32 / self.fade as f32).min(1.0) };
+            curve.stops[index] = (value + weighted / total) * mix;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct ReviewFrame {
     pub range: PulseRange,
     pub frame: i64,
@@ -112,7 +158,25 @@ impl Cache {
             if original.size != proposed.size {
                 return Err("The Pulse comparison frames have different sizes.".into());
             }
-            comparison.push(FrameComparison { frame, size: original.size, original: original.rgba, proposed: proposed.rgba });
+            comparison.push(FrameComparison { frame, difference: None, size: original.size, original: original.rgba, proposed: proposed.rgba });
+        }
+        if let Some(center) = comparison.iter().find(|pair| pair.frame == frame).map(|pair| pair.proposed.clone()) {
+            for pair in comparison.iter_mut().filter(|pair| pair.frame != frame) {
+                if stopped(cancelled) {
+                    return Err("Preview cancelled.".into());
+                }
+                if pair.proposed.len() != center.len() {
+                    return Err("The Pulse comparison frames have different sizes.".into());
+                }
+                let mut delta = Vec::with_capacity(center.len());
+                for (a, b) in center.chunks_exact(4).zip(pair.proposed.chunks_exact(4)) {
+                    for channel in 0..3 {
+                        delta.push(a[channel].abs_diff(b[channel]).saturating_mul(4));
+                    }
+                    delta.push(255);
+                }
+                pair.difference = Some(delta.into());
+            }
         }
         let after = MediaSnapshot::read(&provider.project, &provider.pool, &*provider.services, target, &|| stopped(cancelled));
         if !stopped(cancelled) && !matches!(after, Ok(snapshot) if snapshot.as_ref() == self.media.as_deref()) {
@@ -354,6 +418,22 @@ mod tests {
     use std::sync::{Arc, mpsc};
 
     #[test]
+    fn pulse_review_limits_smoothing_to_marked_frames_and_detected_shots() {
+        use super::{PulseEdit, PulseRange, Reading};
+        let meter = Reading::measure(32, 32, &vec![0.5; 32 * 32 * 4]).unwrap();
+        let readings = [meter; 8];
+        let mut curve = craft_plugin_lab::pulse::Pulse { radius: 2, max_stops: 1.0, cut: 0.65, strength: 1.0 }.correct(&readings, None).unwrap();
+        curve.stops = vec![1., 0., 1., 0., -1., -1., -1., 1.];
+        curve.boundaries = vec![4];
+        let range = PulseRange { first: 10, last: 17, playhead: 11 };
+        let edit = PulseEdit { first: 11, last: 16, radius: 1, fade: 1 };
+        assert!(PulseEdit { last: 18, ..edit }.validate(range).is_err());
+        assert!(edit.shape(range, &mut curve, &|| true).is_err());
+        edit.shape(range, &mut curve, &|| false).unwrap();
+        assert_eq!(curve.stops, [0., 0., 0.5, 1. / 3., -1., -1., 0., 0.]);
+    }
+
+    #[test]
     fn pulse_review_reuses_only_approved_shot_neighbors_and_expires_on_media_change() {
         let tmp = tempfile::tempdir().unwrap();
         let movie = tmp.path().join("motion.mov");
@@ -393,6 +473,15 @@ mod tests {
             let (_, shot) = range.shot_at(frame, result.curve().unwrap());
             assert!((1..=3).contains(&result.comparison.len()));
             assert!(result.comparison.iter().all(|entry| shot.contains(&entry.frame) && entry.frame.abs_diff(frame) <= 1));
+            let center = result.comparison.iter().find(|entry| entry.frame == frame).unwrap();
+            assert!(center.difference.is_none());
+            for entry in result.comparison.iter().filter(|entry| entry.frame != frame) {
+                let delta = entry.difference.as_ref().unwrap();
+                assert_eq!(delta.len(), center.proposed.len());
+                for (i, &byte) in delta.iter().enumerate() {
+                    assert_eq!(byte, if i % 4 == 3 { 255 } else { entry.proposed[i].abs_diff(center.proposed[i]).saturating_mul(4) });
+                }
+            }
             result
         };
         let start = request(range.first, true);

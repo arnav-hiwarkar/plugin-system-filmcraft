@@ -515,6 +515,19 @@ track or review frame keeps the proposal. Changing a plugin control requires a n
 Apply stores varying tracks as native keys and constant tracks as single controls. One Undo removes
 the effect.
 
+In **Exposure range and smoothing**, scrub to a frame and choose **Start here** or **End here**.
+Both endpoints are included. You can also set them with the frame sliders. Exposure returns to
+zero outside the range. The other six tracks retain their package settings. Smoothing averages
+exposure with triangular weights up to 12 frames either side, stopping at detected cuts and
+range edges. Fades ramp from zero at both endpoints over up to 60 frames. Overlapping fades
+reduce the peak. Set both sliders to zero for the unfiltered correction. Choose **Preview review
+frame** again before applying. Cancel leaves the sequence unchanged.
+
+With **Allow a private before-and-after filmstrip**, each available adjacent thumbnail also shows
+the absolute RGB difference between its proposed image and the proposed review frame, amplified
+four times. Motion and exposure changes can both appear here. FilmCraft uses the same three or
+fewer reduced frames inside one shot. The package never receives these images.
+
 ### Named plugin variations
 
 With Panel enabled, use **Adjust detection… → Use** beside a variation. Check the new values before **Recalculate and reset cameras**. Recalculation replaces manual choices using the existing microphone measurements. **Keep existing shots** discards the proposed changes. In the grade dialog, Duet's **Variations** change the package controls as a group. Preview again before Apply.

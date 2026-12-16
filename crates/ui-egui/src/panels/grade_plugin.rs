@@ -11,7 +11,7 @@ use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::grade_plugin::{
-    Channel, Consent, Enabled, GPU_SDR_SAMPLE_ENABLED, MAX_STRENGTH_KEYS, OpticalRange, Preview, PreviewTask, PreviewView, PulseAccess, PulseRange,
+    Channel, Consent, Enabled, GPU_SDR_SAMPLE_ENABLED, MAX_STRENGTH_KEYS, OpticalRange, Preview, PreviewTask, PreviewView, PulseAccess, PulseEdit, PulseRange,
     SampleBackend, Settings, Target,
 };
 use serde_json::{Value, json};
@@ -36,6 +36,8 @@ struct GradeDialog {
     strength_keys: BTreeMap<i64, f64>,
     channel: Channel,
     review_frame: i64,
+    exposure: Option<PulseEdit>,
+    reviewed: Option<PulseEdit>,
     compare_sdr: bool,
     compare_optics: bool,
     pulse_access: PulseAccess,
@@ -53,6 +55,7 @@ struct ComparisonTextures {
     frame: i64,
     original: PreviewTexture,
     proposed: PreviewTexture,
+    difference: Option<PreviewTexture>,
 }
 
 struct PreviewTexture {
@@ -100,7 +103,7 @@ fn show_sdr_sample(ui: &mut egui::Ui, sample: &SdrTextures) {
 }
 
 fn show_comparison(ui: &mut egui::Ui, comparison: &[ComparisonTextures]) {
-    ui.label(tl!("Original and proposed grade within this shot"));
+    ui.label(tl!("Within this shot · differences compare the proposed frames to the review frame"));
     ui.columns(comparison.len(), |columns| {
         for (ui, pair) in columns.iter_mut().zip(comparison) {
             let frame = pair.frame;
@@ -112,6 +115,14 @@ fn show_comparison(ui: &mut egui::Ui, comparison: &[ComparisonTextures]) {
             ] {
                 ui.label(label);
                 ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(width, 144.0)).alt_text(alt));
+            }
+            if let Some(delta) = &pair.difference {
+                ui.label(tl!("Difference ×4"));
+                ui.add(
+                    egui::Image::from_texture(&delta.handle)
+                        .max_size(egui::vec2(width, 144.0))
+                        .alt_text(tlf!("Absolute RGB difference from review frame to frame {frame}, amplified four times", frame)),
+                );
             }
         }
     });
@@ -129,6 +140,8 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
         strength_keys: BTreeMap::new(),
         channel: Channel::Exposure,
         review_frame: 0,
+        exposure: None,
+        reviewed: None,
         compare_sdr: false,
         compare_optics: false,
         pulse_access: PulseAccess::default(),
@@ -159,6 +172,7 @@ impl GradeDialog {
     fn ready(&self) -> bool {
         self.task.is_none()
             && self.action.is_none()
+            && self.exposure == self.reviewed
             && self.preview.as_ref().is_some_and(|preview| preview.has_changes() && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame))
     }
 
@@ -216,15 +230,12 @@ impl GradeDialog {
                     })
                     .inner
                 });
-                for (index, control) in enabled.controls().iter().enumerate() {
-                    if !enabled.package().control_visible(index, &self.values) {
-                        continue;
-                    }
-                    let Some(value) = self.values.get_mut(index) else {
-                        continue;
-                    };
-                    dirty |= filmcraft_engine::grade_plugin::control_widget!(ui, control, value);
-                }
+                dirty |= filmcraft_engine::grade_plugin::control_panel!(
+                    ui,
+                    ("filmcraft.grade", enabled.package().status.id.as_str()),
+                    enabled.controls(),
+                    self.values.as_mut_slice()
+                );
                 if enabled.is_optics() && GPU_SDR_SAMPLE_ENABLED {
                     dirty |= ui.checkbox(&mut self.compare_optics, tl!("Compare GPU with CPU on this preview")).changed();
                 }
@@ -247,6 +258,12 @@ impl GradeDialog {
                         ui.label(tl!("No grading change. Adjust the controls or cancel."));
                     }
                 }
+                if let (Some(range), Some(edit)) = (enabled.pulse_range(), &mut self.exposure) {
+                    strip::edit_range(ui, range, self.review_frame, edit);
+                    if self.exposure != self.reviewed {
+                        ui.label(tl!("Exposure range changed. Preview again to update the graph and enable Apply."));
+                    }
+                }
                 let preview_label = if enabled.is_pulse() || enabled.is_optics() { tl!("Preview review frame") } else { tl!("Preview") };
                 if ui.button(preview_label).clicked() {
                     self.action = Some(Action::Preview);
@@ -254,6 +271,7 @@ impl GradeDialog {
                     self.discard_preview |= self.task.is_some();
                 }
                 if let Some(preview) = &self.preview
+                    && self.exposure == self.reviewed
                     && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame)
                     && let Some(image) = &self.image
                 {
@@ -322,7 +340,9 @@ impl GradeDialog {
                         ui.label(tl!("Checks the full clip for flicker. Review the curve before adding exposure keys."));
                     }
                     ui.checkbox(&mut self.pulse_access.filmstrip, tl!("Allow a private before-and-after filmstrip"));
-                    ui.label(tl!("FilmCraft renders the review frame and available neighbors within the same detected shot and clip trim."));
+                    ui.label(tl!(
+                        "FilmCraft compares the review frame with up to two adjacent frames in the same shot and trim, including amplified differences."
+                    ));
                 } else if package.required.optics {
                     ui.label(tl!("Review Strength keyframes on this clip before applying one Optical Stack."));
                 } else {
@@ -409,6 +429,8 @@ impl GradeDialog {
                 self.strength_keys.clear();
                 self.review_frame =
                     enabled.optical_range().map(|range| range.playhead).or_else(|| enabled.pulse_range().map(|range| range.playhead)).unwrap_or(0);
+                self.exposure = enabled.pulse_range().map(|range| PulseEdit { first: range.first, last: range.last, radius: 0, fade: 0 });
+                self.reviewed = None;
                 self.enabled = Some(enabled);
                 self.action = Some(Action::Preview);
             }
@@ -417,7 +439,7 @@ impl GradeDialog {
                 let view = if enabled.is_optics() {
                     PreviewView::Optics { frame: self.review_frame, keys: self.strength_keys.clone(), compare_gpu: self.compare_optics }
                 } else if enabled.is_pulse() {
-                    PreviewView::Pulse { frame: self.review_frame }
+                    PreviewView::ExposureRange { frame: self.review_frame, edit: self.exposure.ok_or("Missing exposure range.")? }
                 } else {
                     PreviewView::Program { compare_sdr: self.compare_sdr }
                 };
@@ -452,6 +474,9 @@ impl GradeDialog {
                     .map_or((None, None), |textures| (Some(textures.original), Some(textures.proposed)));
                 ComparisonTextures {
                     frame: pair.frame,
+                    difference: pair
+                        .difference
+                        .map(|delta| PreviewTexture::load(ctx, "pulse-difference", pair.size, delta, egui::ColorImage::from_rgba_unmultiplied, None)),
                     original: PreviewTexture::load(ctx, "pulse-original", pair.size, pair.original, egui::ColorImage::from_rgba_unmultiplied, original),
                     proposed: PreviewTexture::load(ctx, "pulse-proposed", pair.size, pair.proposed, egui::ColorImage::from_rgba_unmultiplied, proposed),
                 }
@@ -468,6 +493,7 @@ impl GradeDialog {
                 backend: sample.backend,
             }
         });
+        self.reviewed = self.exposure;
         self.preview = Some(preview);
         Ok(())
     }

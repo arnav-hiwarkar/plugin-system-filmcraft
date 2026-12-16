@@ -1,5 +1,6 @@
 mod optics;
 mod pulse;
+pub use pulse::PulseEdit;
 mod sample;
 pub use craft_plugin_lab::pulse::{Channel, Curve};
 use craft_plugin_lab::pulse::{Pulse, Reading};
@@ -11,7 +12,7 @@ use std::{
 };
 
 use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
-pub use craft_plugin_review::{Control, PreviewTask, Settings, control_widget};
+pub use craft_plugin_review::{Control, PreviewTask, Settings, control_panel, control_widget};
 use filmcraft_project::{ClipId, EffectInstance, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
 use filmcraft_time::Tick;
 
@@ -120,7 +121,7 @@ impl Target {
     }
 
     fn offer(&self, s: &Session) -> Result<Consent, String> {
-        let offer = s.plugin_review.offer_for(Adapter::FilmClipV15)?;
+        let offer = s.plugin_review.offer_for(Adapter::FilmClipV16)?;
         let sequence = s.project.sequence(self.sequence).ok_or(STALE)?;
         let recipe = if offer.required.optics {
             ClipRecipe::Optics(optics::Source::capture(s, self)?)
@@ -287,6 +288,7 @@ pub struct Preview {
 pub enum PreviewView {
     Program { compare_sdr: bool },
     Pulse { frame: i64 },
+    ExposureRange { frame: i64, edit: PulseEdit },
     Optics { frame: i64, keys: BTreeMap<i64, f64>, compare_gpu: bool },
 }
 
@@ -295,6 +297,7 @@ pub struct FrameComparison {
     pub size: [usize; 2],
     pub original: Arc<[u8]>,
     pub proposed: Arc<[u8]>,
+    pub difference: Option<Arc<[u8]>>,
 }
 
 impl Preview {
@@ -391,6 +394,13 @@ impl Enabled {
     ) -> Result<PreviewTask<Preview>, String> {
         self.request = None;
         self.check(s)?;
+        let (view, edit) = match view {
+            PreviewView::ExposureRange { frame, edit } => {
+                edit.validate(self.pulse_range().ok_or(STALE)?)?;
+                (PreviewView::Pulse { frame }, Some(edit))
+            }
+            other => (other, None),
+        };
         let compare_gpu = matches!(&view, PreviewView::Optics { compare_gpu: true, .. });
         let (sequence_frame, compare_sdr, optical_keys) = match (&self.recipe, view) {
             (ClipRecipe::Pulse(range), PreviewView::Pulse { frame }) if (range.first..=range.last).contains(&frame) => (Some(frame), false, None),
@@ -407,7 +417,11 @@ impl Enabled {
         };
         let mut pulse_cache = self.pulse_cache.clone();
         let signals = self.offer.required.frame_signals || self.offer.required.neighbors;
-        let pulse_controls = pulse_control_key(&settings, values);
+        let mut pulse_controls = pulse_control_key(&settings, values);
+        if let Some(edit) = edit {
+            let range = self.pulse_range().ok_or(STALE)?;
+            pulse_controls.extend([(edit.first - range.first) as u32, (edit.last - range.first) as u32, edit.radius, edit.fade]);
+        }
         let grade_controls = if matches!(self.recipe, ClipRecipe::Grade) {
             std::iter::once(strength.to_bits()).chain(values.iter().map(|v| v.to_bits())).collect()
         } else {
@@ -490,8 +504,13 @@ impl Enabled {
                         }
                         (ClipRecipe::Pulse(_), Settings::Pulse { radius, max_stops, cut, .. }) => {
                             let readings = pulse_cache.prepare(&provider, &target, &cancelled, signals)?;
-                            let curve =
-                                pulse_cache.correction(pulse_controls, || Pulse { radius, max_stops, cut, strength }.correct(&readings, program.field()))?;
+                            let curve = pulse_cache.correction(pulse_controls, || {
+                                let mut curve = Pulse { radius, max_stops, cut, strength }.correct(&readings, program.field())?;
+                                if let Some(edit) = edit {
+                                    edit.shape(recipe.pulse_range().ok_or("Missing clip range.")?, &mut curve, &stop)?;
+                                }
+                                Ok(curve)
+                            })?;
                             Proposal::Exposure(curve)
                         }
                         _ => return Err("Choose a Grade or Pulse package.".into()),
