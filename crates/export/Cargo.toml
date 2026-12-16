@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+craft-encode = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "3e97a118e198099fd117f1e93e23e89adf912688" }
 craft-audio = { workspace = true }
 craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d" }
 craft-exr = { workspace = true }

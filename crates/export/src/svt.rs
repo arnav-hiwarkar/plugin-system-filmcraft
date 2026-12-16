@@ -10,6 +10,7 @@ struct Encoder {
     svt: Svt,
     config: Config,
     entry: SampleEntry,
+    scratch: Planes,
 }
 
 pub(crate) fn validate(s: &ExportSettings) -> Result<Rate> {
@@ -59,14 +60,14 @@ fn open(width: u32, height: u32, fps: FrameRate, s: &ExportSettings) -> Result<B
         fps_num: component(fps.num)?,
         fps_den: component(fps.den)?,
         depth,
-        keyint: s.keyframe_distance.unwrap_or(1),
+        keyint: s.keyframe_distance.unwrap_or_else(|| (fps.num as f64 * 2.0 / fps.den.max(1) as f64).round().max(1.0) as u32),
         rate: validate(s)?,
         color: [signal.primaries, signal.transfer, signal.matrix],
         level: None,
     };
     let svt = Svt::new(config).map_err(error)?;
     let entry = entry(&svt, config)?;
-    Ok(Box::new(Encoder { svt, config, entry }))
+    Ok(Box::new(Encoder { svt, config, entry, scratch: Planes::default() }))
 }
 
 fn entry(svt: &Svt, c: Config) -> Result<SampleEntry> {
@@ -77,26 +78,36 @@ fn entry(svt: &Svt, c: Config) -> Result<SampleEntry> {
     Ok(entry)
 }
 
-fn planes(f: &EncoderFrame, c: Config) -> Result<Vec<u8>> {
-    let (w, h) = (c.width as usize, c.height as usize);
-    if (f.width, f.height) != (c.width, c.height) {
-        return Err(ExportError::Encode("Software AV1 picture dimensions changed".into()));
-    }
-    match (c.depth, f.hdr) {
-        (8, None) if f.rgba.len() == w * h * 4 => {
-            let (mut y, mut u, mut v) = (Vec::with_capacity(w * h * 3 / 2), Vec::new(), Vec::new());
-            super::rgba_to_yuv420_8(f.rgba, w, h, &mut y, &mut u, &mut v);
-            y.extend(u);
-            y.extend(v);
-            Ok(y)
+#[derive(Default)]
+struct Planes {
+    bytes: [Vec<u8>; 3],
+    words: [Vec<u16>; 3],
+}
+
+impl Planes {
+    fn convert(&mut self, f: &EncoderFrame, c: Config) -> Result<[&[u8]; 3]> {
+        let (w, h) = (c.width as usize, c.height as usize);
+        if (f.width, f.height) != (c.width, c.height) {
+            return Err(ExportError::Encode("Software AV1 picture dimensions changed".into()));
         }
-        (10, Some(rgb)) if rgb.len() == w * h * 3 => {
-            let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
-            let (kr, kb) = ColorSignal::PQ.kr_kb(); // PQ and HLG both use BT.2020 NCL.
-            super::rgbf_to_yuv420_10(rgb, w, h, Matrix::new(kr, kb), &mut y, &mut u, &mut v)?;
-            Ok(y.into_iter().chain(u).chain(v).flat_map(u16::to_le_bytes).collect())
+        match (c.depth, f.hdr) {
+            (8, None) if f.rgba.len() == w * h * 4 => {
+                let [y, u, v] = &mut self.bytes;
+                super::rgba_to_yuv420_8(f.rgba, w, h, y, u, v);
+            }
+            (10, Some(rgb)) if rgb.len() == w * h * 3 => {
+                let [y, u, v] = &mut self.words;
+                let (kr, kb) = ColorSignal::PQ.kr_kb();
+                super::rgbf_to_yuv420_10(rgb, w, h, Matrix::new(kr, kb), y, u, v)?;
+                for (to, from) in self.bytes.iter_mut().zip(&self.words) {
+                    to.clear();
+                    to.reserve(from.len() * 2);
+                    to.extend(from.iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+            _ => return Err(ExportError::Unsupported("Software AV1 needs RGBA8 for 8-bit SDR or RGB floats for 10-bit HDR".into())),
         }
-        _ => Err(ExportError::Unsupported("Software AV1 needs RGBA8 for 8-bit SDR or RGB floats for 10-bit HDR".into())),
+        Ok(self.bytes.each_ref().map(Vec::as_slice))
     }
 }
 
@@ -115,8 +126,8 @@ impl VideoEncoder for Encoder {
         self.config.fps_num
     }
     fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
-        let frame = super::timed(super::Stage::Convert, || planes(f, self.config))?;
-        Ok(packets(self.svt.send(frame).map_err(error)?, self.config.fps_den))
+        let frame = super::timed(super::Stage::Convert, || self.scratch.convert(f, self.config))?;
+        Ok(packets(self.svt.planes(&frame).map_err(error)?, self.config.fps_den))
     }
     fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
         let batch = self.svt.finish().map_err(error)?;
@@ -158,6 +169,7 @@ mod tests {
     #[test]
     fn limited_black_is_planar_and_hdr_samples_are_little_endian() {
         let c = Config { width: 2, height: 2, depth: 8, fps_num: 24000, fps_den: 1001, color: [1, 1, 1], keyint: 48, rate: Rate::Crf(32), level: None };
+        let planes = |f: &EncoderFrame, config| Planes::default().convert(f, config).map(|p| p.concat());
         let sdr = EncoderFrame { width: 2, height: 2, rgba: &[0; 16], hdr: None, index: 0 };
         assert_eq!(planes(&sdr, c).unwrap(), [16, 16, 16, 16, 128, 128]);
         let hdr = EncoderFrame { rgba: &[], hdr: Some(&[0.0; 12]), ..sdr };

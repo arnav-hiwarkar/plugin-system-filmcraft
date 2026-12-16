@@ -112,6 +112,9 @@ enable AV1 export. The export panel and CLI preset list share the same probe.
 Platform encoders retain priority. The software encoder reports `svt_av1` in
 `encoder_id`.
 
+The default SVT preset is 9. Launch with `CRAFT_SVT_PRESET=8` to retain screen-content
+tools for text or graphics. The default keyframe interval is two seconds.
+
 Choose AV1 and MP4. For example, with an active sequence, use
 `export out.mp4 --format av1 --settings '{"bitrateMode":"crf","crf":32}'`.
 Software accepts one-pass VBR (target up to 100 Mbps, no maximum) or integer
