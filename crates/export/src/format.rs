@@ -565,6 +565,12 @@ impl ExportSettings {
         if self.format == Format::Av1 && self.bitrate_mode == BitrateMode::Vbr2Pass {
             return Err(ExportError::Unsupported("AV1 export has no two-pass mode. Choose one-pass VBR.".into()));
         }
+        if self.format == Format::Av1
+            && self.bitrate_mode == BitrateMode::Cqp
+            && (self.max_bitrate_kbps.is_some() || self.lookahead.is_some() || self.spatial_aq || self.multipass)
+        {
+            return Err(ExportError::Unsupported("AV1 CQP cannot enforce a bitrate ceiling, lookahead, spatial AQ or multipass".into()));
+        }
         if self.software_av1_only() {
             if !crate::software_av1_available() {
                 let reason = if self.bitrate_mode == BitrateMode::Crf { "AV1 has no CRF mode on hardware." } else { "Software AV1 encoder not available." };

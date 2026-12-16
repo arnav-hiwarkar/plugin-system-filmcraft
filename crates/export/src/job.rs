@@ -122,14 +122,28 @@ struct Ahead {
 /// must be rendered again.
 /// `prepare` (the encoder's [`VideoEncoder::prepare_ahead`]) then works on each frame, numbered
 /// from `f0` like [`EncoderFrame::index`].
-fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider, prepare: Option<&PrepareAhead>, f0: i64) -> Result<Option<Vec<Frame>>> {
+fn render_batch(
+    pipe: &Pipeline,
+    f: i64,
+    end: i64,
+    sources: &dyn SourceProvider,
+    prepare: Option<&PrepareAhead>,
+    f0: i64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<Vec<Frame>>> {
     let pending = AtomicBool::new(false);
     let frames = (f..end)
         .into_par_iter()
         .map(|fi| {
-            let frame = pipe.try_frame(fi, sources);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            let frame = filmcraft_media::cancel::with_cancel(cancel, || pipe.try_frame(fi, sources));
             if filmcraft_media::pending::take() {
                 pending.store(true, Ordering::Relaxed);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
             }
             let frame = frame?;
             if let Some(prepare) = prepare
@@ -303,6 +317,9 @@ fn pick_encoder(
             reasons.push(e.to_string());
         }
         match answer {
+            Some(Ok(enc)) if format == Format::Av1 && settings.av1_encoder == crate::Av1Encoder::Hardware && enc.hardware().is_none() => {
+                reasons.push(format!("{} is a software encoder", enc.id()));
+            }
             Some(Ok(enc)) => return Ok((enc, (!reasons.is_empty()).then(|| reasons.join(", ")))),
             Some(Err(e)) => {
                 first_failure.get_or_insert(e);
@@ -355,6 +372,9 @@ impl Exporter {
         };
         // bake the derived bitrate / keyframe values in for the encoder factories
         let r = settings.resolve(q.settings.width, q.settings.height, q.settings.frame_rate, q.settings.sample_rate);
+        if settings.format == Format::Av1 && settings.max_bitrate_kbps.is_some_and(|max| max < r.target_kbps) {
+            return Err(ExportError::Unsupported("AV1 maximum bitrate is below the resolved target".into()));
+        }
         settings.bitrate_kbps = r.target_kbps;
         // AV1 hardware derives its own default maximum. Preserve None so software
         // can distinguish an explicit cap (unsupported) from the default.
@@ -468,10 +488,11 @@ impl Exporter {
     /// Frames in the next batch, bounded before Rayon can steal nested frame tasks.
     fn batch_len(&self) -> i64 {
         let batch = self.pipe.render_batch_limit(self.batch);
+        let bytes = frame_bytes(self.pipe.w, self.pipe.h, self.pipe.float_frames, self.pipe.keeps_rgba_with_floats());
         if self.overlapping() {
-            overlap_batch(batch, frame_bytes(self.pipe.w, self.pipe.h, self.pipe.float_frames, self.pipe.keeps_rgba_with_floats()), self.budget)
+            overlap_batch(batch, bytes, self.budget)
         } else {
-            batch
+            batch.min(i64::try_from(self.budget / bytes.max(1)).unwrap_or(i64::MAX).max(1))
         }
     }
 
@@ -677,6 +698,9 @@ impl Exporter {
         }
         let mut tail = std::mem::take(&mut self.queued);
         tail.extend(self.venc.flush()?);
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
         self.write_video(tail)?;
         if let Some(mux) = self.mux.as_mut()
             && let Some(entry) = self.venc.final_sample_entry()
@@ -746,7 +770,7 @@ impl Exporter {
             _ => {
                 let (f, end) = (self.next, self.next.saturating_add(self.batch_len()).min(self.f1));
                 let pipe = &self.pipe;
-                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0))? {
+                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0, &progress.cancel))? {
                     Some(frames) => (f, frames),
                     None => return Ok(Step::Pending),
                 }
@@ -774,7 +798,9 @@ impl Exporter {
         let mut encode_done: Option<web_time::Instant> = None;
         let encoded = rayon::in_place_scope(|s| {
             s.spawn(|_| {
-                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0)))));
+                slot = Some(catch_unwind(AssertUnwindSafe(|| {
+                    timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0, &progress.cancel))
+                })));
             });
             let r = self.encode_batch(f, frames, sources);
             encode_done = Some(web_time::Instant::now());
@@ -807,6 +833,9 @@ impl Exporter {
     fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, sources: &dyn SourceProvider) -> Result<Encoded> {
         if self.first_pass {
             for (k, frame) in frames.into_iter().enumerate() {
+                if filmcraft_media::cancel::cancelled() {
+                    return Err(ExportError::Cancelled);
+                }
                 timed(Stage::Encode, || self.encode(&frame, f + k as i64))?;
             }
             return Ok(Encoded::Done);
@@ -820,6 +849,9 @@ impl Exporter {
         if let Some(sr) = self.audio.as_ref().map(|a| a.sr) {
             let t = web_time::Instant::now();
             for &g in &cuts {
+                if filmcraft_media::cancel::cancelled() {
+                    return Err(ExportError::Cancelled);
+                }
                 let until = self.sample_at_frame(g, sr);
                 mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
             }
@@ -834,8 +866,14 @@ impl Exporter {
         }
         let mut mixed = mixed.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
+            if filmcraft_media::cancel::cancelled() {
+                return Err(ExportError::Cancelled);
+            }
             let fi = f + k as i64;
             let packets = timed(Stage::Encode, || self.encode(&frame, fi))?;
+            if filmcraft_media::cancel::cancelled() {
+                return Err(ExportError::Cancelled);
+            }
             self.queued.extend(packets);
             if cuts.contains(&(fi + 1)) {
                 timed(Stage::Mux, || -> Result<()> {
@@ -940,6 +978,54 @@ mod tests {
     }
 
     #[test]
+    fn av1_conflicting_rate_requests_fail_before_hardware_selection() {
+        let (project, seq, _) = crate::tests::project();
+        let mut s = ExportSettings {
+            format: Format::Av1,
+            av1_encoder: crate::Av1Encoder::Hardware,
+            adaptive_bitrate: Some(1.0),
+            max_bitrate_kbps: Some(100),
+            ..Default::default()
+        };
+        let setup = Exporter::new(project, seq, &s, &Progress::default());
+        assert!(matches!(setup, Err(ExportError::Unsupported(why)) if why.contains("below the resolved target")));
+        s.bitrate_mode = BitrateMode::Cqp;
+        assert!(matches!(s.validate(), Err(ExportError::Unsupported(why)) if why.contains("AV1 CQP")));
+    }
+
+    #[test]
+    fn sequential_mixed_job_respects_the_frame_budget_and_stops_inside_a_batch() {
+        struct CancelOnFirst(Arc<std::sync::atomic::AtomicBool>);
+        impl VideoEncoder for CancelOnFirst {
+            fn sample_entry(&self) -> SampleEntry {
+                Dummy(None).sample_entry()
+            }
+            fn timescale(&self) -> u32 {
+                24
+            }
+            fn encode(&mut self, frame: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
+                assert_eq!(frame.index, 0);
+                self.0.store(true, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+            fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
+                panic!("flushed after cancellation")
+            }
+        }
+        let (p, seq, m) = crate::tests::project();
+        let progress = Progress::default();
+        let settings = ExportSettings { format: Format::Mjpeg, include_audio: true, gpu_rendering: crate::GpuRendering::Off, ..Default::default() };
+        let mut ex = Exporter::new(p, seq, &settings, &progress).unwrap();
+        ex.venc = Box::new(CancelOnFirst(progress.cancel.clone()));
+        ex.set_overlap(false);
+        ex.set_batch(24);
+        ex.set_budget(2 * frame_bytes(320, 180, false, false));
+        assert_eq!(ex.batch_len(), 2);
+        assert!(matches!(ex.step(&m, &progress), Err(ExportError::Cancelled)));
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn av1_encoder_selection_respects_explicit_choices_and_preserves_declines() {
         use crate::Av1Encoder;
         let mut settings = ExportSettings { format: Format::Av1, ..Default::default() };
@@ -949,6 +1035,9 @@ mod tests {
         let warning = software_fallback(&settings, encoder.as_ref(), reason).unwrap();
         assert!(warning.contains("the driver said no") && warning.contains("software AV1"), "{warning}");
         settings.av1_encoder = Av1Encoder::Hardware;
+        let e = error_of(pick(&[fails, takes], &settings)).to_string();
+        assert!(e.contains("the driver said no") && e.contains("software encoder"), "{e}");
+        assert_eq!(taken(pick(&[takes, takes_in_hardware], &settings)).0.hardware(), Some("NVENC"));
         let e = error_of(pick(&[fails, fails_other], &settings)).to_string();
         assert!(e.contains("the driver said no") && e.contains("other driver said no"), "{e}");
         settings.bitrate_mode = BitrateMode::Crf;
