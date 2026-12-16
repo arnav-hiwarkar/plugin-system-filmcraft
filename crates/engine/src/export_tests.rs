@@ -1017,6 +1017,20 @@ fn jobs_and_queue_items_report_the_time_they_have_left() {
 }
 
 #[test]
+fn av1_encoder_overrides_survive_command_and_preset_settings() {
+    use filmcraft_export::Av1Encoder;
+    let s = demo();
+    for cmd in ["file.exportMedia", "export.queue.add"] {
+        let read = |p: Value| crate::export_tools::settings_from_params(&s, &p, cmd).map(|(_, st)| st.av1_encoder);
+        assert_eq!(read(json!({"format":"av1"})).unwrap(), Av1Encoder::Auto);
+        assert_eq!(read(json!({"format":"av1","settings":{"av1Encoder":"hardware"}})).unwrap(), Av1Encoder::Hardware);
+        assert_eq!(read(json!({"format":"av1","settings":{"av1Encoder":"software"},"av1Encoder":"hardware"})).unwrap(), Av1Encoder::Hardware);
+        assert!(read(json!({"format":"av1","av1Encoder":"custom"})).is_err());
+        assert!(read(json!({"format":"h264","av1Encoder":"software"})).is_err());
+    }
+}
+
+#[test]
 fn hardware_encoding_is_off_unless_asked_for() {
     use filmcraft_export::HardwareEncoding::{Auto, Off};
     let s = demo();

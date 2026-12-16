@@ -78,7 +78,10 @@ SUBCOMMANDS
   inspect [project|sequence]    project tree or active sequence as JSON (default: both)
   import <file>...              import media or FilmCraft projects into the current project
   export <out> [--preset name] [--format f] [--range r] [--start s --end s] [--settings json]
-         [--gpu-rendering auto|off]
+         [--gpu-rendering auto|off] [--hardware-encoding auto|off (H.264)]
+         [--av1-encoder auto|hardware|software] [--bitrate-kbps N | --crf N]
+                                --av1-encoder selects AV1. Auto tries native hardware first.
+                                Software requires CRAFT_SVT_AV1=1 on the encoding host.
          [--scale f] [--quality 0-100] [--no-audio] [--queue] [--allow-offline]
                                 export the active sequence and wait for it to finish: with an
                                 export preset (`export --list-presets`; built-in or the user's), or
@@ -519,6 +522,60 @@ async fn cli_import(a: &Args) {
     b.finish(a).await;
 }
 
+fn encoder_options(a: &Args, out: &str, p: &mut Value) -> Result<(), String> {
+    if let Some(js) = a.opt("--settings") {
+        p["settings"] = serde_json::from_str(js).map_err(|e| format!("--settings: {e}"))?;
+        if !p["settings"].is_object() {
+            return Err("--settings requires a JSON object".into());
+        }
+    }
+    if let Some(preset) = a.opt("--preset") {
+        p["preset"] = json!(preset);
+    }
+    if let Some(format) = a.opt("--format") {
+        p["format"] = json!(format);
+    } else if !a.flag("--preset") && !a.flag("--av1-encoder") && p["settings"].get("format").is_none() {
+        p["format"] = json!(format_for(out).ok_or("export: give --preset or --format (unknown extension)")?);
+    }
+    for key in ["--av1-encoder", "--hardware-encoding", "--bitrate-kbps", "--crf"] {
+        if a.flag(key) && a.opt(key).is_none() {
+            return Err(format!("{key} requires a value"));
+        }
+    }
+    if let Some(choice) = a.opt("--av1-encoder") {
+        if a.opt("--format").is_some_and(|f| filmcraft_export::Format::from_name(f) != Some(filmcraft_export::Format::Av1)) {
+            return Err("--av1-encoder requires AV1".into());
+        }
+        p["format"] = json!("av1");
+        p["av1Encoder"] = json!(choice);
+    }
+    if let Some(choice) = a.opt("--hardware-encoding") {
+        if p.get("format")
+            .or_else(|| p["settings"].get("format"))
+            .and_then(Value::as_str)
+            .and_then(filmcraft_export::Format::from_name)
+            .is_some_and(|f| f != filmcraft_export::Format::H264)
+        {
+            return Err("--hardware-encoding is for H.264. For AV1 use --av1-encoder.".into());
+        }
+        p["hardwareEncoding"] = json!(choice);
+    }
+    match (a.opt("--bitrate-kbps"), a.opt("--crf")) {
+        (Some(_), Some(_)) => return Err("choose --bitrate-kbps or --crf".into()),
+        (Some(v), None) => {
+            let rate = v.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--bitrate-kbps requires a positive integer")?;
+            p["bitrateKbps"] = json!(rate);
+            p["bitrateMode"] = json!("vbr1Pass");
+        }
+        (None, Some(v)) => {
+            let crf = v.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or("--crf requires a finite number")?;
+            p["crf"] = json!(crf);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn cli_export(a: &Args) {
     if a.flag("--list-presets") {
         let mut b = Backend::open(a);
@@ -531,18 +588,6 @@ async fn cli_export(a: &Args) {
     }
     let out = a.pos(1).unwrap_or_else(|| usage("export <out> [--preset name | --format f]"));
     let mut p = json!({"path": out, "wait": true});
-    match (a.opt("--preset"), a.opt("--format")) {
-        (Some(preset), f) => {
-            p["preset"] = json!(preset);
-            if let Some(f) = f {
-                p["format"] = json!(f);
-            }
-        }
-        (None, f) => {
-            let format = f.or_else(|| format_for(out)).unwrap_or_else(|| usage("export: give --preset or --format (unknown extension)"));
-            p["format"] = json!(format);
-        }
-    }
     for (k, key) in [("--scale", "scale"), ("--quality", "quality")] {
         if let Some(v) = a.opt(k) {
             p[key] = parse_value(v);
@@ -552,9 +597,7 @@ async fn cli_export(a: &Args) {
         p["range"] = json!(r);
     }
     set_custom_bounds(&mut p, a.opt("--start"), a.opt("--end"));
-    if let Some(js) = a.opt("--settings") {
-        p["settings"] = serde_json::from_str(js).unwrap_or_else(|e| usage(format!("--settings: {e}")));
-    }
+    encoder_options(a, out, &mut p).unwrap_or_else(|e| usage(e));
     if a.flag("--no-audio") {
         p["audio"] = json!(false);
     }
@@ -775,6 +818,28 @@ fn set_custom_bounds(p: &mut Value, start: Option<&str>, end: Option<&str>) {
 
 #[cfg(test)]
 mod format_tests {
+    #[test]
+    fn av1_cli_options_select_codec_and_forward_rate_control() {
+        let options = |line: &str| {
+            let args = super::Args::parse(line.split_whitespace().map(str::to_owned));
+            assert_eq!(args.positionals, ["export", "out.mp4"]);
+            let mut p = serde_json::json!({});
+            super::encoder_options(&args, "out.mp4", &mut p).map(|()| p)
+        };
+        let nested = options(r#"export out.mp4 --settings {"format":"av1","av1Encoder":"hardware"}"#).unwrap();
+        assert!(nested.get("format").is_none());
+        assert_eq!(nested["settings"]["format"], "av1");
+        assert_eq!(options("export out.mp4").unwrap()["format"], "h264");
+        let p = options("export --av1-encoder software out.mp4 --bitrate-kbps 75").unwrap();
+        assert_eq!(p, serde_json::json!({"format":"av1","av1Encoder":"software","bitrateKbps":75,"bitrateMode":"vbr1Pass"}));
+        assert_eq!(options("export out.mp4 --av1-encoder=auto --crf 63").unwrap()["crf"], 63.0);
+        for opts in
+            ["--av1-encoder", "--crf NaN", "--crf 23 --bitrate-kbps 1", "--av1-encoder hardware --format hevc", "--av1-encoder auto --hardware-encoding off"]
+        {
+            assert!(options(&format!("export out.mp4 {opts}")).is_err());
+        }
+    }
+
     #[test]
     fn render_reports_the_real_reason() {
         let mut s = filmcraft_engine::Session::default();

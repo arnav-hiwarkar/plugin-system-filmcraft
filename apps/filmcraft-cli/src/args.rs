@@ -23,6 +23,10 @@ const VALUED: &[&str] = &[
     "--data-dir",
     "--settings",
     "--gpu-rendering",
+    "--hardware-encoding",
+    "--av1-encoder",
+    "--bitrate-kbps",
+    "--crf",
     "--when-closed",
 ];
 

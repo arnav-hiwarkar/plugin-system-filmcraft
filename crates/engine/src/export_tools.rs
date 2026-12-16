@@ -289,6 +289,12 @@ fn apply_flat_overrides(settings: &mut ExportSettings, p: &Value, cmd: &str) -> 
     if let Some(v) = crate::commands::checked_u32_p(p, "keyframeDistance", cmd)? {
         settings.keyframe_distance = Some(v);
     }
+    if let Some(v) = p.get("av1Encoder") {
+        if settings.format != Format::Av1 {
+            return Err(bad(cmd, "av1Encoder requires AV1"));
+        }
+        settings.av1_encoder = serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "av1Encoder: auto | hardware | software"))?;
+    }
     if let Some(v) = p.get("hardwareEncoding") {
         settings.hardware_encoding = parse_hardware_encoding(v, cmd)?;
     }

@@ -124,3 +124,49 @@ platform encoder. Two-pass AV1 is unsupported.
 Software encodes progressive square-pixel 4:2:0 at 8 bits for SDR or 10 bits
 for PQ and HLG. Choose SDR to tone-map HDR. Use even dimensions from 64×64
 through 8192×4320, up to 240 fps and a keyframe distance of 1–10000 frames.
+
+### Selecting an encoder
+
+In Export → Video, select AV1 and choose Encoder. Auto keeps native hardware
+first and may use enabled software if the driver declines. CRF goes directly
+to software. Hardware and Software (MP4) require that encoder and never
+substitute the other. The native AV1 factory currently targets Windows NVENC.
+The optional software host currently supports macOS and Linux. These backends
+do not currently overlap on a shipping platform.
+
+The CLI option `--av1-encoder auto|hardware|software` selects AV1 even for
+an .mp4 name that would otherwise imply H.264. The corresponding command and
+preset key is `av1Encoder`. Explicit options override nested settings, which
+override the preset. If a preset supplies a hardware bitrate ceiling, clear
+it explicitly for software with `--settings '{"maxBitrateKbps":null}'`.
+Use `--bitrate-kbps` for one-pass VBR or `--crf` for constant quality.
+`--hardware-encoding auto|off` controls H.264. GPU compositing is independent.
+With a bridge, set the opt-in on the desktop process. Neither settings nor
+commands can supply an executable path.
+
+### Verification from the FilmCraft root
+
+Use a fresh output directory and an existing CLI build. These commands cover
+native H.264, direct AV1, queued AV1 and a strict hardware request.
+
+```sh
+out=$(mktemp -d)
+target/debug/filmcraft-cli --demo export "$out/native.mp4" --hardware-encoding auto --start 0 --end 1 --no-audio
+CRAFT_SVT_AV1=1 target/debug/filmcraft-cli --demo export "$out/direct.mp4" --av1-encoder software --bitrate-kbps 8000 --start 0 --end 1 --no-audio
+CRAFT_SVT_AV1=1 target/debug/filmcraft-cli --demo export "$out/queue.mp4" --av1-encoder auto --crf 32 --queue --start 0 --end 1 --no-audio
+ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=codec_name,pix_fmt,nb_read_frames,color_transfer "$out/direct.mp4"
+CRAFT_SVT_AV1=1 target/debug/filmcraft-cli --demo export "$out/hardware.mp4" --av1-encoder hardware --start 0 --end 1 --no-audio
+```
+
+Check both software reports for `encoder_id` equal to `svt_av1`, and compare
+the decoded frame count with the reported count. The last command should
+fail on a Mac even when software is available. Repeat the direct command with
+`--project` and an HDR project in place of `--demo` to check 10-bit output
+and the sequence's PQ or HLG transfer. The HDR conversion writes little-endian
+samples directly to reusable planes.
+
+```sh
+cargo nextest run -p filmcraft-cli -p filmcraft-engine -p filmcraft-ui-egui -E 'test(av1_)'
+cargo nextest run -p filmcraft-export -E 'test(av1_) | test(svt::) | test(hdr_tests::) | test(job::tests::)'
+CRAFT_SVT_AV1=1 cargo nextest run -p filmcraft-export -E 'test(av1_is_an_mp4_format_that_needs_a_registered_encoder)'
+```

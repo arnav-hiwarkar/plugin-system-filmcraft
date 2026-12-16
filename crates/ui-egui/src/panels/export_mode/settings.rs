@@ -18,6 +18,7 @@ use craft::ui::runtime::env::Env;
 use craft::ui::sections::Section;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
+use filmcraft_engine::export::Av1Encoder;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------------------------
@@ -335,11 +336,7 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
                             Format::H264 | Format::Hevc => {
                                 vec![("MP4", Multiplexer::Mp4), ("QuickTime", Multiplexer::Mov), ("Matroska (MKV)", Multiplexer::Mkv)]
                             }
-                            Format::Av1
-                                if filmcraft_engine::export::software_av1_available() && !filmcraft_engine::export::registered_available(Format::Av1) =>
-                            {
-                                vec![("MP4", Multiplexer::Mp4)]
-                            }
+                            Format::Av1 if s.software_av1_only() => vec![("MP4", Multiplexer::Mp4)],
                             Format::Av1 => vec![("MP4", Multiplexer::Mp4), ("Matroska (MKV)", Multiplexer::Mkv)],
                             _ => vec![("QuickTime", Multiplexer::Mov), ("Matroska (MKV)", Multiplexer::Mkv)],
                         };
@@ -514,22 +511,28 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
     }
     match s.video_format() {
         f @ (Format::H264 | Format::Hevc | Format::Av1) => {
-            let svt = f == Format::Av1 && filmcraft_engine::export::software_av1_available();
-            let software_only = svt && !filmcraft_engine::export::registered_available(f);
             let hevc = f != Format::H264;
             let cqp_before = offers_hw_rate_control(s, seq_hdr);
             if hevc {
                 if f == Format::Av1 {
-                    let profile = if seq_hdr && !s.sdr && filmcraft_engine::export::hdr_available(f) { tl!("Main (10-bit, HDR)") } else { tl!("Main (8-bit)") };
-                    let encoder = if software_only || (svt && s.bitrate_mode == BitrateMode::Crf) {
-                        tl!("Software (MP4)")
-                    } else if svt {
-                        tl!("Hardware preferred")
-                    } else {
-                        tl!("Hardware")
-                    };
+                    let profile = if seq_hdr && !s.sdr && s.can_encode_hdr(f) { tl!("Main (10-bit, HDR)") } else { tl!("Main (8-bit)") };
                     Field::new(tl!("Profile")).value(profile).show(ui, |ui, _| readout(ui, profile));
-                    Field::new(tl!("Encoder")).value(encoder).show(ui, |ui, _| readout(ui, encoder));
+                    Field::new(tl!("Encoder")).show(ui, |ui, _| {
+                        let hardware = filmcraft_engine::export::registered_available(f);
+                        let software = filmcraft_engine::export::software_av1_available();
+                        let choices = [
+                            (Av1Encoder::Auto, tl!("Auto"), None),
+                            (Av1Encoder::Hardware, tl!("Hardware"), (!hardware).then(|| tl!("No hardware AV1 encoder is available"))),
+                            (Av1Encoder::Software, tl!("Software (MP4)"), (!software).then(|| tl!("Software AV1 is unavailable or disabled on this host"))),
+                        ];
+                        let current = choices.iter().find(|(mode, ..)| *mode == s.av1_encoder).map_or("", |(_, name, _)| *name);
+                        let labels: Vec<_> = choices.iter().map(|(_, name, reason)| (name.to_string(), *reason)).collect();
+                        if let Some((mode, ..)) =
+                            select_reasons(ui, tl!("Encoder"), "export.video.av1Encoder", current, &labels, |_| None).and_then(|i| choices.get(i))
+                        {
+                            s.av1_encoder = *mode;
+                        }
+                    });
                 } else {
                     // the hardware encoder writes Main (8-bit 4:2:0), or Main 10 for HDR sequences where it can; level chosen by the encoder
                     let label = match (filmcraft_engine::export::hdr_available(Format::Hevc), seq_hdr && !s.sdr) {
@@ -571,6 +574,8 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
                     }
                 });
             }
+            let svt = f == Format::Av1 && s.av1_encoder != Av1Encoder::Hardware && filmcraft_engine::export::software_av1_available();
+            let software_only = s.software_av1_only();
             let hw_rate_control = offers_hw_rate_control(s, seq_hdr);
             Field::new(tl!("Bitrate Encoding")).show(ui, |ui, _| {
                 let o = [BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Vbr2Pass, BitrateMode::Crf, BitrateMode::Cqp];
@@ -840,7 +845,10 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
 fn offers_hw_rate_control(s: &ExportSettings, seq_hdr: bool) -> bool {
     let hevc = s.video_format() != Format::H264;
     let h264_declined_by_hw = !hevc && (s.h264_profile == H264Profile::High10 || s.h264_intra_only || (seq_hdr && !s.sdr));
-    (hevc || s.hardware_encoding == HardwareEncoding::Auto) && !h264_declined_by_hw && filmcraft_engine::export::cqp_available(s.format)
+    !s.software_av1_only()
+        && (hevc || s.hardware_encoding == HardwareEncoding::Auto)
+        && !h264_declined_by_hw
+        && filmcraft_engine::export::cqp_available(s.format)
 }
 
 fn audio_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_sr: u32) {
@@ -1104,6 +1112,15 @@ pub(crate) fn switch_format(settings: &mut ExportSettings, f: Format) {
 #[cfg(test)]
 mod switch_tests {
     use super::*;
+
+    #[test]
+    fn av1_encoder_choice_resets_when_switching_formats() {
+        let mut s = ExportSettings { format: Format::Av1, av1_encoder: Av1Encoder::Software, ..Default::default() };
+        assert!(!offers_hw_rate_control(&s, true));
+        switch_format(&mut s, Format::H264);
+        switch_format(&mut s, Format::Av1);
+        assert_eq!(s.av1_encoder, Av1Encoder::Auto);
+    }
 
     #[test]
     fn switching_from_matroska_to_wav_leaves_no_matroska_behind() {
