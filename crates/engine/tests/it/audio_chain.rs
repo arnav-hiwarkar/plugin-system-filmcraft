@@ -5,15 +5,21 @@ use filmcraft_engine::{
 use serde_json::json;
 use std::{path::Path, sync::mpsc};
 
+// This integration binary also runs an optical preview. Leave it one of the
+// two process-wide slots while an audio request is outstanding, even on cancel.
+static AUDIO_PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn preview(session: &Session, path: &Path) -> Preview {
     let consent = Target::capture(session).unwrap().import(session, path).unwrap();
+    let slot = AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (send, recv) = mpsc::channel();
     let task = consent
         .preview(session, move || {
             let _ = send.send(());
         })
         .unwrap();
-    recv.recv().unwrap();
+    recv.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    drop(slot);
     task.poll().unwrap().unwrap()
 }
 
@@ -51,6 +57,7 @@ fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
     assert!(target.import(&s, &path).is_err());
     std::fs::write(&path, r#"{"version":1,"stages":[{"Gain":{"db":-4}},{"LowPass":{"hz":3200}},{"Echo":{"delay_ms":250,"feedback":0.38,"mix":0.3}}]}"#)
         .unwrap();
+    let slot = AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (send, recv) = mpsc::channel();
     drop(
         target
@@ -61,7 +68,8 @@ fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
             })
             .unwrap(),
     );
-    recv.recv().unwrap();
+    recv.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    drop(slot);
     assert_eq!(mix(&s, 0, 24000), before);
     let stale = preview(&s, &path);
     s.execute("timeline.select", json!({"clips":[]})).unwrap();
