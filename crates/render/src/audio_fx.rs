@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use filmcraft_media::{MediaSource, SharedSource};
 
+use craft_field::audio::{Chain as AudioChain, Format, Pcm, Processor};
 use filmcraft_audio_dsp::AudioEffect;
 use filmcraft_project::{EffectInstance, TrackItem};
 use filmcraft_time::Tick;
@@ -309,10 +310,23 @@ fn active(item: &TrackItem) -> Vec<(&EffectInstance, Mapping)> {
 
 /// Whether the item has audio effects that change its signal.
 pub fn has_effects(item: &TrackItem) -> bool {
-    !active(item).is_empty()
+    chain_text(item).is_some() || !active(item).is_empty()
+}
+
+pub use filmcraft_project::effect::AUDIO_CHAIN;
+pub const MAX_CHAIN_BYTES: usize = 16384;
+pub const MAX_CHAIN_SECONDS: i64 = 10;
+
+fn chain_text(item: &TrackItem) -> Option<&str> {
+    let effect = item.effects.iter().find(|e| e.enabled && e.effect == AUDIO_CHAIN)?;
+    match &effect.param("chain")?.value {
+        filmcraft_project::ParamValue::Text(text) if text.len() <= MAX_CHAIN_BYTES => Some(text),
+        _ => None,
+    }
 }
 
 struct Chain {
+    audio: Option<(Format, Processor)>,
     fx: Vec<Box<dyn AudioEffect>>,
     latency: usize,
     /// Next timeline sample this chain will output.
@@ -339,14 +353,32 @@ impl Hash for SourceIdentity {
 
 type Key = (u64, u64, u32, usize, Option<SourceIdentity>);
 
-fn cache() -> &'static Mutex<HashMap<Key, Vec<Chain>>> {
+fn cache(audio: bool) -> &'static Mutex<HashMap<Key, Vec<Chain>>> {
     static C: OnceLock<Mutex<HashMap<Key, Vec<Chain>>>> = OnceLock::new();
-    C.get_or_init(Default::default)
+    static AUDIO: OnceLock<Mutex<HashMap<Key, Vec<Chain>>>> = OnceLock::new();
+    if audio { &AUDIO } else { &C }.get_or_init(Default::default)
 }
 
 fn structure_hash(item: &TrackItem) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(text) = chain_text(item) {
+        text.hash(&mut h);
+        item.item.0.hash(&mut h);
+        item.start.0.hash(&mut h);
+        item.duration.0.hash(&mut h);
+        item.source_in.0.hash(&mut h);
+        item.source_channels.hash(&mut h);
+        item.audio_stream.hash(&mut h);
+        item.speed.to_bits().hash(&mut h);
+        item.reverse.hash(&mut h);
+        item.maintain_pitch.hash(&mut h);
+        for e in item.effects.iter().filter(|e| e.effect == crate::remix::EFFECT) {
+            if let Some(filmcraft_project::ParamValue::Text(plan)) = e.param("plan").map(|p| &p.value) {
+                plan.hash(&mut h);
+            }
+        }
+    }
     for (e, m) in active(item) {
         e.effect.hash(&mut h);
         m.dsp.hash(&mut h);
@@ -369,6 +401,21 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
         let mt = item.source_time_at(Tick::from_units(pos.div_euclid(BLOCK as i64) * BLOCK as i64, sr as i64));
         for ((e, m), d) in act.iter().zip(chain.fx.iter_mut()) {
             (m.apply)(d.as_mut(), e, mt);
+        }
+        if let (Some((format, processor)), [left, right]) = (&mut chain.audio, &mut *input) {
+            let mut stereo = [0.0; BLOCK * 2];
+            let samples = &mut stereo[..2 * (end - i)];
+            for (j, pair) in samples.chunks_exact_mut(2).enumerate() {
+                pair.copy_from_slice(&[left[i + j], right[i + j]]);
+            }
+            if let Ok(mut pcm) = Pcm::new(*format, samples)
+                && processor.process_block(&mut pcm).is_ok()
+            {
+                for (j, pair) in samples.chunks_exact(2).enumerate() {
+                    left[i + j] = pair[0];
+                    right[i + j] = pair[1];
+                }
+            }
         }
         let mut chans: Vec<&mut [f32]> = input.iter_mut().map(|c| &mut c[i..end]).collect();
         for d in chain.fx.iter_mut() {
@@ -395,8 +442,10 @@ pub(crate) fn process_for_source(
 ) -> Vec<Vec<f32>> {
     let width = read(a0, 0).len().max(1);
     let key = (item.id.0, structure_hash(item), sr, width, source.map(|s| SourceIdentity(Arc::downgrade(s))));
+    let text = chain_text(item);
+    let pool = cache(text.is_some());
     let taken = {
-        let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = pool.lock().unwrap_or_else(|e| e.into_inner());
         c.get_mut(&key).and_then(|v| v.iter().position(|ch| ch.next_out == a0).map(|i| v.swap_remove(i)))
     };
     let (mut chain, mut input, skip) = match taken {
@@ -408,7 +457,12 @@ pub(crate) fn process_for_source(
             let act = active(item);
             let mt = item.source_time_at(Tick::from_units(a0, sr as i64));
             let pre_s = act.iter().map(|(e, m)| (m.preroll)(e, mt)).fold(0.0, f64::max);
-            let pre = (pre_s * sr as f64).ceil() as usize;
+            let audio = text.filter(|_| width == 2).and_then(|text| {
+                let format = Format::new(sr, width).ok()?;
+                let recipe = serde_json::from_str::<AudioChain>(text).ok()?;
+                Some((format, recipe.prepare(format).ok()?))
+            });
+            let mut pre = (pre_s * sr as f64).ceil() as usize;
             let mut fx: Vec<Box<dyn AudioEffect>> = Vec::new();
             for (_, m) in &act {
                 if let Some(d) = filmcraft_audio_dsp::create_effect(m.dsp, sr as f32, width) {
@@ -416,7 +470,20 @@ pub(crate) fn process_for_source(
                 }
             }
             let latency = fx.iter().map(|d| d.latency()).sum::<usize>();
-            let chain = Chain { fx, latency, next_out: a0 - pre as i64 };
+            if audio.is_some() {
+                let elapsed = a0.saturating_sub(item.start.to_units_floor(sr as i64));
+                pre = pre.max(elapsed.clamp(0, MAX_CHAIN_SECONDS * sr as i64) as usize + latency);
+            }
+            let mut chain = Chain { audio, fx, latency, next_out: a0 - pre as i64 };
+            if chain.audio.is_some() {
+                while pre > 4096 {
+                    let start = chain.next_out + latency as i64;
+                    let mut block = read(start, 4096);
+                    run(&mut chain, item, start, &mut block, sr);
+                    pre -= 4096;
+                    chain.next_out += 4096;
+                }
+            }
             let x0 = a0 - pre as i64;
             (chain, read(x0 + latency as i64, pre + n), pre)
         }
@@ -425,10 +492,13 @@ pub(crate) fn process_for_source(
     run(&mut chain, item, in0, &mut input, sr);
     chain.next_out = a0 + n as i64;
     let out: Vec<Vec<f32>> = input.iter().map(|c| c[skip..].to_vec()).collect();
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if text.is_some() && c.len() >= 8 && !c.contains_key(&key) {
+        c.clear();
+    }
     let v = c.entry(key).or_default();
     v.push(chain);
-    if v.len() > 4 {
+    if v.len() > if text.is_some() { 1 } else { 4 } {
         v.remove(0);
     }
     if c.len() > 256 {

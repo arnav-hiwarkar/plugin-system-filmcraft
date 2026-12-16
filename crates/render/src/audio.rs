@@ -351,6 +351,29 @@ fn effected(item: &TrackItem, src: SourceAudio, a0: i64, n: usize, sr: u32, w: u
     if crate::audio_fx::has_effects(item) { crate::audio_fx::process_for_source(item, a0, n, sr, &read, source) } else { read(a0, n) }
 }
 
+pub fn audio_chain_input(item: &TrackItem, src: &filmcraft_media::SharedSource, start: i64, frames: usize, sr: u32) -> Result<Vec<f32>, &'static str> {
+    if frames == 0
+        || frames > 4096
+        || !(8000..=192000).contains(&sr)
+        || item.speed != 1.0
+        || item.reverse
+        || item.effects.iter().any(|e| e.effect == crate::remix::EFFECT)
+    {
+        return Err("Use a normal-speed audio clip and a valid preview block.");
+    }
+    let decoded = std::cell::Cell::new(false);
+    let read = |offset, len| {
+        let audio = src.audio_stream(item.audio_stream, offset, len, sr).ok()?;
+        decoded.set(!audio.channels.is_empty() && audio.channels.iter().all(|ch| ch.len() >= len));
+        Some(audio)
+    };
+    let channels = raw_channels(item, &read, start, frames, sr, 2);
+    if !decoded.get() {
+        return Err("Could not decode audio for this clip.");
+    }
+    Ok(channels[0].iter().zip(&channels[1]).flat_map(|(&l, &r)| [l, r]).collect())
+}
+
 /// One clip's own signal for timeline samples `[start, start + frames)` (sequence rate): clip gain
 /// and clip effects, without Volume / Channel Volume / Panner, transitions or Mute (silence outside
 /// the clip). Loudness Auto-Match and ducking analyse this. `None` when the clip has no audio

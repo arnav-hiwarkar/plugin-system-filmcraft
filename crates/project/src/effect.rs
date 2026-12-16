@@ -154,6 +154,23 @@ pub struct EffectInstance {
     pub optical_stack: Option<Arc<str>>,
 }
 
+pub const AUDIO_CHAIN: &str = "craft_audio_chain";
+
+fn audio_chain_def() -> &'static EffectDef {
+    static DEF: OnceLock<EffectDef> = OnceLock::new();
+    DEF.get_or_init(|| EffectDef {
+        id: AUDIO_CHAIN,
+        name: "Audio Chain",
+        kind: EffectKind::Audio,
+        category: &["Audio Effects"],
+        params: Vec::new(),
+        intrinsic: false,
+        accelerated: false,
+        float32: true,
+        yuv: false,
+    })
+}
+
 pub const OPTICAL_STACK: &str = "optical_stack";
 pub const OPTICAL_STRENGTH: &str = "strength";
 
@@ -243,7 +260,16 @@ pub fn unpack_steps(s: &str) -> Option<Vec<[f32; 4]>> {
 
 impl EffectInstance {
     pub fn def(&self) -> Option<&'static EffectDef> {
-        if self.effect == OPTICAL_STACK { Some(optical_stack_def()) } else { find_effect(&self.effect) }
+        match self.effect.as_str() {
+            AUDIO_CHAIN => Some(audio_chain_def()),
+            OPTICAL_STACK => Some(optical_stack_def()),
+            _ => find_effect(&self.effect),
+        }
+    }
+    pub fn new_audio_chain(text: String) -> Self {
+        let mut effect = audio_chain_def().instance();
+        effect.params.insert("chain".into(), Param::new(ParamValue::Text(text)));
+        effect
     }
     pub fn new_optical_stack(stack: Arc<str>, strength: f64) -> Self {
         let mut effect = optical_stack_def().instance();
