@@ -285,6 +285,17 @@ pub fn rgbf_to_yuv420_8(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut Vec<
 /// The planes are resized to `w * h` and `ceil(w / 2) * ceil(h / 2)`. A `rgb` slice of the wrong
 /// length, a zero size or a size whose arithmetic overflows is an error.
 pub fn rgbf_to_yuv420_10(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) -> Result<()> {
+    write_yuv420_10(rgb, w, h, m, [y, u, v], std::convert::identity)
+}
+
+pub(crate) fn write_yuv420_10<T: Copy + Send>(
+    rgb: &[f32],
+    w: usize,
+    h: usize,
+    m: Matrix,
+    [y, u, v]: [&mut Vec<T>; 3],
+    pack: impl Fn(u16) -> T + Sync,
+) -> Result<()> {
     let Matrix { kr, kb } = m;
     let bad = || ExportError::Encode(format!("a {w}x{h} HDR picture needs w*h*3 floats, got {}", rgb.len()));
     let px = w.checked_mul(h).ok_or_else(bad)?;
@@ -294,39 +305,39 @@ pub fn rgbf_to_yuv420_10(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut Vec
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let kg = 1.0 - kr - kb;
     let (sb, sr) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr));
-    y.clear();
-    y.resize(px, 0);
-    u.clear();
-    u.resize(cw * ch, 0);
-    v.clear();
-    v.resize(cw * ch, 0);
+    y.resize(px, pack(0));
+    u.resize(cw * ch, pack(0));
+    v.resize(cw * ch, pack(0));
     let unit = |x: f32| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
-    let code = |x: f32| x.round().clamp(4.0, 1019.0) as u16;
-    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
-        let rows = yr.len() / w;
-        let mut us = vec![0f32; cw];
-        let mut vs = vec![0f32; cw];
-        let mut cnt = vec![0f32; cw];
-        for (dy, yrow) in yr.chunks_exact_mut(w).enumerate().take(rows) {
-            let row = cy * 2 + dy;
-            let Some(src) = rgb.get(row * w * 3..(row + 1) * w * 3) else { continue };
-            for (x, (&[r, g, b], yo)) in src.as_chunks::<3>().0.iter().zip(yrow.iter_mut()).enumerate() {
-                let (r, g, b) = (unit(r), unit(g), unit(b));
-                let yy = kr * r + kg * g + kb * b;
-                *yo = code(64.0 + 876.0 * yy);
-                if let (Some(a), Some(c), Some(n)) = (us.get_mut(x / 2), vs.get_mut(x / 2), cnt.get_mut(x / 2)) {
-                    *a += (b - yy) / sb;
-                    *c += (r - yy) / sr;
-                    *n += 1.0;
+    let code = |x: f32| pack(x.round().clamp(4.0, 1019.0) as u16);
+    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each_init(
+        || [vec![0f32; cw], vec![0f32; cw], vec![0f32; cw]],
+        |[us, vs, cnt], (cy, (yr, (ur, vr)))| {
+            let rows = yr.len() / w;
+            us.fill(0.0);
+            vs.fill(0.0);
+            cnt.fill(0.0);
+            for (dy, yrow) in yr.chunks_exact_mut(w).enumerate().take(rows) {
+                let row = cy * 2 + dy;
+                let Some(src) = rgb.get(row * w * 3..(row + 1) * w * 3) else { continue };
+                for (x, (&[r, g, b], yo)) in src.as_chunks::<3>().0.iter().zip(yrow.iter_mut()).enumerate() {
+                    let (r, g, b) = (unit(r), unit(g), unit(b));
+                    let yy = kr * r + kg * g + kb * b;
+                    *yo = code(64.0 + 876.0 * yy);
+                    if let (Some(a), Some(c), Some(n)) = (us.get_mut(x / 2), vs.get_mut(x / 2), cnt.get_mut(x / 2)) {
+                        *a += (b - yy) / sb;
+                        *c += (r - yy) / sr;
+                        *n += 1.0;
+                    }
                 }
             }
-        }
-        for (cx, (uo, vo)) in ur.iter_mut().zip(vr.iter_mut()).enumerate() {
-            let n = cnt.get(cx).copied().unwrap_or(1.0).max(1.0);
-            *uo = code(512.0 + 896.0 * us.get(cx).copied().unwrap_or(0.0) / n);
-            *vo = code(512.0 + 896.0 * vs.get(cx).copied().unwrap_or(0.0) / n);
-        }
-    });
+            for (cx, (uo, vo)) in ur.iter_mut().zip(vr.iter_mut()).enumerate() {
+                let n = cnt.get(cx).copied().unwrap_or(1.0).max(1.0);
+                *uo = code(512.0 + 896.0 * us.get(cx).copied().unwrap_or(0.0) / n);
+                *vo = code(512.0 + 896.0 * vs.get(cx).copied().unwrap_or(0.0) / n);
+            }
+        },
+    );
     Ok(())
 }
 

@@ -287,12 +287,17 @@ fn pick_encoder(
     let _ = take_hw_encode_decline();
     let mut first_failure: Option<ExportError> = None;
     let mut reasons = Vec::new();
+    if format == Format::Av1
+        && (settings.av1_encoder == crate::Av1Encoder::Software
+            || (settings.av1_encoder == crate::Av1Encoder::Auto && settings.bitrate_mode == BitrateMode::Crf))
+    {
+        return crate::svt::open(w, h, rate, settings).map(|encoder| (encoder, None));
+    }
     for fac in factories {
         let answer = fac(format, w, h, rate, settings);
         if let Some(why) = take_hw_encode_decline() {
             reasons.push(why);
-        } else if format == Format::H264
-            && settings.hardware_encoding == HardwareEncoding::Auto
+        } else if (format == Format::Av1 || (format == Format::H264 && settings.hardware_encoding == HardwareEncoding::Auto))
             && let Some(Err(e)) = &answer
         {
             reasons.push(e.to_string());
@@ -304,6 +309,18 @@ fn pick_encoder(
             }
             None => {}
         }
+    }
+    if format == Format::Av1 {
+        let why = if reasons.is_empty() { "hardware AV1 encoder not available on this host".to_string() } else { reasons.join(", ") };
+        if settings.av1_encoder == crate::Av1Encoder::Hardware {
+            return Err(ExportError::Unsupported(format!("Hardware AV1 required. {why}")));
+        }
+        if !crate::software_av1_available() {
+            return Err(ExportError::Unsupported(format!("{why}. {}", crate::svt::unavailable())));
+        }
+        return crate::svt::open(w, h, rate, settings)
+            .map(|encoder| (encoder, (!reasons.is_empty()).then_some(why.clone())))
+            .map_err(|e| ExportError::Encode(format!("{why}. Software AV1 also failed: {e}")));
     }
     Err(first_failure.unwrap_or_else(|| {
         if reasons.is_empty() {
@@ -329,7 +346,7 @@ impl Exporter {
         // HDR sequences export HDR (H.264 / ProRes / DNxHR / APV, and H.265 where a registered encoder
         // writes Main 10) unless SDR is asked for; elsewhere H.265 is tone-mapped 8-bit SDR
         let pipe = q.settings.color;
-        let hdr_out = hdr_output(pipe.working.is_hdr(), settings.sdr, settings.video_format(), crate::hdr_available);
+        let hdr_out = hdr_output(pipe.working.is_hdr(), settings.sdr, settings.video_format(), |format| settings.can_encode_hdr(format));
         let mut settings = settings.clone();
         settings.signal = match (hdr_out, pipe.working) {
             (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal::PQ,
@@ -918,6 +935,38 @@ mod tests {
             Ok(_) => panic!("the walk took an encoder"),
             Err(e) => e,
         }
+    }
+
+    #[test]
+    fn av1_encoder_selection_respects_explicit_choices_and_preserves_declines() {
+        use crate::Av1Encoder;
+        let mut settings = ExportSettings { format: Format::Av1, ..Default::default() };
+        let pick = |factories: &[EncoderFactory], s: &ExportSettings| pick_encoder(factories, Format::Av1, 64, 64, FrameRate::FPS_24, s);
+        assert_eq!(taken(pick(&[takes_in_hardware], &settings)).0.hardware(), Some("NVENC"));
+        let (encoder, reason) = taken(pick(&[fails, takes], &settings));
+        let warning = software_fallback(&settings, encoder.as_ref(), reason).unwrap();
+        assert!(warning.contains("the driver said no") && warning.contains("software AV1"), "{warning}");
+        settings.av1_encoder = Av1Encoder::Hardware;
+        let e = error_of(pick(&[fails, fails_other], &settings)).to_string();
+        assert!(e.contains("the driver said no") && e.contains("other driver said no"), "{e}");
+        settings.bitrate_mode = BitrateMode::Crf;
+        assert!(settings.validate().unwrap_err().to_string().contains("no CRF mode"));
+        settings.av1_encoder = Av1Encoder::Software;
+        settings.bitrate_mode = BitrateMode::Vbr1Pass;
+        settings.bitrate_kbps = 75;
+        assert_eq!(settings.resolve(64, 64, FrameRate::FPS_24, 48000).target_kbps, 75);
+        settings.max_bitrate_kbps = Some(100);
+        let e = error_of(pick(&[takes_in_hardware], &settings)).to_string();
+        assert!(e.contains("maximum bitrate"), "{e}");
+        settings.av1_encoder = Av1Encoder::Auto;
+        let e = error_of(pick(&[fails], &settings)).to_string();
+        assert!(e.contains("the driver said no"), "{e}");
+        if crate::software_av1_available() {
+            assert!(e.contains("maximum bitrate"), "{e}");
+        }
+        settings.bitrate_mode = BitrateMode::Crf;
+        let e = error_of(pick(&[takes_in_hardware], &settings)).to_string();
+        assert!(e.contains("maximum bitrate"), "{e}");
     }
 
     /// A factory that *fails* must not stop the walk: the next factory may be the one that can

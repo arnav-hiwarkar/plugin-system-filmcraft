@@ -354,6 +354,8 @@ pub struct ExportSettings {
     /// byte-reproducible like the built-in encoder's (`determinism_tests`).
     #[serde(default)]
     pub hardware_encoding: HardwareEncoding,
+    #[serde(default)]
+    pub av1_encoder: super::Av1Encoder,
     /// Composite the exported frames on the GPU instead of the CPU reference renderer (Export ▸
     /// GPU rendering: Auto / Off, Off by default). Off = the CPU reference renderer exactly.
     #[serde(default)]
@@ -485,6 +487,7 @@ impl Default for ExportSettings {
             multipass: false,
             spatial_aq: false,
             hardware_encoding: HardwareEncoding::default(),
+            av1_encoder: super::Av1Encoder::default(),
             gpu_rendering: GpuRendering::Off,
             max_bitrate_kbps: None,
             adaptive_bitrate: None,
@@ -562,8 +565,11 @@ impl ExportSettings {
         if self.format == Format::Av1 && self.bitrate_mode == BitrateMode::Vbr2Pass {
             return Err(ExportError::Unsupported("AV1 export has no two-pass mode. Choose one-pass VBR.".into()));
         }
-        if self.format == Format::Av1 && crate::software_av1_available() && (self.bitrate_mode == BitrateMode::Crf || !crate::registered_available(Format::Av1))
-        {
+        if self.software_av1_only() {
+            if !crate::software_av1_available() {
+                let reason = if self.bitrate_mode == BitrateMode::Crf { "AV1 has no CRF mode on hardware." } else { "Software AV1 encoder not available." };
+                return Err(ExportError::Unsupported(format!("{reason} {}", crate::svt::unavailable())));
+            }
             return crate::svt::validate(self).map(|_| ());
         }
         if self.bitrate_mode == BitrateMode::Crf {
@@ -571,7 +577,7 @@ impl ExportSettings {
                 return Err(ExportError::Unsupported("H.265 export has no CRF mode: choose CBR, VBR or CQP".into()));
             }
             if self.format == Format::Av1 {
-                return Err(ExportError::Unsupported("AV1 has no CRF mode without the optional software AV1 encoder".into()));
+                return Err(ExportError::Unsupported("Hardware AV1 has no CRF mode. Choose software AV1 or one-pass VBR.".into()));
             }
             if !self.crf.is_finite() || !(0.0..=51.0).contains(&self.crf) {
                 return Err(ExportError::Unsupported("CRF must be between 0 and 51".into()));

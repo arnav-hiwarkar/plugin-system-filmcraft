@@ -1,7 +1,6 @@
 //! Optional software AV1. Registered platform encoders get first refusal.
 use super::{
-    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, Format, FrameRate, Matrix, Multiplexer, Result, SampleEntry,
-    VideoEncoder,
+    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FrameRate, Matrix, Multiplexer, Result, SampleEntry, VideoEncoder,
 };
 use craft_encode::{Config, Packet, Rate, Svt};
 use filmcraft_isobmff::Av1Config;
@@ -35,15 +34,21 @@ pub(crate) fn validate(s: &ExportSettings) -> Result<Rate> {
     }
 }
 
-pub(crate) fn factory(format: Format, w: u32, h: u32, fps: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
-    (format == Format::Av1 && craft_encode::available()).then(|| open(w, h, fps, s))
+pub(crate) fn unavailable() -> &'static str {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        "Software AV1 requires a macOS or Linux host."
+    } else if std::env::var_os("CRAFT_SVT_AV1").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        "Start the host with CRAFT_SVT_AV1=1 to enable software AV1."
+    } else {
+        "SvtAv1EncApp was not found in a supported system location."
+    }
 }
 
 fn error(e: std::io::Error) -> ExportError {
     ExportError::Encode(format!("SVT-AV1: {e}"))
 }
 
-fn open(width: u32, height: u32, fps: FrameRate, s: &ExportSettings) -> Result<Box<dyn VideoEncoder>> {
+pub(crate) fn open(width: u32, height: u32, fps: FrameRate, s: &ExportSettings) -> Result<Box<dyn VideoEncoder>> {
     if s.pixel_aspect.is_some_and(|(n, d)| n != d) {
         return Err(ExportError::Unsupported("Software AV1 requires square pixels".into()));
     }
@@ -81,7 +86,7 @@ fn entry(svt: &Svt, c: Config) -> Result<SampleEntry> {
 #[derive(Default)]
 struct Planes {
     bytes: [Vec<u8>; 3],
-    words: [Vec<u16>; 3],
+    words: [Vec<[u8; 2]>; 3],
 }
 
 impl Planes {
@@ -98,12 +103,8 @@ impl Planes {
             (10, Some(rgb)) if rgb.len() == w * h * 3 => {
                 let [y, u, v] = &mut self.words;
                 let (kr, kb) = ColorSignal::PQ.kr_kb();
-                super::rgbf_to_yuv420_10(rgb, w, h, Matrix::new(kr, kb), y, u, v)?;
-                for (to, from) in self.bytes.iter_mut().zip(&self.words) {
-                    to.clear();
-                    to.reserve(from.len() * 2);
-                    to.extend(from.iter().flat_map(|v| v.to_le_bytes()));
-                }
+                super::convert::write_yuv420_10(rgb, w, h, Matrix::new(kr, kb), [y, u, v], u16::to_le_bytes)?;
+                return Ok(self.words.each_ref().map(|plane| plane.as_flattened()));
             }
             _ => return Err(ExportError::Unsupported("Software AV1 needs RGBA8 for 8-bit SDR or RGB floats for 10-bit HDR".into())),
         }
@@ -145,7 +146,7 @@ mod tests {
 
     #[test]
     fn software_rates_and_container_are_checked_before_launch() {
-        let mut s = ExportSettings { format: Format::Av1, bitrate_kbps: 8000, ..Default::default() };
+        let mut s = ExportSettings { format: crate::Format::Av1, bitrate_kbps: 8000, ..Default::default() };
         assert!(matches!(validate(&s), Ok(Rate::Kbps(8000))));
         s.multiplexer = Multiplexer::Mkv;
         assert!(validate(&s).unwrap_err().to_string().contains("MP4"));
@@ -164,6 +165,23 @@ mod tests {
         }
         s.crf = 63.0;
         assert!(matches!(validate(&s), Ok(Rate::Crf(63))));
+    }
+
+    #[test]
+    fn av1_hdr_reused_planes_match_native_words() {
+        let c = Config { width: 6, height: 4, depth: 10, fps_num: 24, fps_den: 1, color: [9, 18, 9], keyint: 48, rate: Rate::Crf(32), level: None };
+        let mut planes = Planes::default();
+        let (kr, kb) = ColorSignal::HLG.kr_kb();
+        for offset in [0, 17, 55] {
+            let rgb: Vec<_> = (0..72).map(|i| ((i + offset) % 73) as f32 / 72.0).collect();
+            let frame = EncoderFrame { width: 6, height: 4, rgba: &[], hdr: Some(&rgb), index: 0 };
+            let mut expected = [Vec::new(), Vec::new(), Vec::new()];
+            let [y, u, v] = &mut expected;
+            super::super::rgbf_to_yuv420_10(&rgb, 6, 4, Matrix::new(kr, kb), y, u, v).unwrap();
+            for (got, words) in planes.convert(&frame, c).unwrap().into_iter().zip(expected) {
+                assert_eq!(got, words.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]

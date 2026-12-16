@@ -85,6 +85,37 @@ pub enum HardwareEncoding {
     Auto,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Av1Encoder {
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
+impl ExportSettings {
+    pub fn software_av1_only(&self) -> bool {
+        self.format == Format::Av1
+            && match self.av1_encoder {
+                Av1Encoder::Software => true,
+                Av1Encoder::Hardware => false,
+                Av1Encoder::Auto => self.bitrate_mode == BitrateMode::Crf || (crate::software_av1_available() && !crate::registered_available(Format::Av1)),
+            }
+    }
+
+    pub fn can_encode_hdr(&self, format: Format) -> bool {
+        if format == Format::Av1 {
+            match self.av1_encoder {
+                Av1Encoder::Hardware => return crate::registry::registered_hdr_available(format),
+                Av1Encoder::Software => return crate::software_av1_available(),
+                Av1Encoder::Auto => {}
+            }
+        }
+        crate::hdr_available(format)
+    }
+}
+
 /// Whether the picture of an export may be composited on the GPU (`filmcraft-gpu`'s off-screen
 /// compositor) instead of the CPU reference renderer. Auto = use the GPU when the app registered
 /// a GPU frame renderer and the machine has an adapter; the CPU result is the fallback either
@@ -615,7 +646,7 @@ impl ExportSettings {
             Some(bpp) if bpp > 0.0 => ((w as f64 * h as f64 * fps * bpp as f64) / 1000.0).round() as u32,
             _ => self.bitrate_kbps,
         }
-        .max(if self.format == Format::Av1 && crate::software_av1_available() && !crate::registered_available(Format::Av1) { 1 } else { 100 });
+        .max(if self.software_av1_only() { 1 } else { 100 });
         let max = match self.bitrate_mode {
             BitrateMode::Cbr => target,
             _ => self.max_bitrate_kbps.filter(|m| *m >= target).unwrap_or_else(|| (u64::from(target) * 3 / 2).min(u64::from(u32::MAX)) as u32),
@@ -809,8 +840,8 @@ impl ExportSettings {
                     v += &format!(", keyframe every {} frames", r.keyint);
                 }
                 Format::Av1 => {
-                    let profile = if crate::hdr_available(Format::Av1) { "AV1 Main / 10-bit for HDR" } else { "AV1 Main" };
-                    let software = crate::software_av1_available() && (self.bitrate_mode == BitrateMode::Crf || !crate::registered_available(Format::Av1));
+                    let profile = if self.can_encode_hdr(Format::Av1) { "AV1 Main / 10-bit for HDR" } else { "AV1 Main" };
+                    let software = self.software_av1_only();
                     let encoder = if software { "software" } else { "hardware" };
                     v += &format!(", {profile} ({encoder} encoder), {}", self.bitrate_mode.label());
                     v += &match self.bitrate_mode {
