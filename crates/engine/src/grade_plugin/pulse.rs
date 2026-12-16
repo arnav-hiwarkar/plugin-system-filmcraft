@@ -7,7 +7,7 @@ use filmcraft_time::{FrameRate, Tick};
 use std::{collections::VecDeque, sync::Arc};
 
 const THUMBNAIL_SIDE: f32 = 144.0;
-const CACHED_THUMBNAILS: usize = 8;
+const CACHED_THUMBNAILS: usize = 9;
 const CACHED_PREVIEWS: usize = 3;
 const IMAGE_SEQUENCE_DECODE_CANDIDATES: usize = 8;
 
@@ -33,12 +33,17 @@ pub struct PulseEdit {
     pub first: i64,
     pub last: i64,
     pub radius: u32,
+    pub median_radius: u32,
+    pub comparison_radius: u32,
     pub fade: u32,
     pub protect: bool,
 }
 
 impl PulseEdit {
     pub(super) fn validate(self, range: PulseRange) -> Result<(), &'static str> {
+        if self.median_radius > 12 || !(1..=4).contains(&self.comparison_radius) {
+            return Err("Choose a median radius of 0–12 frames and a filmstrip radius of 1–4 frames.");
+        }
         if self.first < range.first || self.last > range.last || self.first > self.last || self.radius > 12 || self.fade > 60 {
             return Err("Choose an ordered exposure range inside this clip, smoothing up to 12 frames and fades up to 60 frames.");
         }
@@ -46,27 +51,48 @@ impl PulseEdit {
     }
 
     pub(super) fn shape(self, range: PulseRange, curve: &mut Curve, stop: &impl Fn() -> bool) -> Result<(), &'static str> {
-        let input = curve.stops.clone();
+        let mut input = curve.stops.clone();
+        let active = |frame: i64| {
+            if (self.first..=self.last).contains(&frame) == self.protect {
+                None
+            } else if !self.protect {
+                Some((self.first, self.last, (frame - self.first).min(self.last - frame)))
+            } else if frame < self.first {
+                Some((range.first, self.first - 1, self.first - frame))
+            } else {
+                Some((self.last + 1, range.last, frame - self.last))
+            }
+        };
+        let window = |frame: i64, radius: i64, curve: &Curve| {
+            let (left, right, distance) = active(frame)?;
+            let (_, shot) = range.shot_at(frame, curve);
+            let start = frame.saturating_sub(radius).max(left).max(*shot.start());
+            let end = frame.saturating_add(radius).min(right).min(*shot.end());
+            Some((start, end, distance))
+        };
+        if self.median_radius > 0 {
+            let mut samples = Vec::with_capacity(25);
+            for (index, value) in input.iter_mut().enumerate() {
+                if stop() {
+                    return Err("Preview cancelled.");
+                }
+                let Some((start, end, _)) = window(range.first + index as i64, i64::from(self.median_radius), curve) else { continue };
+                samples.clear();
+                samples.extend_from_slice(&curve.stops[(start - range.first) as usize..=(end - range.first) as usize]);
+                samples.sort_unstable_by(f32::total_cmp);
+                *value = samples[(samples.len() - 1) / 2].midpoint(samples[samples.len() / 2]);
+            }
+        }
         for (index, value) in input.iter().enumerate() {
             if stop() {
                 return Err("Preview cancelled.");
             }
             let frame = range.first + index as i64;
-            if (self.first..=self.last).contains(&frame) == self.protect {
+            let radius = i64::from(self.radius);
+            let Some((start, end, distance)) = window(frame, radius, curve) else {
                 curve.stops[index] = 0.0;
                 continue;
-            }
-            let (_, shot) = range.shot_at(frame, curve);
-            let radius = i64::from(self.radius);
-            let (left, right, distance) = if !self.protect {
-                (self.first, self.last, (frame - self.first).min(self.last - frame))
-            } else if frame < self.first {
-                (range.first, self.first - 1, self.first - frame)
-            } else {
-                (self.last + 1, range.last, frame - self.last)
             };
-            let start = frame.saturating_sub(radius).max(left).max(*shot.start());
-            let end = frame.saturating_add(radius).min(right).min(*shot.end());
             let mut weighted = 0.0;
             let mut total = 0.0;
             for neighbor in start..=end {
@@ -84,7 +110,7 @@ impl PulseEdit {
 pub(super) struct ReviewFrame {
     pub range: PulseRange,
     pub frame: i64,
-    pub filmstrip: bool,
+    pub comparison_radius: u32,
 }
 
 impl Cache {
@@ -133,11 +159,15 @@ impl Cache {
         let scale = (THUMBNAIL_SIDE / sequence.settings.width.max(sequence.settings.height).max(1) as f32).min(1.0);
         let frame = review.frame;
         let mut originals = Vec::new();
-        if review.filmstrip {
+        if review.comparison_radius > 0 {
+            let radius = i64::from(review.comparison_radius);
             let (_, shot) = review.range.shot_at(frame, curve);
-            let first = frame.saturating_sub(1).max(*shot.start());
-            let last = frame.saturating_add(1).min(*shot.end());
+            let first = frame.saturating_sub(radius).max(*shot.start());
+            let last = frame.saturating_add(radius).min(*shot.end());
             for neighbor in first..=last {
+                if stopped(cancelled) {
+                    return Err("Preview cancelled.".into());
+                }
                 let image =
                     cached_image::<CACHED_THUMBNAILS>(&mut self.original, neighbor, || clip_image(provider, target, rate.tick_of(neighbor), scale, cancelled))?;
                 originals.push((neighbor, image));
@@ -158,6 +188,9 @@ impl Cache {
         let image = self.proposed(frame, scale == target.scale, || render_proposed(frame, target.scale))?;
         let mut comparison = Vec::with_capacity(originals.len());
         for (frame, original) in originals {
+            if stopped(cancelled) {
+                return Err("Preview cancelled.".into());
+            }
             let proposed = self.proposed(frame, true, || render_proposed(frame, scale))?;
             if original.size != proposed.size {
                 return Err("The Pulse comparison frames have different sizes.".into());
@@ -518,15 +551,115 @@ mod tests {
         curve.stops = vec![1., 0., 1., 0., -1., -1., -1., 1.];
         curve.boundaries = vec![4];
         let range = PulseRange { first: 10, last: 17, playhead: 11 };
-        let edit = PulseEdit { first: 11, last: 16, radius: 1, fade: 1, protect: false };
+        let edit = PulseEdit { first: 11, last: 16, radius: 1, median_radius: 0, comparison_radius: 1, fade: 1, protect: false };
         assert!(PulseEdit { last: 18, ..edit }.validate(range).is_err());
         assert!(edit.shape(range, &mut curve, &|| true).is_err());
         edit.shape(range, &mut curve, &|| false).unwrap();
         assert_eq!(curve.stops, [0., 0., 0.5, 1. / 3., -1., -1., 0., 0.]);
         curve.stops = vec![1., 1., -1., -1., 1., 1., -1., -1.];
-        let protected = PulseEdit { first: 12, last: 15, radius: 4, fade: 2, protect: true };
+        let protected = PulseEdit { first: 12, last: 15, radius: 4, median_radius: 0, comparison_radius: 1, fade: 2, protect: true };
         protected.shape(range, &mut curve, &|| false).unwrap();
         assert_eq!(curve.stops, [1., 0.5, 0., 0., 0., 0., -0.5, -1.]);
+    }
+
+    #[test]
+    fn pulse_review_median_clips_at_cuts_and_protected_frames() {
+        use super::{PulseEdit, PulseRange, Reading};
+        let reading = Reading::measure(32, 32, &vec![0.5; 32 * 32 * 4]).unwrap();
+        let mut curve = craft_plugin_lab::pulse::Pulse { radius: 2, max_stops: 1.0, cut: 0.65, strength: 1.0 }.correct(&[reading; 10], None).unwrap();
+        let range = PulseRange { first: 40, last: 49, playhead: 40 };
+        curve.boundaries = vec![4, 9];
+        curve.stops = vec![0., 1., 0., 0., -1., -0.5, 1., 0.25, 0.75, -1.];
+        let edit = PulseEdit { first: 46, last: 46, protect: true, median_radius: 12, comparison_radius: 4, radius: 2, fade: 0 };
+        assert!(PulseEdit { median_radius: 13, ..edit }.validate(range).is_err());
+        assert!(PulseEdit { comparison_radius: 5, ..edit }.validate(range).is_err());
+        assert!(edit.shape(range, &mut curve, &|| true).is_err());
+        edit.shape(range, &mut curve, &|| false).unwrap();
+        assert_eq!(curve.stops, [0., 0., 0., 0., -0.75, -0.75, 0., 0.5, 0.5, -1.]);
+        curve.stops = vec![1., 0., 0., 1., 0., 0., 0., 0., 0., 0.];
+        PulseEdit { first: 41, last: 42, protect: false, ..edit }.shape(range, &mut curve, &|| false).unwrap();
+        assert!(curve.stops.iter().all(|&v| v == 0.));
+    }
+
+    #[test]
+    fn pulse_review_wide_window_requires_consent_and_persists_one_filtered_grade() {
+        use super::PulseEdit;
+        use crate::media_test_util::{Signal, movie_fixture};
+        let tmp = tempfile::tempdir().unwrap();
+        let movie = tmp.path().join("dip.mov");
+        movie_fixture(&movie, DemoScene::OceanSunset, (128, 72), filmcraft_time::FrameRate::FPS_24, 18, 0, Signal::ExposureDip(8));
+        let mut s = Session::default();
+        s.execute("file.newSequence", json!({"width":128,"height":72,"fps":24})).unwrap();
+        let item = s.execute("file.import", json!({"paths":[movie]})).unwrap()["items"][0].as_u64().unwrap();
+        s.execute("timeline.place", json!({"item":item,"track":"V1","seconds":0.0})).unwrap();
+        let id = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+        s.execute("timeline.select", json!({"clips":[id.0]})).unwrap();
+        s.set_playhead(filmcraft_time::Tick::ZERO);
+        let recipe = Recipe::new("org.example.window", [1, 0, 0], Settings::Pulse { radius: 4, max_stops: 1., cut: 0.65, strength: 1. }).unwrap();
+        let path = tmp.path().join("window.craftplugin");
+        std::fs::write(&path, recipe.pack().unwrap()).unwrap();
+        let effects = |s: &Session| s.active_sequence().unwrap().video_tracks[0].items[0].effects.clone();
+        let before = effects(&s);
+        let target = Target::capture(&s).unwrap();
+        let consent = target.import(&mut s, Some(&path)).unwrap();
+        let range = consent.pulse_range().unwrap();
+        let frame = range.first + 8;
+        let edit = PulseEdit { first: range.first, last: range.last, protect: false, median_radius: 2, comparison_radius: 4, radius: 0, fade: 0 };
+        let mut access = PulseAccess { measure: true, signals: false, neighbors: false, filmstrip: true };
+        {
+            let mut limited = consent.enable(&s, access).unwrap();
+            for edit in [PulseEdit { median_radius: 0, ..edit }, PulseEdit { comparison_radius: 1, ..edit }] {
+                assert!(limited.preview(&s, &[], 1., PreviewView::ExposureRange { frame, edit }, || {}).is_err());
+            }
+        }
+        access.neighbors = true;
+        access.filmstrip = false;
+        {
+            let mut limited = target.import(&mut s, Some(&path)).unwrap().enable(&s, access).unwrap();
+            assert!(limited.preview(&s, &[], 1., PreviewView::ExposureRange { frame, edit }, || {}).is_err());
+        }
+        access.filmstrip = true;
+        let mut enabled = target.import(&mut s, Some(&path)).unwrap().enable(&s, access).unwrap();
+        let mut request = |frame, edit| {
+            let (tx, rx) = mpsc::channel();
+            let job = enabled
+                .preview(&s, &[], 1., PreviewView::ExposureRange { frame, edit }, move || {
+                    let _ = tx.send(());
+                })
+                .unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            let mut result = job.poll().unwrap().unwrap();
+            enabled.accept_preview(&s, &mut result).unwrap();
+            result
+        };
+        let start = request(range.first, edit);
+        assert_eq!(start.comparison.first().unwrap().frame, range.first);
+        assert!(start.comparison.iter().all(|p| p.frame <= range.first + 4));
+        let raw = request(frame, PulseEdit { median_radius: 0, ..edit });
+        let narrow = request(frame, PulseEdit { comparison_radius: 1, ..edit });
+        let filtered = request(frame, edit);
+        assert_ne!(raw.curve().unwrap().stops, filtered.curve().unwrap().stops);
+        assert!(std::ptr::eq(narrow.curve().unwrap(), filtered.curve().unwrap()));
+        assert_eq!(filtered.comparison.iter().map(|p| p.frame).collect::<Vec<_>>(), (frame - 4..=frame + 4).collect::<Vec<_>>());
+        assert!(filtered.comparison.iter().all(|p| p.difference.is_some() == (p.frame != frame)));
+        assert_eq!(effects(&s), before);
+        let expected = filtered.curve().unwrap().stops.clone();
+        enabled.apply(&mut s, filtered).unwrap();
+        let applied = effects(&s);
+        assert_eq!(applied.len(), before.len() + 1);
+        let keys = &applied.last().unwrap().params["exposure"].keyframes;
+        assert_eq!(keys.len(), expected.len());
+        for (key, value) in keys.iter().zip(expected) {
+            assert_eq!(key.value, filmcraft_project::ParamValue::Float(f64::from(value)));
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(effects(&s), before);
+        s.execute("edit.redo", json!({})).unwrap();
+        let saved = tmp.path().join("filtered.fcproj");
+        s.execute("file.saveAs", json!({"path":saved})).unwrap();
+        let mut fresh = Session::default();
+        fresh.execute("file.open", json!({"path":saved})).unwrap();
+        assert_eq!(effects(&fresh), applied);
     }
 
     #[test]
@@ -677,7 +810,8 @@ mod tests {
                 let controls = enabled.package().defaults();
                 if spike_filter && movie == &dip {
                     let range = enabled.pulse_range().unwrap();
-                    let edit = super::PulseEdit { first: range.first, last: range.first, radius: 3, fade: 1, protect: false };
+                    let edit =
+                        super::PulseEdit { first: range.first, last: range.first, radius: 3, median_radius: 0, comparison_radius: 1, fade: 1, protect: false };
                     let view = PreviewView::ExposureRange { frame: range.first, edit };
                     let (done, ready) = mpsc::channel();
                     let job = enabled

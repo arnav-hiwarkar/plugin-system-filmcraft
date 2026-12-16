@@ -233,6 +233,7 @@ impl Consent {
             offer: self.offer,
             recipe: self.recipe,
             filmstrip,
+            neighbors: access.neighbors,
             request: None,
             pulse_cache: pulse::Cache::default(),
             grade_snapshot: None,
@@ -246,6 +247,7 @@ pub struct Enabled {
     offer: Offer,
     recipe: ClipRecipe,
     filmstrip: bool,
+    neighbors: bool,
     request: Option<Arc<()>>,
     pulse_cache: pulse::Cache,
     grade_snapshot: Option<GradeSnapshot>,
@@ -397,6 +399,12 @@ impl Enabled {
         let (view, edit) = match view {
             PreviewView::ExposureRange { frame, edit } => {
                 edit.validate(self.pulse_range().ok_or(STALE)?)?;
+                if (edit.median_radius > 0 || edit.comparison_radius > 1) && !self.neighbors {
+                    return Err("Allow adjacent frame measurements before filtering or widening the filmstrip.".into());
+                }
+                if edit.comparison_radius > 1 && !self.filmstrip {
+                    return Err("Allow a private filmstrip before widening the comparison.".into());
+                }
                 (PreviewView::Pulse { frame }, Some(edit))
             }
             other => (other, None),
@@ -420,7 +428,14 @@ impl Enabled {
         let mut pulse_controls = pulse_control_key(&settings, values);
         if let Some(edit) = edit {
             let range = self.pulse_range().ok_or(STALE)?;
-            pulse_controls.extend([(edit.first - range.first) as u32, (edit.last - range.first) as u32, edit.radius, edit.fade, u32::from(edit.protect)]);
+            pulse_controls.extend([
+                (edit.first - range.first) as u32,
+                (edit.last - range.first) as u32,
+                edit.radius,
+                edit.median_radius,
+                edit.fade,
+                u32::from(edit.protect),
+            ]);
         }
         let grade_controls = if matches!(self.recipe, ClipRecipe::Grade) {
             std::iter::once(strength.to_bits()).chain(values.iter().map(|v| v.to_bits())).collect()
@@ -432,7 +447,7 @@ impl Enabled {
         let target = self.target.clone();
         let name = self.offer.status.id.clone();
         let recipe = self.recipe.clone();
-        let filmstrip = self.filmstrip;
+        let comparison_radius = if self.filmstrip { edit.map_or(1, |edit| edit.comparison_radius) } else { 0 };
         let request = Arc::new(());
         self.request = Some(request.clone());
         let mut grade_snapshot = self.grade_snapshot.take();
@@ -517,7 +532,7 @@ impl Enabled {
                     };
                     let (size, rgba, comparison) =
                         if let (Some(range), Some(frame), Proposal::Exposure(curve)) = (recipe.pulse_range(), sequence_frame, &proposal) {
-                            let review = pulse::ReviewFrame { range, frame, filmstrip };
+                            let review = pulse::ReviewFrame { range, frame, comparison_radius };
                             let (image, comparison) = pulse_cache.render(&mut provider, &target, review, curve, &name, &cancelled)?;
                             (image.size, image.rgba, comparison)
                         } else if let Proposal::Optics(optical) = &proposal {

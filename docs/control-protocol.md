@@ -222,8 +222,9 @@ brightness in EV. The lower bars show the selected correction relative to its ne
 Vertical lines mark inferred cuts, and the shaded span follows the selected shot. Choose
 **Preview review frame** to render that frame privately. If you allowed the private filmstrip before
 enabling, it shows original and proposed grades in time order for the review frame and its
-immediate neighbors. The grid stops at the selected trim and any inferred cut, with at most six
-144-pixel thumbnails. The package sees measurements only. The editor playhead stays where it was.
+immediate neighbors. With adjacent measurements also approved, set **Filmstrip frames each way**
+to include up to four frames on either side. The grid stops at the selected trim and any
+inferred cut, with at most nine 144-pixel frames per row. The package sees measurements only. The editor playhead stays where it was.
 Apply inserts one Color Grading effect with editable controls, leaving other clips and audio alone.
 A proposal with every channel at neutral cannot be applied. Cancel discards all measurements. Shot detection can
 mistake rapid motion or intentional flashes for cuts.
@@ -562,8 +563,7 @@ its edges and smoothing excludes the protected frames. Other grading channels st
 
 With **Allow a private before-and-after filmstrip**, each available adjacent thumbnail also shows
 the absolute RGB difference between its proposed image and the proposed review frame, amplified
-four times. Motion and exposure changes can both appear here. FilmCraft uses the same three or
-fewer reduced frames inside one shot. The package never receives these images.
+four times. Motion and exposure changes can both appear here. FilmCraft uses the same reduced frames inside one shot. The package never receives these images.
 
 ### Named plugin variations
 
@@ -579,7 +579,14 @@ range. Pulse uses adjacent readings within the same detected shot. The **Adjacen
 section shows the available neighbors for the review frame and identifies unavailable neighbors at
 cuts and trim edges.
 
-Only programs declaring these measurements request the additional analysis. The kit computes the statistics during the same pass over the scaled picture and reuses the selected clip’s readings for neighbors. No audio, full frames or media handles enter the program.
+Under **Exposure range and smoothing**, **Median radius** needs adjacent measurement
+permission. At zero it leaves the proposed values alone. At 1–12 it takes the median of the
+original exposure corrections up to that many frames on each side, averaging the center
+pair for even windows. This runs before triangular smoothing and fades. It respects shot
+and active range boundaries and leaves protected frames neutral. A single flash can vanish
+from the curve, so inspect the graph before applying. Only the resulting native grading
+keys persist after closing the review.
+The kit computes the statistics during the same pass over the scaled picture and reuses the selected clip’s readings for neighbors. No audio, full frames or media handles enter the program.
 
 ### Authored microphone ranges
 

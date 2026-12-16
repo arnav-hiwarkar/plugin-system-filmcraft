@@ -104,28 +104,30 @@ fn show_sdr_sample(ui: &mut egui::Ui, sample: &SdrTextures) {
 
 fn show_comparison(ui: &mut egui::Ui, comparison: &[ComparisonTextures]) {
     ui.label(tl!("Within this shot · differences compare the proposed frames to the review frame"));
-    ui.columns(comparison.len(), |columns| {
-        for (ui, pair) in columns.iter_mut().zip(comparison) {
-            let frame = pair.frame;
-            let width = ui.available_width().clamp(1.0, 144.0);
-            ui.label(tlf!("Frame {frame}", frame));
-            for (texture, label, alt) in [
-                (&pair.original.handle, tl!("Original"), tlf!("Original frame {frame}", frame)),
-                (&pair.proposed.handle, tl!("Proposed"), tlf!("Proposed grade, frame {frame}", frame)),
-            ] {
-                ui.label(label);
-                ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(width, 144.0)).alt_text(alt));
+    for row in comparison.chunks(3) {
+        ui.columns(comparison.len().min(3), |columns| {
+            for (ui, pair) in columns.iter_mut().zip(row) {
+                let frame = pair.frame;
+                let width = ui.available_width().clamp(1.0, 144.0);
+                ui.label(tlf!("Frame {frame}", frame));
+                for (texture, label, alt) in [
+                    (&pair.original.handle, tl!("Original"), tlf!("Original frame {frame}", frame)),
+                    (&pair.proposed.handle, tl!("Proposed"), tlf!("Proposed grade, frame {frame}", frame)),
+                ] {
+                    ui.label(label);
+                    ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(width, 144.0)).alt_text(alt));
+                }
+                if let Some(delta) = &pair.difference {
+                    ui.label(tl!("Difference ×4"));
+                    ui.add(
+                        egui::Image::from_texture(&delta.handle)
+                            .max_size(egui::vec2(width, 144.0))
+                            .alt_text(tlf!("Absolute RGB difference from review frame to frame {frame}, amplified four times", frame)),
+                    );
+                }
             }
-            if let Some(delta) = &pair.difference {
-                ui.label(tl!("Difference ×4"));
-                ui.add(
-                    egui::Image::from_texture(&delta.handle)
-                        .max_size(egui::vec2(width, 144.0))
-                        .alt_text(tlf!("Absolute RGB difference from review frame to frame {frame}, amplified four times", frame)),
-                );
-            }
-        }
-    });
+        });
+    }
 }
 
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
@@ -271,9 +273,9 @@ impl GradeDialog {
                 }
                 if let (Some(range), Some(edit)) = (enabled.pulse_range(), &mut self.exposure) {
                     let shot = self.preview.as_ref().and_then(Preview::curve).map(|curve| range.shot_at(self.review_frame, curve).1);
-                    strip::edit_range(ui, range, self.review_frame, edit, shot);
+                    strip::edit_range(ui, range, self.review_frame, edit, shot, self.pulse_access);
                     if self.exposure != self.reviewed {
-                        ui.label(tl!("Exposure range changed. Preview again to update the graph and enable Apply."));
+                        ui.label(tl!("Review settings changed. Preview again to update the graph and enable Apply."));
                     }
                 }
                 let preview_label = if enabled.is_pulse() || enabled.is_optics() { tl!("Preview review frame") } else { tl!("Preview") };
@@ -345,8 +347,9 @@ impl GradeDialog {
                     if package.required.frame_signals || package.required.neighbors {
                         ui.checkbox(&mut self.pulse_access.signals, tl!("Allow color, tonal range and shot measurements"));
                     }
+                    ui.checkbox(&mut self.pulse_access.neighbors, tl!("Allow adjacent frame measurements"));
+                    ui.label(tl!("FilmCraft can filter exposure corrections up to 12 frames each way within a shot."));
                     if package.required.neighbors {
-                        ui.checkbox(&mut self.pulse_access.neighbors, tl!("Allow previous and next frame measurements"));
                         ui.label(tl!("Pulse receives measurements from adjacent frames within the selected trim and the same detected shot."));
                     }
                     if package.required.outputs {
@@ -356,7 +359,7 @@ impl GradeDialog {
                     }
                     ui.checkbox(&mut self.pulse_access.filmstrip, tl!("Allow a private before-and-after filmstrip"));
                     ui.label(tl!(
-                        "FilmCraft compares the review frame with up to two adjacent frames in the same shot and trim, including amplified differences."
+                        "Compare one frame each way within the shot and trim, or up to four each way with adjacent access. Images and differences stay in FilmCraft."
                     ));
                 } else if package.required.optics {
                     ui.label(tl!("Review Strength keyframes on this clip before applying one Optical Stack."));
@@ -444,7 +447,15 @@ impl GradeDialog {
                 self.strength_keys.clear();
                 self.review_frame =
                     enabled.optical_range().map(|range| range.playhead).or_else(|| enabled.pulse_range().map(|range| range.playhead)).unwrap_or(0);
-                self.exposure = enabled.pulse_range().map(|range| PulseEdit { first: range.first, last: range.last, radius: 0, fade: 0, protect: false });
+                self.exposure = enabled.pulse_range().map(|range| PulseEdit {
+                    first: range.first,
+                    last: range.last,
+                    radius: 0,
+                    median_radius: 0,
+                    comparison_radius: 1,
+                    fade: 0,
+                    protect: false,
+                });
                 self.reviewed = None;
                 self.enabled = Some(enabled);
                 self.action = Some(Action::Preview);

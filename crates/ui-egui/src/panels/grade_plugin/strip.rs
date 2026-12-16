@@ -138,6 +138,7 @@ pub(super) fn edit_range(
     frame: i64,
     edit: &mut filmcraft_engine::grade_plugin::PulseEdit,
     shot: Option<std::ops::RangeInclusive<i64>>,
+    access: filmcraft_engine::grade_plugin::PulseAccess,
 ) {
     ui.collapsing(tl!("Exposure range and smoothing"), |ui| {
         ui.checkbox(&mut edit.protect, tl!("Protect marked frames from exposure correction"));
@@ -169,11 +170,20 @@ pub(super) fn edit_range(
                 edit.last = range.last;
                 edit.fade = 0;
                 edit.radius = 0;
+                edit.median_radius = 0;
+                edit.comparison_radius = 1;
                 edit.protect = false;
             }
         });
         ui.add(egui::Slider::new(&mut edit.first, range.first..=edit.last).text(tl!("First frame")));
         ui.add(egui::Slider::new(&mut edit.last, edit.first..=range.last).text(tl!("Last frame")));
+        if access.neighbors {
+            ui.add(egui::Slider::new(&mut edit.median_radius, 0..=12).text(tl!("Median radius (frames)")));
+            ui.label(tl!("Remove isolated exposure corrections before smoothing. Zero keeps the original corrections."));
+            if access.filmstrip {
+                ui.add(egui::Slider::new(&mut edit.comparison_radius, 1..=4).text(tl!("Filmstrip frames each way")));
+            }
+        }
         ui.add(egui::Slider::new(&mut edit.radius, 0..=12).text(tl!("Smooth within shot (radius in frames)")));
         ui.add(egui::Slider::new(&mut edit.fade, 0..=60).text(tl!("Fade at each end (frames)")));
     });
