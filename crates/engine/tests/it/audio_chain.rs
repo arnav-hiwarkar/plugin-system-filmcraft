@@ -110,7 +110,7 @@ fn audio_chain_long_echo_seeks_and_stereo_wav_export_match_continuous_mix() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::default();
     s.execute("file.newSequence", json!({"name":"Echo mix","audio":2,"video":1})).unwrap();
-    let frames = 14 * 48000;
+    let frames = 65 * 48000;
     let mut pcm = vec![0.0; frames * 2];
     pcm[200..202].copy_from_slice(&[0.7, -0.4]);
     let mut place = |track: &str, samples: &[f32]| {
@@ -122,16 +122,22 @@ fn audio_chain_long_echo_seeks_and_stereo_wav_export_match_continuous_mix() {
     let clip = place("A1", &pcm);
     pcm.fill(0.0);
     pcm[2 * 48000 + 30] = 0.25;
+    pcm[2 * 62 * 48000 + 30] = 0.25;
     place("A2", &pcm);
+    drop(pcm);
     s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
     let path = dir.path().join("echo.json");
-    std::fs::write(&path, r#"{"version":1,"stages":[{"Echo":{"delay_ms":500,"feedback":0.75,"mix":0.5}}]}"#).unwrap();
+    std::fs::write(&path, r#"{"version":1,"stages":[{"Echo":{"delay_ms":1000,"feedback":0.95,"mix":0.5}}]}"#).unwrap();
     preview(&s, &path).apply(&mut s).unwrap();
     let provider = s.media.provider(s.project.clone(), s.services.clone());
     let mix_at = |start, n| filmcraft_render::audio::mix_sequence(&s.project, s.active_sequence().unwrap(), start, n, &provider).channels;
     let reference = mix_at(0, frames);
     assert!(reference[0][48000 + 15] > 0.1);
-    for second in [12, 13, 11] {
+    assert!(reference[0][62 * 48000 + 15] > 0.1);
+    for channel in &reference {
+        assert!(channel[62 * 48000 + 100].abs() > 0.001);
+    }
+    for second in [12, 13, 11, 62, 64, 61] {
         let start = second * 48000 - 37;
         let seek = mix_at(start as i64, 777);
         for (actual, expected) in seek.iter().zip(&reference) {
@@ -139,7 +145,7 @@ fn audio_chain_long_echo_seeks_and_stereo_wav_export_match_continuous_mix() {
             assert_eq!(actual, &expected[start..start + 777]);
         }
     }
-    for start in [0, 12 * 48000] {
+    for start in [0, 62 * 48000, 12 * 48000] {
         let path = dir.path().join(format!("mixed-{start}.wav"));
         let mut settings = ExportSettings {
             format: Format::Wav,

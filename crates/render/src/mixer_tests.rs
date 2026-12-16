@@ -1061,12 +1061,13 @@ fn a_stretched_clip_aligns_on_the_channels_it_plays() {
 
 #[test]
 fn audio_chain_bounds_cold_history_and_reuses_only_matching_forward_state() {
-    use crate::audio_fx::{MAX_CHAIN_SECONDS, process_for_source};
+    use crate::audio_fx::process_for_source;
     use filmcraft_project::EffectInstance;
     use std::cell::Cell;
 
     let mut rig = Rig::new(&[dc]);
     let mut item = rig.track(0).items[0].clone();
+    item.start = Tick(2938 * TICKS_PER_SECOND);
     item.duration = Tick(3600 * TICKS_PER_SECOND);
     item.effects.push(EffectInstance::new_audio_chain(r#"{"version":1,"stages":[{"Echo":{"delay_ms":500,"feedback":0.75,"mix":0.5}}]}"#.into()));
     let source = rig.map.0.get(&item.item).unwrap();
@@ -1084,10 +1085,24 @@ fn audio_chain_bounds_cold_history_and_reuses_only_matching_forward_state() {
     };
     let pull = |clip: &filmcraft_project::TrackItem, pos| process_for_source(clip, pos, 100, rate as u32, &read, Some(source), &|| true);
     pull(&item, start);
-    assert!(count.replace(0) <= (MAX_CHAIN_SECONDS * rate) as usize + 100);
+    assert_eq!(count.replace(0), (62 * rate) as usize + 100);
     assert!(pull(&item, start + rate)[0][0] > 0.0);
     assert_eq!(count.replace(0), rate as usize);
     item.source_in = Tick(TICKS_PER_SECOND);
     pull(&item, start + rate + 100);
-    assert!(count.get() > rate as usize);
+    assert_eq!(count.replace(0), (63 * rate) as usize + 200);
+    pull(&item, start + 84 * rate);
+    assert_eq!(count.replace(0), (83 * rate) as usize - 100);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort = |at, n| {
+        if n != 0 {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        read(at, n)
+    };
+    let result = filmcraft_media::cancel::with_cancel(&cancelled, || process_for_source(&item, start, 100, rate as u32, &abort, Some(source), &|| true));
+    assert!(result.iter().flatten().all(|&x| x == 0.0));
+    assert_eq!(count.replace(0), 4096);
+    pull(&item, start + rate);
+    assert_eq!(count.get(), (63 * rate) as usize + 100);
 }
