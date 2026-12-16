@@ -134,6 +134,8 @@ pub(crate) struct Pipeline {
     /// The registered frame renderers (GPU compositors) when the setting allows and factories
     /// provide them; pooled because `frame` runs on several export threads at once.
     renderer: Option<RendererPool>,
+    gpu_requested: bool,
+    cpu_used: std::sync::atomic::AtomicBool,
     pub seq: ItemId,
     /// Output frame rate (frame `f` is at `rate.tick_of(f)`).
     pub rate: FrameRate,
@@ -231,7 +233,8 @@ impl Pipeline {
         } else {
             None
         };
-        let renderer = if settings.gpu_rendering == GpuRendering::Off {
+        let gpu_requested = settings.gpu_rendering == GpuRendering::Auto;
+        let renderer = if !gpu_requested || !pipe.is_plain() {
             None
         } else {
             // Four renderers: as fast as one per worker (measured on 16 threads, where more only
@@ -261,6 +264,8 @@ impl Pipeline {
             && geom.content.is_none_or(|c| c == (w as usize, h as usize));
         Ok(Pipeline {
             renderer,
+            gpu_requested,
+            cpu_used: std::sync::atomic::AtomicBool::new(false),
             seq_rate: q.settings.frame_rate,
             start_tc: q.start_timecode,
             drop_frame: q.settings.drop_frame,
@@ -280,6 +285,26 @@ impl Pipeline {
             overlay,
             rgba8_direct,
         })
+    }
+
+    pub(crate) fn render_warning(&self) -> Option<&'static str> {
+        if !self.cpu_used.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if self.renderer.is_some() {
+            Some("GPU Rendering was requested. The CPU composited one or more frames.")
+        } else if self.project.sequence(self.seq).is_some_and(|q| !q.settings.color.is_plain()) {
+            Some("GPU Rendering was requested. HDR and wide-gamut sequences use CPU compositing.")
+        } else {
+            Some("GPU Rendering was requested. No GPU renderer was available, so the CPU composited the frames.")
+        }
+    }
+
+    fn note_cpu_render(&self) {
+        if self.gpu_requested {
+            self.cpu_used.store(true, std::sync::atomic::Ordering::Relaxed);
+            note_gpu_fallback();
+        }
     }
 
     pub fn try_frame(&self, f: i64, sources: &dyn SourceProvider) -> Result<(Vec<u8>, Vec<f32>)> {
@@ -320,7 +345,7 @@ impl Pipeline {
                 return (rgba, Vec::new());
             }
             // a frame the renderer did not draw (a transition, an error): the CPU reference renders it
-            note_gpu_fallback();
+            self.note_cpu_render();
             return self.finish(filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources), t);
         }
         let gpu = match pool {
@@ -340,9 +365,7 @@ impl Pipeline {
                 img
             }
             None => {
-                if self.renderer.is_some() {
-                    note_gpu_fallback();
-                }
+                self.note_cpu_render();
                 filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources)
             }
         };

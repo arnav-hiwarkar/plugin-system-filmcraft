@@ -132,7 +132,9 @@ fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider,
                 pending.store(true, Ordering::Relaxed);
             }
             let frame = frame?;
-            if let Some(prepare) = prepare {
+            if let Some(prepare) = prepare
+                && !pending.load(Ordering::Relaxed)
+            {
                 let index = u64::try_from(fi - f0).unwrap_or(u64::MAX);
                 prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba: &frame.0, hdr: pipe.float_frames.then_some(frame.1.as_slice()), index });
             }
@@ -284,15 +286,32 @@ fn pick_encoder(
     // a reason left on this thread by an earlier request is not this export's
     let _ = take_hw_encode_decline();
     let mut first_failure: Option<ExportError> = None;
+    let mut reasons = Vec::new();
     for fac in factories {
-        match fac(format, w, h, rate, settings) {
-            Some(Ok(enc)) => return Ok((enc, take_hw_encode_decline())),
-            Some(Err(e)) if first_failure.is_none() => first_failure = Some(e),
-            Some(Err(_)) => {}
+        let answer = fac(format, w, h, rate, settings);
+        if let Some(why) = take_hw_encode_decline() {
+            reasons.push(why);
+        } else if format == Format::H264
+            && settings.hardware_encoding == HardwareEncoding::Auto
+            && let Some(Err(e)) = &answer
+        {
+            reasons.push(e.to_string());
+        }
+        match answer {
+            Some(Ok(enc)) => return Ok((enc, (!reasons.is_empty()).then(|| reasons.join(", ")))),
+            Some(Err(e)) => {
+                first_failure.get_or_insert(e);
+            }
             None => {}
         }
     }
-    Err(first_failure.unwrap_or_else(|| ExportError::Unsupported(format!("{} encoder not available yet", format.label()))))
+    Err(first_failure.unwrap_or_else(|| {
+        if reasons.is_empty() {
+            ExportError::Unsupported(format!("{} encoder not available yet", format.label()))
+        } else {
+            ExportError::Unsupported(format!("{} encoding declined ({})", format.label(), reasons.join(", ")))
+        }
+    }))
 }
 
 impl Exporter {
@@ -614,8 +633,9 @@ impl Exporter {
             let _ = self.venc.flush()?;
             let stats = self.venc.pass_stats().ok_or_else(|| ExportError::Encode("two-pass statistics missing".into()))?;
             self.settings.h264_pass = H264Pass::Second(stats);
-            // the same request as the analysis pass's: a hardware encoder declines it again, already reported
-            self.venc = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?.0;
+            let (venc, declined) = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?;
+            self.warnings = software_fallback(&self.settings, venc.as_ref(), declined).into_iter().collect();
+            self.venc = venc;
 
             self.first_pass = false;
             self.next = self.f0;
@@ -667,15 +687,14 @@ impl Exporter {
         note_stage(Stage::Finish, finishing.elapsed());
         let secs = self.t0.elapsed().as_secs_f64();
         let nframes = self.frames();
+        if let Some(why) = self.pipe.render_warning() {
+            self.warnings.push(why.into());
+        }
         if !self.settings.part_of_batch {
-            progress.finished.store(true, Ordering::Relaxed);
-            // The status says which encoder wrote the file: a hardware encoder that declined leaves the
-            // software encoder to write it, and the reason belongs in the line the user reads.
             let encoder = format!("{} {}", self.venc.hardware().unwrap_or("software"), self.settings.video_format().label());
-            progress.set_status(match self.warnings.first() {
-                Some(why) => format!("Done in {secs:.1}s ({encoder} - {why})"),
-                None => format!("Done in {secs:.1}s ({encoder})"),
-            });
+            let detail = if self.warnings.is_empty() { encoder } else { format!("{encoder} - {}", self.warnings.join(" ")) };
+            progress.set_status(format!("Done in {secs:.1}s ({detail})"));
+            progress.finished.store(true, Ordering::Relaxed);
         }
         Ok(Step::Done(Report {
             path: self.settings.path.clone(),
@@ -760,7 +779,7 @@ impl Exporter {
     fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, sources: &dyn SourceProvider) -> Result<Encoded> {
         if self.first_pass {
             for (k, frame) in frames.into_iter().enumerate() {
-                timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), f + k as i64))?;
+                timed(Stage::Encode, || self.encode(&frame, f + k as i64))?;
             }
             return Ok(Encoded::Done);
         }
@@ -788,7 +807,7 @@ impl Exporter {
         let mut mixed = mixed.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
             let fi = f + k as i64;
-            let packets = timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), fi))?;
+            let packets = timed(Stage::Encode, || self.encode(&frame, fi))?;
             self.queued.extend(packets);
             if cuts.contains(&(fi + 1)) {
                 timed(Stage::Mux, || -> Result<()> {
@@ -805,19 +824,14 @@ impl Exporter {
         Ok(Encoded::Done)
     }
 
-    fn encode(&mut self, frames: &[(Vec<u8>, Vec<f32>)], f: i64) -> Result<Vec<EncodedPacket>> {
-        let mut packets = Vec::new();
-        for (k, (rgba, hdr)) in frames.iter().enumerate() {
-            let fr = EncoderFrame {
-                width: self.pipe.w,
-                height: self.pipe.h,
-                rgba,
-                hdr: self.pipe.float_frames.then_some(hdr.as_slice()),
-                index: (f - self.f0) as u64 + k as u64,
-            };
-            packets.extend(self.venc.encode(&fr)?);
-        }
-        Ok(packets)
+    fn encode(&mut self, (rgba, hdr): &Frame, f: i64) -> Result<Vec<EncodedPacket>> {
+        self.venc.encode(&EncoderFrame {
+            width: self.pipe.w,
+            height: self.pipe.h,
+            rgba,
+            hdr: self.pipe.float_frames.then_some(hdr.as_slice()),
+            index: (f - self.f0) as u64,
+        })
     }
 }
 
@@ -938,6 +952,18 @@ mod tests {
         // and with no hardware encoder at all (no driver), Auto still says the software encoder ran
         let warning = software_fallback(&auto, venc.as_ref(), declined);
         assert_eq!(warning.as_deref(), Some("hardware encoding is Auto, but no hardware H.264 encoder is available here; the software encoder ran"));
+    }
+
+    #[test]
+    fn encoder_declines_follow_the_request_and_preserve_each_reason() {
+        let auto = ExportSettings { format: Format::H264, hardware_encoding: HardwareEncoding::Auto, ..Default::default() };
+        let (enc, reasons) = taken(pick_encoder(&[factory(fails), factory(declines), factory(takes)], Format::H264, 64, 64, FrameRate::FPS_24, &auto));
+        let warning = software_fallback(&auto, enc.as_ref(), reasons).unwrap();
+        assert!(warning.contains("the driver said no") && warning.contains("NVENC: two-pass VBR"), "{warning}");
+        let err = error_of(pick_encoder(&[factory(declines)], Format::Hevc, 64, 64, FrameRate::FPS_24, &auto));
+        assert!(err.to_string().contains("NVENC: two-pass VBR"));
+        let (_, reasons) = taken(pick_encoder(&[factory(takes)], Format::H264, 64, 64, FrameRate::FPS_24, &auto));
+        assert!(reasons.is_none());
     }
 
     /// A hardware encoder that runs, or an export that asked for none, has nothing to warn about.

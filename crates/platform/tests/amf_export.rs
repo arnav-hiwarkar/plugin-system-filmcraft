@@ -154,6 +154,7 @@ fn test_amf_hevc_export_and_decode() {
     let report = export(&p, seq, &settings, &m, &Progress::default()).expect("AMF HEVC export failed");
     let after = hw_encode_stats();
     assert_eq!(report.encoder.as_deref(), Some("AMD AMF"), "the report names the encoder that ran");
+    assert_eq!(report.encoder_id, "amf");
     assert!(report.warnings.is_empty(), "no software-fallback warning: {:?}", report.warnings);
 
     assert!(after.sessions > before.sessions, "AMF session was not recorded");
@@ -202,6 +203,7 @@ fn test_amf_h264_export_and_decode() {
 
     let before = hw_encode_stats();
     let report = export(&p, seq, &settings, &m, &Progress::default()).expect("AMF H.264 export failed");
+    assert_eq!(report.encoder_id, "amf");
     let after = hw_encode_stats();
     assert_eq!(report.encoder.as_deref(), Some("AMD AMF"), "the report names the encoder that ran");
     assert!(report.warnings.is_empty(), "no software-fallback warning: {:?}", report.warnings);

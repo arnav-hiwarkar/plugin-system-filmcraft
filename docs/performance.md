@@ -4,6 +4,31 @@
 and `.md` (options and sections: [testing.md](testing.md) §5). Agents read live counters with
 `perf.stats` ([control-protocol.md](control-protocol.md)).
 
+## Video export acceleration
+
+GPU Rendering controls compositing. Hardware Encoding controls compression. Both
+default to Off for H.264. For example, set `gpuRendering` to `"auto"` and
+`hardwareEncoding` to `"off"` to try GPU compositing with software H.264.
+Reverse those settings for CPU compositing with a hardware encoder where supported.
+Neither setting changes the source decoder.
+
+For H.264, Auto tries the registered platform encoders and then software if it
+can honor the settings. Two-pass VBR uses software. CQP requires a compatible
+hardware encoder. H.265 and AV1 require hardware even with the H.264 toggle off.
+An unsupported request can fail before encoding. A failure after writing begins
+does not switch encoders midstream.
+
+Check the completed video report's `encoder` and `encoder_id` for the writer
+(`software`, `videotoolbox`, `nvenc` or `amf`). The optional `warnings` list
+reports software fallback separately from CPU compositing. An HDR or wide-gamut
+sequence always composites on the CPU and skips GPU renderer setup, even for
+SDR output. Other sequences may use the CPU for individual frames.
+
+AV1 export currently needs a successful NVENC probe on Windows. FilmCraft requests
+`av1-decode` from craft-video at `9ed0b22`. That revision offers its own
+`av1-encode` and optional rav1e via `av1-large-encode`. It has no SVT-AV1 API.
+The presence of rav1e in the lockfile does not register a software video encoder.
+
 ## Interactive builds and redraw work
 
 For interactive editing, build with `cargo build --release -p filmcraft` (speech-to-text included) and

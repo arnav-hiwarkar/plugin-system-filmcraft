@@ -80,7 +80,7 @@ pub(crate) use run::sound_span;
 pub use run::{export, export_range, frame_span, on_own_threads, validate_range};
 pub use stats::{
     GpuRenderStats, HwEncodeStats, Stage, export_lock_wait, gpu_render_stats, hw_encode_stats, note_gpu_fallback, note_gpu_frame, note_hw_encode_declined,
-    note_hw_encode_declined_by, note_hw_encode_frame, note_hw_encode_session, note_stage, reset_export_lock_wait, stage_times, timed,
+    note_hw_encode_declined_by, note_hw_encode_frame, note_hw_encode_session, note_stage, record_hw_encode_decline, reset_export_lock_wait, stage_times, timed,
 };
 pub(crate) use stats::{note_lock_wait, take_hw_encode_decline};
 pub use still_encode::{encode_png, encode_still, encode_still_with, encode_still_with_quality};
@@ -177,13 +177,12 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder: Option<String>,
     /// A stable identifier of the encoder that wrote the stream: "software", "nvenc",
-    /// "videotoolbox", "media_foundation". A consumer compares this; `encoder` is the
+    /// "amf", "videotoolbox", "media_foundation". A consumer compares this; `encoder` is the
     /// readable text. An image sequence, and every report that is not an export, leaves it
     /// empty.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub encoder_id: String,
-    /// What the user should know about how the export ran: hardware encoding asked for, but the
-    /// software encoder ran instead (and why, when the hardware encoder said).
+    /// Encoder and compositor fallbacks during this export.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

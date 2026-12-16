@@ -534,6 +534,22 @@ fn gpu_hook_declining_and_producing() {
     assert_eq!(std::fs::read(tmp("off000.png")).unwrap(), std::fs::read(tmp("auto-declined000.png")).unwrap(), "declined GPU export must be byte-equal to Off");
     crate::reset_frame_renderers_for_tests();
     mk(&tmp("auto-empty.png"), Some(true));
+    let both = ExportSettings {
+        format: Format::H264,
+        path: tmp("both-auto.mp4"),
+        gpu_rendering: crate::GpuRendering::Auto,
+        hardware_encoding: HardwareEncoding::Auto,
+        range: Some(TimeRange::new(Tick::ZERO, FrameRate::FPS_24.tick_of(2))),
+        ..Default::default()
+    };
+    let progress = Progress::default();
+    let report = export(&p, seq, &both, &m, &progress).unwrap();
+    assert_eq!(report.encoder_id, "software");
+    let status = progress.status.lock().unwrap();
+    for stage in ["hardware encoding", "GPU Rendering"] {
+        assert!(report.warnings.iter().any(|w| w.contains(stage)), "{stage}");
+        assert!(status.contains(stage), "{status:?}");
+    }
     assert_eq!(std::fs::read(tmp("off000.png")).unwrap(), std::fs::read(tmp("auto-empty000.png")).unwrap(), "empty registry must behave like Off");
 
     // 2. Producing renderer: counters up and its picture reaches the export.
@@ -793,7 +809,6 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
 
     // 7e. HDR output (`hdr_out == true`) -> bypasses `render_rgba8`:
     //     - On a Rec.2100 PQ sequence, `export()` sets `hdr_out = true` (`rgba8_direct = false`)
-    //       and `is_cpu_frame` sends the wide-gamut frame to the CPU (`rgba8_calls == 0`).
     //     - On `Pipeline::new(..., hdr_out = true)`, `!hdr_out` directly disables `rgba8_direct`
     //       so `pipe.frame(...)` calls float `render` (`f32_calls == 1, rgba8_calls == 0`) and
     //       encodes HDR floats.
@@ -805,11 +820,18 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
     RENDER_F32_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
     RENDER_RGBA8_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
     RGBA8_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
-    crate::register_frame_renderer(|| Some(Box::new(FinalFrameRenderer) as Box<dyn FrameRenderer>));
+    static HDR_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    crate::register_frame_renderer(|| {
+        HDR_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(Box::new(FinalFrameRenderer) as Box<dyn FrameRenderer>)
+    });
     let mut s_hdr = ExportSettings { format: Format::ProRes, path: tmp("final-hdr.mov"), include_audio: false, ..Default::default() };
     s_hdr.range = Some(TimeRange::new(Tick::ZERO, FrameRate::FPS_24.tick_of(2)));
     s_hdr.gpu_rendering = crate::GpuRendering::Auto;
-    export(&hdr_p, seq, &s_hdr, &m, &Progress::default()).unwrap();
+    let report = export(&hdr_p, seq, &s_hdr, &m, &Progress::default()).unwrap();
+    assert_eq!(HDR_OPENS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(report.warnings.iter().any(|w| w.contains("CPU compositing")));
+    assert!(!report.warnings.iter().any(|w| w.contains("hardware encoding")));
     let f32_calls = RENDER_F32_CALLS.load(std::sync::atomic::Ordering::SeqCst);
     let rgba8_calls = RENDER_RGBA8_CALLS.load(std::sync::atomic::Ordering::SeqCst);
     let stats = gpu_render_stats();

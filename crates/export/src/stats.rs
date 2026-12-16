@@ -47,6 +47,11 @@ thread_local! {
 /// its report can say that the software encoder took over and why.
 pub fn note_hw_encode_declined_by(encoder: &str, why: &str) {
     note_hw_encode_declined();
+    record_hw_encode_decline(encoder, why);
+}
+
+/// Record a candidate's reason without counting a second decline for the same request.
+pub fn record_hw_encode_decline(encoder: &str, why: &str) {
     HW_DECLINE.set(Some(format!("{encoder}: {why}")));
 }
 

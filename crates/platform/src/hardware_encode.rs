@@ -30,6 +30,9 @@ pub fn config_for(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Result
     if s.format.is_mxf() {
         return Err("MXF carries an Annex B stream".into());
     }
+    if s.field_order != filmcraft_export::FieldOrder::Progressive {
+        return Err("interlaced output".into());
+    }
     if s.bitrate_mode == BitrateMode::Vbr2Pass || !matches!(s.h264_pass, H264Pass::Single) {
         return Err("two-pass encoding".into());
     }

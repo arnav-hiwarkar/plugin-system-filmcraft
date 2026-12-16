@@ -13,6 +13,9 @@ pub fn factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettin
     // AMF opens its device on the default adapter. Where an NVIDIA GPU with NVENC is present, it
     // takes H.264 and H.265 (an AMD iGPU as the default adapter must not get them).
     // The NVENC probe is cached, and warmed when the platform registers.
+    if format == Format::H264 && s.hardware_encoding == HardwareEncoding::Off {
+        return None;
+    }
     if matches!(format, Format::H264 | Format::Hevc) && crate::nvenc::hevc_available() {
         return None;
     }
@@ -39,6 +42,7 @@ fn factory_with(
         Ok(None) => return None,
         Err(why) => {
             log::info!("AMD AMF declined the {format:?} export: {why}");
+            filmcraft_export::record_hw_encode_decline("AMD AMF", &why);
             return None;
         }
     };
@@ -47,6 +51,7 @@ fn factory_with(
         Ok(s) => s,
         Err(why) => {
             log::info!("AMD AMF {:?} encoding declined: {why}", codec);
+            filmcraft_export::record_hw_encode_decline("AMD AMF", &why);
             return None;
         }
     };
@@ -94,6 +99,9 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
     }
     if s.bitrate_mode == BitrateMode::Crf {
         return Err("CRF (constant quality)".into());
+    }
+    if s.bitrate_mode == BitrateMode::Cqp {
+        return Err("CQP (constant quantizer)".into());
     }
     if codec == Codec::H264 && s.h264_intra_only {
         return Err("all-intra H.264".into());
@@ -233,6 +241,10 @@ impl VideoEncoder for AmfEncoder {
 
     fn hardware(&self) -> Option<&'static str> {
         Some("AMD AMF")
+    }
+
+    fn id(&self) -> &'static str {
+        "amf"
     }
 
     fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
@@ -480,6 +492,8 @@ mod factory_tests {
         for (what, format, s) in [
             ("H.264 CRF", Format::H264, ExportSettings { bitrate_mode: BitrateMode::Crf, ..auto() }),
             ("H.265 CRF", Format::Hevc, ExportSettings { bitrate_mode: BitrateMode::Crf, ..auto() }),
+            ("H.264 CQP", Format::H264, ExportSettings { bitrate_mode: BitrateMode::Cqp, ..auto() }),
+            ("H.265 CQP", Format::Hevc, ExportSettings { bitrate_mode: BitrateMode::Cqp, ..auto() }),
             ("all-intra H.264", Format::H264, ExportSettings { h264_intra_only: true, ..auto() }),
             ("two-pass VBR", Format::Hevc, ExportSettings { bitrate_mode: BitrateMode::Vbr2Pass, ..auto() }),
             ("non-square pixels, H.265", Format::Hevc, ExportSettings { pixel_aspect: Some((4, 3)), ..auto() }),
