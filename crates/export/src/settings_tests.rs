@@ -1443,14 +1443,27 @@ fn av1_is_an_mp4_format_that_needs_a_registered_encoder() {
     assert!(summary.video.contains("AV1 Main"), "{}", summary.video);
     let e = ExportSettings { bitrate_mode: BitrateMode::Vbr2Pass, ..a.clone() }.validate().unwrap_err();
     assert!(e.to_string().contains("two-pass"), "{e}");
-    let e = ExportSettings { bitrate_mode: BitrateMode::Crf, ..a.clone() }.validate().unwrap_err();
-    assert!(e.to_string().contains("no CRF mode"), "{e}");
     assert!(!Format::Av1.has_builtin_encoder());
-    assert!(!available(Format::Av1), "nothing registered an encoder for it");
+    assert_eq!(available(Format::Av1), software_av1_available(), "no platform encoder registered");
+    let crf = ExportSettings { bitrate_mode: BitrateMode::Crf, crf: 32.0, ..a.clone() };
     let (p, seq, m) = matte([0.0, 0.0, 1.0, 1.0], 160, 96, None);
-    let sc = Scratch::new("av1-missing");
-    let err = export(&p, seq, &ExportSettings { path: sc.path("x.mp4"), include_audio: false, ..a.clone() }, &m, &Progress::default()).unwrap_err().to_string();
-    assert!(err.contains("AV1") && err.contains("encoder not available"), "{err}");
+    let sc = Scratch::new("av1");
+    let path = sc.path("x.mp4");
+    if software_av1_available() {
+        let settings = ExportSettings { path: path.clone(), include_audio: false, ..crf };
+        let report = export(&p, seq, &settings, &m, &Progress::default()).unwrap();
+        assert_eq!(report.encoder_id, "svt_av1");
+        let file = filmcraft_isobmff::open(std::fs::read(path).unwrap()).unwrap();
+        let video = &file.tracks[0];
+        assert_eq!(video.samples.len(), 24);
+        let filmcraft_isobmff::CodecConfig::Av1(config) = &video.entries[0].codec else { panic!("expected AV1") };
+        assert!(!config.config_obus.is_empty(), "flush must replace the placeholder av1C");
+    } else {
+        let e = crf.validate().unwrap_err();
+        assert!(e.to_string().contains("no CRF mode"), "{e}");
+        let err = export(&p, seq, &ExportSettings { path, include_audio: false, ..a }, &m, &Progress::default()).unwrap_err().to_string();
+        assert!(err.contains("AV1") && err.contains("encoder not available"), "{err}");
+    }
 }
 
 #[test]

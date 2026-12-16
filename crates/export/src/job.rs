@@ -339,7 +339,11 @@ impl Exporter {
         // bake the derived bitrate / keyframe values in for the encoder factories
         let r = settings.resolve(q.settings.width, q.settings.height, q.settings.frame_rate, q.settings.sample_rate);
         settings.bitrate_kbps = r.target_kbps;
-        settings.max_bitrate_kbps = Some(r.max_kbps);
+        // AV1 hardware derives its own default maximum. Preserve None so software
+        // can distinguish an explicit cap (unsupported) from the default.
+        if settings.format != Format::Av1 {
+            settings.max_bitrate_kbps = Some(r.max_kbps);
+        }
         settings.keyframe_distance = Some(r.keyint);
         settings.adaptive_bitrate = None;
         let two_pass = settings.video_format() == Format::H264 && settings.bitrate_mode == BitrateMode::Vbr2Pass;
@@ -655,6 +659,11 @@ impl Exporter {
         let mut tail = std::mem::take(&mut self.queued);
         tail.extend(self.venc.flush()?);
         self.write_video(tail)?;
+        if let Some(mux) = self.mux.as_mut()
+            && let Some(entry) = self.venc.final_sample_entry()
+        {
+            mux.set_sample_entry(self.vt, entry).map_err(|e| ExportError::Io(e.to_string()))?;
+        }
         self.write_audio(mixed)?;
         if let Some(m) = self.mkv.as_mut()
             && let Some(a) = self.aenc.as_mut()

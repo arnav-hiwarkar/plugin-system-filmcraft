@@ -35,6 +35,10 @@ pub type PrepareAhead = std::sync::Arc<dyn Fn(&EncoderFrame) + Send + Sync>;
 pub trait VideoEncoder: Send {
     /// MP4/MOV sample entry (codec config) — may only be complete after the first frame.
     fn sample_entry(&self) -> SampleEntry;
+    /// Replace the initial MP4 entry when the configuration arrives at flush.
+    fn final_sample_entry(&self) -> Option<SampleEntry> {
+        None
+    }
     fn timescale(&self) -> u32;
     fn encode(&mut self, frame: &EncoderFrame) -> Result<Vec<EncodedPacket>>;
     fn flush(&mut self) -> Result<Vec<EncodedPacket>>;
@@ -59,7 +63,7 @@ pub trait VideoEncoder: Send {
         None
     }
     /// A stable identifier of the encoder for [`crate::Report::encoder_id`]: "software",
-    /// "nvenc", "videotoolbox", "media_foundation". Machine-readable where
+    /// "svt_av1", "nvenc", "videotoolbox", "media_foundation". Machine-readable where
     /// [`VideoEncoder::hardware`] is the display name, so a consumer can compare it without
     /// matching text. A hardware encoder that overrides `hardware` must override this too,
     /// or its export is reported as software.
@@ -96,7 +100,7 @@ pub type AudioEncoderFactory = fn(format: Format, sample_rate: u32, channels: u3
 
 pub(crate) fn video_factories() -> &'static RwLock<Vec<EncoderFactory>> {
     static F: OnceLock<RwLock<Vec<EncoderFactory>>> = OnceLock::new();
-    F.get_or_init(|| RwLock::new(vec![h264_factory, prores_factory, dnx_factory, apv_factory, mjpeg_factory]))
+    F.get_or_init(|| RwLock::new(vec![h264_factory, prores_factory, dnx_factory, apv_factory, mjpeg_factory, super::svt::factory]))
 }
 
 pub(crate) fn audio_factories() -> &'static RwLock<Vec<AudioEncoderFactory>> {
@@ -299,8 +303,11 @@ pub fn register_hdr_probe(format: Format, probe: fn() -> bool) {
     }
 }
 
-/// Whether a registered probe says the encoder of `format` writes HDR here (false without one).
+/// Whether an available encoder of `format` writes HDR here.
 pub fn hdr_available(format: Format) -> bool {
+    if format == Format::Av1 && crate::software_av1_available() {
+        return true;
+    }
     // the probes run outside the lock: one may take a while
     let probes: Vec<fn() -> bool> = hdr_probes().read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(f, _)| *f == format).map(|(_, p)| *p).collect();
     probes.into_iter().any(|p| p())
@@ -331,5 +338,10 @@ pub fn available(format: Format) -> bool {
     if !Format::ALL.contains(&format) {
         return false;
     }
-    format.has_builtin_encoder() || format_probes().read().unwrap_or_else(PoisonError::into_inner).iter().any(|(f, probe)| *f == format && probe())
+    format.has_builtin_encoder() || (format == Format::Av1 && crate::software_av1_available()) || registered_available(format)
+}
+
+/// Availability through a registered platform encoder alone.
+pub fn registered_available(format: Format) -> bool {
+    format_probes().read().unwrap_or_else(PoisonError::into_inner).iter().any(|(f, probe)| *f == format && probe())
 }

@@ -103,3 +103,21 @@ previews, proxies, scene detection): they name no encoder and leave the encoder 
 that an empty `Report` serialises without the fields, and that `note_hw_encode_declined_by` / `take_hw_encode_decline` belong to one export and
 that a later decline replaces an earlier one.
 
+
+## Optional software AV1 export
+
+Install SvtAv1EncApp in a location supported by craft-encode and start FilmCraft
+or its CLI with `CRAFT_SVT_AV1=1`. Without both, only platform AV1 encoders can
+enable AV1 export. The export panel and CLI preset list share the same probe.
+Platform encoders retain priority. The software encoder reports `svt_av1` in
+`encoder_id`.
+
+Choose AV1 and MP4. For example, with an active sequence, use
+`export out.mp4 --format av1 --settings '{"bitrateMode":"crf","crf":32}'`.
+Software accepts one-pass VBR (target up to 100 Mbps, no maximum) or integer
+CRF 1–63. MKV, CBR, constant QP and hardware rate controls require a capable
+platform encoder. Two-pass AV1 is unsupported.
+
+Software encodes progressive square-pixel 4:2:0 at 8 bits for SDR or 10 bits
+for PQ and HLG. Choose SDR to tone-map HDR. Use even dimensions from 64×64
+through 8192×4320, up to 240 fps and a keyframe distance of 1–10000 frames.

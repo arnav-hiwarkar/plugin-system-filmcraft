@@ -113,7 +113,7 @@ pub enum BitrateMode {
     /// Variable bitrate, two passes (the picture is rendered and analysed first).
     Vbr2Pass,
     /// Constant quality: every frame is coded at [`ExportSettings::crf`] and the bitrate follows the
-    /// picture (H.264, built-in encoder only).
+    /// picture (software H.264 or AV1).
     Crf,
     /// Constant quantizer parameter (QP): fixed quantization for hardware and supported encoders.
     #[serde(rename = "cqp")]
@@ -615,7 +615,7 @@ impl ExportSettings {
             Some(bpp) if bpp > 0.0 => ((w as f64 * h as f64 * fps * bpp as f64) / 1000.0).round() as u32,
             _ => self.bitrate_kbps,
         }
-        .max(100);
+        .max(if self.format == Format::Av1 && crate::software_av1_available() && !crate::registered_available(Format::Av1) { 1 } else { 100 });
         let max = match self.bitrate_mode {
             BitrateMode::Cbr => target,
             _ => self.max_bitrate_kbps.filter(|m| *m >= target).unwrap_or_else(|| (u64::from(target) * 3 / 2).min(u64::from(u32::MAX)) as u32),
@@ -809,9 +809,13 @@ impl ExportSettings {
                     v += &format!(", keyframe every {} frames", r.keyint);
                 }
                 Format::Av1 => {
-                    let profile = if crate::hdr_available(Format::Av1) { "AV1 Main / Main 10 for HDR" } else { "AV1 Main" };
-                    v += &format!(", {profile} (hardware encoder), {}", self.bitrate_mode.label());
+                    let profile = if crate::hdr_available(Format::Av1) { "AV1 Main / 10-bit for HDR" } else { "AV1 Main" };
+                    let software = crate::software_av1_available() && (self.bitrate_mode == BitrateMode::Crf || !crate::registered_available(Format::Av1));
+                    let encoder = if software { "software" } else { "hardware" };
+                    v += &format!(", {profile} ({encoder} encoder), {}", self.bitrate_mode.label());
                     v += &match self.bitrate_mode {
+                        BitrateMode::Crf => format!(" {}", self.crf),
+                        BitrateMode::Vbr1Pass if software => format!(", Target {}", mbps(r.target_kbps)),
                         BitrateMode::Cbr => format!(", {}", mbps(r.target_kbps)),
                         BitrateMode::Cqp => format!(", QP {}", self.qp.unwrap_or(23)),
                         _ => format!(", Target {}, Max {}", mbps(r.target_kbps), mbps(r.max_kbps)),

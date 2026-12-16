@@ -18,8 +18,7 @@ pub enum Format {
     /// ([`hdr_available`](crate::hdr_available)); elsewhere they are tone-mapped to SDR.
     #[serde(rename = "hevc", alias = "Hevc")]
     Hevc,
-    /// MPEG-4, AV1 Main (8-bit) video + AAC audio. Like H.265 it has no built-in encoder: offered
-    /// where a hardware encoder registers one.
+    /// AV1 Main + AAC, through a platform encoder or the optional software MP4 encoder.
     #[serde(rename = "av1", alias = "Av1")]
     Av1,
     /// QuickTime, Apple ProRes 422 (HQ unless the settings pick another flavour) + PCM.
@@ -561,14 +560,18 @@ impl ExportSettings {
             return Err(ExportError::Unsupported("H.265 export has no two-pass mode: choose CBR or VBR, 1 pass".into()));
         }
         if self.format == Format::Av1 && self.bitrate_mode == BitrateMode::Vbr2Pass {
-            return Err(ExportError::Unsupported("AV1 export has no two-pass mode: choose CBR or VBR, 1 pass".into()));
+            return Err(ExportError::Unsupported("AV1 export has no two-pass mode. Choose one-pass VBR.".into()));
+        }
+        if self.format == Format::Av1 && crate::software_av1_available() && (self.bitrate_mode == BitrateMode::Crf || !crate::registered_available(Format::Av1))
+        {
+            return crate::svt::validate(self).map(|_| ());
         }
         if self.bitrate_mode == BitrateMode::Crf {
             if self.format == Format::Hevc {
                 return Err(ExportError::Unsupported("H.265 export has no CRF mode: choose CBR, VBR or CQP".into()));
             }
             if self.format == Format::Av1 {
-                return Err(ExportError::Unsupported("AV1 export has no CRF mode: choose CBR, VBR or CQP".into()));
+                return Err(ExportError::Unsupported("AV1 has no CRF mode without the optional software AV1 encoder".into()));
             }
             if !self.crf.is_finite() || !(0.0..=51.0).contains(&self.crf) {
                 return Err(ExportError::Unsupported("CRF must be between 0 and 51".into()));

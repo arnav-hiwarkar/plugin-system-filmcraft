@@ -53,6 +53,8 @@ mod output;
 mod registry;
 mod run;
 mod stats;
+mod svt;
+pub use craft_encode::available as software_av1_available;
 mod still_encode;
 
 pub use convert::{
@@ -70,7 +72,7 @@ pub(crate) use registry::reset_frame_renderers_for_tests;
 pub use registry::{
     AudioEncoder, AudioEncoderFactory, EncodedPacket, EncoderFactory, EncoderFrame, FrameRenderer, FrameRendererFactory, PrepareAhead, VideoEncoder, available,
     cqp_available, encoder_registered, frame_renderer_registered, hdr_available, idle_renderer_count, register_audio_encoder, register_background_thread_start,
-    register_cqp_probe, register_encoder, register_format_probe, register_frame_renderer, register_hdr_probe, release_idle_renderers,
+    register_cqp_probe, register_encoder, register_format_probe, register_frame_renderer, register_hdr_probe, registered_available, release_idle_renderers,
 };
 use registry::{audio_factories, video_factories};
 pub(crate) use registry::{keep_idle_renderers, take_frame_renderer};
@@ -176,7 +178,7 @@ pub struct Report {
     /// "software" for FilmCraft's own. `None` for exports without one (audio, image sequences, GIF).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder: Option<String>,
-    /// A stable identifier of the encoder that wrote the stream: "software", "nvenc",
+    /// A stable identifier of the encoder that wrote the stream: "software", "svt_av1", "nvenc",
     /// "amf", "videotoolbox", "media_foundation". A consumer compares this; `encoder` is the
     /// readable text. An image sequence, and every report that is not an export, leaves it
     /// empty.
