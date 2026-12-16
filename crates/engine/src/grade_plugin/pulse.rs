@@ -544,6 +544,23 @@ mod tests {
                     PreviewView::Program { compare_sdr: false }
                 };
                 let controls = enabled.package().defaults();
+                if spike_filter && movie == &dip {
+                    let range = enabled.pulse_range().unwrap();
+                    let edit = super::PulseEdit { first: range.first, last: range.first, radius: 3, fade: 1 };
+                    let view = PreviewView::ExposureRange { frame: range.first, edit };
+                    let (done, ready) = mpsc::channel();
+                    let job = enabled
+                        .preview(&s, &controls, 1., view, move || {
+                            let _ = done.send(());
+                        })
+                        .unwrap();
+                    ready.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                    let mut masked = job.poll().unwrap().unwrap();
+                    enabled.accept_preview(&s, &mut masked).unwrap();
+                    assert!(masked.comparison.is_empty());
+                    assert!(masked.curve().unwrap().stops.iter().all(|&ev| ev == 0.0));
+                    assert!(Arc::ptr_eq(&s.project, &before));
+                }
                 let (tx, rx) = mpsc::channel();
                 let job = enabled
                     .preview(&s, &controls, 1., view, move || {
