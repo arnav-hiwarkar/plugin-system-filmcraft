@@ -1,8 +1,5 @@
 use super::{Channel, Curve, FrameComparison, Proposal, PulseRange, STALE, Target, attach};
-use crate::{
-    MediaPool, Services,
-    media_pool::{PoolProvider, image_sequence_frames},
-};
+use crate::{MediaPool, Services, media_pool::PoolProvider};
 use craft_plugin_lab::pulse::{MAX_FRAMES, MAX_SIDE, Reading};
 use craft_plugin_review::Cancellation;
 use filmcraft_project::{FileStamp, ItemKind, MediaRef, ParamValue, Project};
@@ -232,6 +229,59 @@ fn cached_image<const LIMIT: usize>(frames: &mut VecDeque<(i64, Image)>, frame: 
     Ok(image)
 }
 
+// The decoder sorts and expands the whole sequence. A review only needs the first
+// file, the trim and the closest eight present files each side for missing frames.
+// Keep directory freshness checks without cloning or sorting unselected filenames.
+fn sequence_inputs(
+    source: &filmcraft_media::sequence::Numbered,
+    names: &[String],
+    first: usize,
+    last: usize,
+    stop: &impl Fn() -> bool,
+) -> Result<Vec<String>, String> {
+    use std::collections::BTreeMap;
+    if first > last || last - first >= MAX_FRAMES || last > 1_000_000 {
+        return Err(STALE.into());
+    }
+    let (mut before, mut trim, mut after) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut end = 0;
+    for (i, name) in names.iter().enumerate() {
+        if i % 128 == 0 && stop() {
+            return Err("Preview cancelled.".into());
+        }
+        let Some(offset) = source.number_of(name).and_then(|n| n.checked_sub(source.number)) else { continue };
+        end = end.max(offset);
+        if offset == 0 || offset > 1_000_000 {
+            continue;
+        }
+        let index = offset as usize;
+        let table = if index < first {
+            &mut before
+        } else if index > last {
+            &mut after
+        } else {
+            &mut trim
+        };
+        // A sibling may differ only by extension case. Match the decoder's lexicographic tie break.
+        let slot = table.entry(index).or_insert(name);
+        if name < *slot {
+            *slot = name;
+        }
+        if before.len() > IMAGE_SEQUENCE_DECODE_CANDIDATES {
+            before.pop_first();
+        }
+        if after.len() > IMAGE_SEQUENCE_DECODE_CANDIDATES {
+            after.pop_last();
+        }
+    }
+    if end < last as u64 {
+        return Err(STALE.into());
+    }
+    let mut paths = vec![source.path(source.number)];
+    paths.extend(before.values().rev().chain(trim.values()).chain(after.values()).map(|name| format!("{}{name}", source.dir)));
+    Ok(paths)
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct MediaSnapshot(Vec<(String, FileStamp)>);
 
@@ -246,16 +296,24 @@ impl MediaSnapshot {
         let MediaRef::File { path } = &media.media else { return Err(STALE.into()) };
         let file = pool.follow(path).map_err(|_| STALE)?;
         let paths = if media.info.kind == filmcraft_media::MediaKind::ImageSequence {
-            let frames = image_sequence_frames(&file, services).map_err(|_| STALE)?;
-            let end = frames.len().checked_sub(1).ok_or(STALE)?;
+            let numbered = filmcraft_media::sequence::Numbered::parse(&file).ok_or(STALE)?;
             let rate = sequence.settings.frame_rate;
-            let source_index = |time| (rate.frame_at(clip.source_time_at(time)).max(0) as usize).min(end);
-            let first = source_index(clip.start);
-            let last = source_index(rate.tick_of(rate.frame_at(clip.end()) - 1)).max(first);
-            let before = frames[..first].iter().rev().flatten().take(IMAGE_SEQUENCE_DECODE_CANDIDATES);
-            let trim = frames[first..=last].iter().flatten();
-            let after = frames[last + 1..].iter().flatten().take(IMAGE_SEQUENCE_DECODE_CANDIDATES);
-            std::iter::once(&file).chain(before).chain(trim).chain(after).cloned().collect()
+            let first = rate.frame_at(clip.source_time_at(clip.start)).max(0) as usize;
+            let last = rate.frame_at(clip.source_time_at(rate.tick_of(rate.frame_at(clip.end()) - 1))).max(0) as usize;
+            let directory = numbered.dir.trim_end_matches(['/', '\\']);
+            if let Some(names) = services.list_dir(directory) {
+                sequence_inputs(&numbered, &names.map_err(|_| STALE)?, first, last, stop)?
+            } else {
+                // Virtual providers can probe numbered files without enumerating a directory.
+                let frames = crate::media_pool::image_sequence_frames(&file, services).map_err(|_| STALE)?;
+                if first > last || last >= frames.len() {
+                    return Err(STALE.into());
+                }
+                let before = frames[..first].iter().rev().flatten().take(IMAGE_SEQUENCE_DECODE_CANDIDATES);
+                let trim = frames[first..=last].iter().flatten();
+                let after = frames[last + 1..].iter().flatten().take(IMAGE_SEQUENCE_DECODE_CANDIDATES);
+                std::iter::once(&file).chain(before.chain(trim).chain(after).filter(|s| *s != &file)).cloned().collect()
+            }
         } else {
             vec![file]
         };
@@ -426,6 +484,30 @@ mod tests {
     use filmcraft_media::DemoScene;
     use serde_json::json;
     use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn pulse_review_sparse_files_follow_the_decoder_and_cancel() {
+        use filmcraft_media::sequence::{Numbered, sequence_frames};
+        let n = Numbered::parse("clip/take0001.png").unwrap();
+        let mut names: Vec<_> = (1..=80).rev().filter(|i| i % 5 != 0).map(|i| n.file_name(i)).collect();
+        names.extend(["take0023.PNG".into(), "take0001.PNG".into(), "another0100.png".into()]);
+        let frames = sequence_frames(&n, &names);
+        for (first, last) in [(0, 4), (2, 16), (19, 30), (64, 78)] {
+            let mut expected = vec![frames[0].clone().unwrap()];
+            for p in
+                frames[..first].iter().rev().flatten().take(8).chain(frames[first..=last].iter().flatten()).chain(frames[last + 1..].iter().flatten().take(8))
+            {
+                if p != &expected[0] {
+                    expected.push(p.clone());
+                }
+            }
+            assert_eq!(super::sequence_inputs(&n, &names, first, last, &|| false).unwrap(), expected);
+        }
+        assert!(super::sequence_inputs(&n, &names, 0, 80, &|| false).is_err());
+        assert!(super::sequence_inputs(&n, &names, 0, 5, &|| true).is_err());
+        names.push(n.file_name(1_000_001));
+        assert!(super::sequence_inputs(&n, &names, 0, 5, &|| false).unwrap().len() <= 14);
+    }
 
     #[test]
     fn pulse_review_limits_smoothing_to_marked_frames_and_detected_shots() {
