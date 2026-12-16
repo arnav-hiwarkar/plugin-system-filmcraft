@@ -802,11 +802,19 @@ mod tests {
         movie_fixture(&dip, DemoScene::OceanSunset, (128, 72), filmcraft_time::FrameRate::FPS_24, 18, 0, Signal::ExposureDip(8));
         let package = tmp.path().join("fixture.craftplugin");
         let mut count = 0;
-        for item in Template::search("", Some("FilmCraft")).filter(|t| t.template.operation != Reference::Dialogue) {
-            let name = item.template.name;
-            eprintln!("FilmCraft clip fixture {name}");
+        // Frozen API 1.36 author output exercises signed filters and multi-tab
+        // controls independently of the catalog compiled into the current SDK.
+        let authored = [
+            ("CrossGrain", Reference::Grade, include_bytes!("fixtures/CrossGrain.craftplugin").to_vec()),
+            ("TurningBlur", Reference::Grade, include_bytes!("fixtures/TurningBlur.craftplugin").to_vec()),
+        ];
+        let catalog = Template::search("", Some("FilmCraft")).filter(|t| t.template.operation != Reference::Dialogue).map(|item| {
             let recipe = item.template.create("org.example.fixture").unwrap().recipe().unwrap();
-            std::fs::write(&package, recipe.pack().unwrap()).unwrap();
+            (item.template.name, item.template.operation, recipe.pack().unwrap())
+        });
+        for (name, operation, bytes) in catalog.chain(authored) {
+            eprintln!("FilmCraft clip fixture {name}");
+            std::fs::write(&package, bytes).unwrap();
             let spike_filter = matches!(name, "Outlier" | "Blink");
             for movie in std::iter::once(&movie).chain(spike_filter.then_some(&dip)) {
                 let mut s = Session::default();
@@ -883,7 +891,7 @@ mod tests {
                     assert_eq!(preview.has_changes(), movie == &dip, "{name} on {movie:?}");
                 }
                 if !preview.has_changes() {
-                    assert_eq!(item.template.operation, Reference::Pulse);
+                    assert_eq!(operation, Reference::Pulse);
                     assert!(enabled.apply(&mut s, preview).is_err());
                     assert!(Arc::ptr_eq(&s.project, &before));
                     eprintln!("{name} kept this shot unchanged");
