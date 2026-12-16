@@ -373,7 +373,8 @@ impl Exporter {
             progress.total.store(nframes * if two_pass { 2 } else { 1 }, Ordering::Relaxed);
             progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
         }
-        let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
+        let (mut venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
+        venc.set_cancel(progress.cancel.clone());
         log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
         let warnings: Vec<String> = software_fallback(&settings, venc.as_ref(), declined).into_iter().collect();
         for w in &warnings {
@@ -654,7 +655,8 @@ impl Exporter {
             let _ = self.venc.flush()?;
             let stats = self.venc.pass_stats().ok_or_else(|| ExportError::Encode("two-pass statistics missing".into()))?;
             self.settings.h264_pass = H264Pass::Second(stats);
-            let (venc, declined) = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?;
+            let (mut venc, declined) = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?;
+            venc.set_cancel(progress.cancel.clone());
             self.warnings = software_fallback(&self.settings, venc.as_ref(), declined).into_iter().collect();
             self.venc = venc;
 

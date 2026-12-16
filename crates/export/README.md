@@ -143,6 +143,9 @@ Use `--bitrate-kbps` for one-pass VBR or `--crf` for constant quality.
 `--hardware-encoding auto|off` controls H.264. GPU compositing is independent.
 With a bridge, set the opt-in on the desktop process. Neither settings nor
 commands can supply an executable path.
+Cancelling the job also stops SVT when it is blocked accepting a frame or
+finishing the stream. Each write and the final flush have a 60-second limit.
+Rendering time between writes is excluded.
 
 ### Verification from the FilmCraft root
 

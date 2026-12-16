@@ -45,7 +45,7 @@ pub(crate) fn unavailable() -> &'static str {
 }
 
 fn error(e: std::io::Error) -> ExportError {
-    ExportError::Encode(format!("SVT-AV1: {e}"))
+    if e.kind() == std::io::ErrorKind::Interrupted { ExportError::Cancelled } else { ExportError::Encode(format!("SVT-AV1: {e}")) }
 }
 
 pub(crate) fn open(width: u32, height: u32, fps: FrameRate, s: &ExportSettings) -> Result<Box<dyn VideoEncoder>> {
@@ -117,6 +117,9 @@ fn packets(batch: Vec<Packet>, duration: u32) -> Vec<EncodedPacket> {
 }
 
 impl VideoEncoder for Encoder {
+    fn set_cancel(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.svt.set_cancel(cancel);
+    }
     fn id(&self) -> &'static str {
         "svt_av1"
     }

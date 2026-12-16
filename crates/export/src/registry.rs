@@ -33,6 +33,8 @@ pub struct EncoderFrame<'a> {
 pub type PrepareAhead = std::sync::Arc<dyn Fn(&EncoderFrame) + Send + Sync>;
 
 pub trait VideoEncoder: Send {
+    /// Interrupt a native encoder even if the next pipe operation cannot complete.
+    fn set_cancel(&mut self, _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
     /// MP4/MOV sample entry (codec config) — may only be complete after the first frame.
     fn sample_entry(&self) -> SampleEntry;
     /// Replace the initial MP4 entry when the configuration arrives at flush.
