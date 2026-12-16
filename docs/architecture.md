@@ -406,6 +406,13 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
   Sequence audio goes through the mixer graph (`render::mixer`, §5.1); clip audio effects run on
   `audio-dsp` via `render::audio_fx`.
 
+Video Echo folds each available temporal frame into a floating-point accumulator and
+releases that frame before requesting the next one. Composite In Back requests the
+farthest offset first to preserve compositing order. Blend still retains the available
+frames because its per-pixel divisions depend on the sum of their weights. Missing
+frames contribute no weight. Cancellation discards the accumulator. These limits
+apply to Echo itself, independently of decoder caches and effects upstream of Echo.
+
 ### 5.1 Audio mixer
 
 ```text

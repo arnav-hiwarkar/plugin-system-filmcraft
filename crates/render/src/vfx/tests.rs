@@ -1183,6 +1183,43 @@ fn shaky(x: f64, y: f64, t: f64) -> [f32; 3] {
 }
 
 #[test]
+fn temporal_echo_matches_stacked_frames_in_both_directions() {
+    let env = ClipEnv {
+        w: 13,
+        h: 5,
+        fps: 24.0,
+        secs: 4.0,
+        now: 2.0,
+        key: 92,
+        seq: (13, 5),
+        pic: |x, y, t| [(x * t / 19.0) as f32, (y / (t + 3.0)) as f32, (t / 3.0) as f32],
+    };
+    let mut e = inst("echo");
+    setf(&mut e, "count", 9.0);
+    setf(&mut e, "start", 0.75);
+    setf(&mut e, "decay", 0.875);
+    let original = picture(env.w, env.h);
+    for dt in [-0.125, 0.125] {
+        setf(&mut e, "time", dt);
+        let mut layers = vec![(original.clone(), 0.75)];
+        for k in 1..=9 {
+            layers.push((env.frame(dt * f64::from(k), &e).unwrap(), 0.75 * 0.875_f32.powi(k)));
+        }
+        for op in 0..=6 {
+            set(&mut e, "operator", ParamValue::Choice(op));
+            let mut img = original.clone();
+            crate::effects::apply(&mut img, &e, &FxCtx { seconds: env.now, env: Some(&env), ..cx() });
+            let expected = temporal::combine_echoes(&layers, op);
+            assert_eq!(img.px, expected.px, "operator {op}, offset {dt}");
+        }
+    }
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut img = original.clone();
+    filmcraft_media::cancel::with_cancel(&cancelled, || crate::effects::apply(&mut img, &e, &FxCtx { seconds: env.now, env: Some(&env), ..cx() }));
+    assert_eq!(img.px, original.px);
+}
+
+#[test]
 fn posterize_time_and_echo_read_other_frames() {
     fn moving(x: f64, _y: f64, t: f64) -> [f32; 3] {
         let v = if (x - t * 100.0).abs() < 4.0 { 1.0 } else { 0.0 };

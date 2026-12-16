@@ -39,21 +39,93 @@ pub fn echo(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let Some(env) = cx.env else { return };
     let dt = fv(e, "time", cx) as f64;
     let n = fv(e, "count", cx).clamp(0.0, 30.0) as usize;
-    if n == 0 || dt.abs() < 1e-6 {
+    if n == 0 || dt.abs() < 1e-6 || filmcraft_media::cancel::cancelled() {
         return;
     }
     let start = fv(e, "start", cx).clamp(0.0, 1.0);
     let decay = fv(e, "decay", cx).max(0.0);
     let op = chv(e, "operator");
-    let mut layers: Vec<(Image, f32)> = vec![(img.clone(), start)];
-    for k in 1..=n {
-        if let Some(f) = env.frame(dt * k as f64, e) {
-            layers.push((f, start * decay.powi(k as i32)));
+    let frames = (1..=n).filter_map(|k| {
+        if filmcraft_media::cancel::cancelled() {
+            return None;
+        }
+        env.frame(dt * k as f64, e).map(|f| (f, start * decay.powi(k as i32)))
+    });
+    let mut out = Image::new(img.w, img.h);
+    match op {
+        2 => out.px.fill(f32::INFINITY),
+        3 => out.px.fill(1.0),
+        _ => {}
+    }
+    let mut blend = |frame: &Image, weight: f32, sum: f32| {
+        if filmcraft_media::cancel::cancelled() {
+            return;
+        }
+        let same_size = frame.w == img.w && frame.h == img.h;
+        out.px.par_chunks_mut(4).enumerate().for_each(|(i, acc)| {
+            let pixel = if same_size {
+                let p = &frame.px[i * 4..i * 4 + 4];
+                [p[0] * weight, p[1] * weight, p[2] * weight, p[3] * weight]
+            } else {
+                [0.0; 4]
+            };
+            if matches!(op, 4 | 5) {
+                over(acc, pixel);
+            } else {
+                for (v, p) in acc.iter_mut().zip(pixel) {
+                    *v = match op {
+                        1 => (*v).max(p),
+                        2 => (*v).min(p),
+                        3 => *v * (1.0 - p.min(1.0)),
+                        6 => *v + p / sum,
+                        _ => *v + p,
+                    };
+                }
+            }
+        });
+    };
+    match op {
+        4 => {
+            for (frame, weight) in frames.rev() {
+                blend(&frame, weight, 1.0);
+            }
+            blend(img, start, 1.0);
+        }
+        6 => {
+            let layers: Vec<_> = frames.collect();
+            let sum = layers.iter().fold(start, |sum, (_, weight)| sum + weight).max(1e-6);
+            blend(img, start, sum);
+            for (frame, weight) in layers {
+                blend(&frame, weight, sum);
+            }
+        }
+        _ => {
+            blend(img, start, 1.0);
+            for (frame, weight) in frames {
+                blend(&frame, weight, 1.0);
+            }
         }
     }
-    *img = combine_echoes(&layers, op);
+    if filmcraft_media::cancel::cancelled() {
+        return;
+    }
+    out.px.par_chunks_mut(4).for_each(|p| {
+        if op == 0 {
+            p[3] = p[3].min(1.0);
+        }
+        for v in p {
+            if op == 3 {
+                *v = 1.0 - *v;
+            }
+            *v = if v.is_finite() { (*v).max(0.0) } else { 0.0 };
+        }
+    });
+    if !filmcraft_media::cancel::cancelled() {
+        *img = out;
+    }
 }
 
+#[cfg(test)]
 /// Combine echo layers (index 0 = the current frame) with an Echo Operator.
 pub(crate) fn combine_echoes(layers: &[(Image, f32)], op: u32) -> Image {
     let (w, h) = (layers[0].0.w, layers[0].0.h);
