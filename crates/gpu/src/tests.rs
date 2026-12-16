@@ -952,6 +952,18 @@ fn readback_rows_convert_like_each_half() {
 }
 
 #[test]
+fn export_readback_shrinks_without_copying_previous_rows_or_padding() {
+    let Some((dev, q)) = device() else { return };
+    let mut compositor = GpuCompositor::new(&dev, &q);
+    for (width, height) in [(192, 100), (64, 8), (65, 3), (1, 1)] {
+        let plan = FramePlan::Layers { width, height, layers: vec![] };
+        let (w, h, bytes) = compositor.render_export_rgba8_prepared(&plan, None).expect("export frame");
+        assert_eq!((w as usize, h as usize), (width, height));
+        assert_eq!(bytes, [0_u8, 0, 0, 255].repeat((w * h) as usize));
+    }
+}
+
+#[test]
 fn output_readback_retires_after_failed_wait_and_recovers() {
     let Some((dev, q)) = device() else {
         eprintln!("no GPU adapter; skipping");

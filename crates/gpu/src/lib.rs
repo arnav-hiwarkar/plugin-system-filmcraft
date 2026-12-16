@@ -1590,7 +1590,12 @@ impl GpuCompositor {
         }
         let t = std::time::Instant::now();
         let (buf, capacity) = self.output_readback_buf.take()?;
-        let slice = buf.slice(..);
+        let width = (w as usize).checked_mul(4)?;
+        let mapped = u64::from(row) * u64::from(h);
+        if mapped > capacity || (row as usize) < width || !row.is_multiple_of(4) {
+            return None;
+        }
+        let slice = buf.slice(..mapped);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -1598,20 +1603,17 @@ impl GpuCompositor {
         wait(&self.device, &rx)?;
         export_renderer::timing::add_map_wait(t.elapsed());
         let t = std::time::Instant::now();
-        let (width, row) = ((w as usize).checked_mul(4)?, row as usize);
-        let mut out = Vec::with_capacity(width.checked_mul(h as usize)?);
         let data = slice.get_mapped_range().ok()?;
-        // every row must be there: a short frame is not handed on
-        let complete = (0..h as usize).all(|y| {
-            let start = y.saturating_mul(row);
-            let Some(src) = data.get(start..start.saturating_add(width)) else { return false };
-            out.extend_from_slice(src);
-            true
-        });
+        let out = if width == row as usize {
+            data.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(width.checked_mul(h as usize)?);
+            for line in data.chunks_exact(row as usize) {
+                out.extend_from_slice(&line[..width]);
+            }
+            out
+        };
         drop(data);
-        if !complete {
-            return None;
-        }
         buf.unmap();
         self.note_readback(w, h, 4);
         self.output_readback_buf = Some((buf, capacity));
