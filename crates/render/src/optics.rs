@@ -124,7 +124,7 @@ pub(crate) fn apply_reviewed(img: &mut Image, review: Review<'_>, cx: &FxCtx, pi
     if !trailing.is_empty() || img.w.checked_mul(img.h) != Some(source.len()) {
         return Err("Invalid optical clip buffer.");
     }
-    let pixels = stack.render_checked([img.w, img.h], cx.px_scale, primaries, |i| source[i], cancelled, review.comparison)?;
+    let pixels = stack.render_indexed_checked([img.w, img.h], cx.px_scale, primaries, |i| source[i], cancelled, review.comparison)?;
     let mut proposed = Image { w: img.w, h: img.h, px: pixels.into_flattened() };
     if let Some(cov) = crate::mask::effect_coverage(&e.masks, cx.t, cx.mask_scale, img.w, img.h) {
         crate::mask::mix(&mut proposed, img, &cov);
