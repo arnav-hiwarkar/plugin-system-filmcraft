@@ -347,8 +347,19 @@ pub(crate) type SourceAudio<'a> = &'a dyn Fn(i64, usize) -> Option<AudioBuffer>;
 /// The clip's audio after speed/reverse and clip effects (before clip gain, Volume and Panner) for
 /// timeline samples `[a0, a0 + n)`, `w` channels.
 fn effected(item: &TrackItem, src: SourceAudio, a0: i64, n: usize, sr: u32, w: usize, source: Option<&filmcraft_media::SharedSource>) -> Vec<Vec<f32>> {
-    let read = |x0: i64, len: usize| raw_channels(item, src, x0, len, sr, w);
-    if crate::audio_fx::has_effects(item) { crate::audio_fx::process_for_source(item, a0, n, sr, &read, source) } else { read(a0, n) }
+    if !crate::audio_fx::has_effects(item) {
+        return raw_channels(item, src, a0, n, sr, w);
+    }
+    let valid = std::cell::Cell::new(true);
+    let checked = |start, frames| {
+        let buffer = src(start, frames);
+        if buffer.as_ref().is_none_or(|b| b.channels.is_empty()) {
+            valid.set(false);
+        }
+        buffer
+    };
+    let read = |x0, len| raw_channels(item, &checked, x0, len, sr, w);
+    crate::audio_fx::process_for_source(item, a0, n, sr, &read, source, &|| valid.get())
 }
 
 pub fn audio_chain_input(item: &TrackItem, src: &filmcraft_media::SharedSource, start: i64, frames: usize, sr: u32) -> Result<Vec<f32>, &'static str> {

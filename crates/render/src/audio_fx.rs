@@ -7,13 +7,13 @@
 //! chain's tails to build up. Latency (limiter look-ahead, STFT effects) is compensated by feeding
 //! the chain ahead of its output.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use filmcraft_media::{MediaSource, SharedSource};
 
-use craft_field::audio::{Chain as AudioChain, Format, Pcm, Processor};
+use craft_field::audio::{Chain as AudioChain, Format, Pcm, Processor, Stage};
 use filmcraft_audio_dsp::AudioEffect;
 use filmcraft_project::{EffectInstance, TrackItem};
 use filmcraft_time::Tick;
@@ -315,7 +315,9 @@ pub fn has_effects(item: &TrackItem) -> bool {
 
 pub use filmcraft_project::effect::AUDIO_CHAIN;
 pub const MAX_CHAIN_BYTES: usize = 16384;
-pub const MAX_CHAIN_SECONDS: i64 = 10;
+pub const MAX_CHAIN_SECONDS: i64 = 60;
+const SHORT_HISTORY_SECONDS: i64 = 10;
+const MAX_AUDIO_STATES: usize = 8;
 
 fn chain_text(item: &TrackItem) -> Option<&str> {
     let effect = item.effects.iter().find(|e| e.enabled && e.effect == AUDIO_CHAIN)?;
@@ -331,6 +333,7 @@ struct Chain {
     latency: usize,
     /// Next timeline sample this chain will output.
     next_out: i64,
+    forward_gap: i64,
 }
 
 /// Retain the allocation identity without keeping the media source itself alive.
@@ -353,16 +356,20 @@ impl Hash for SourceIdentity {
 
 type Key = (u64, u64, u32, usize, Option<SourceIdentity>);
 
-fn cache(audio: bool) -> &'static Mutex<HashMap<Key, Vec<Chain>>> {
+fn cache() -> &'static Mutex<HashMap<Key, Vec<Chain>>> {
     static C: OnceLock<Mutex<HashMap<Key, Vec<Chain>>>> = OnceLock::new();
-    static AUDIO: OnceLock<Mutex<HashMap<Key, Vec<Chain>>>> = OnceLock::new();
-    if audio { &AUDIO } else { &C }.get_or_init(Default::default)
+    C.get_or_init(Default::default)
 }
 
-fn structure_hash(item: &TrackItem) -> u64 {
+fn audio_states() -> &'static Mutex<VecDeque<(Key, Chain)>> {
+    static STATES: OnceLock<Mutex<VecDeque<(Key, Chain)>>> = OnceLock::new();
+    STATES.get_or_init(Default::default)
+}
+
+fn structure_hash(item: &TrackItem, text: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    if let Some(text) = chain_text(item) {
+    if let Some(text) = text {
         text.hash(&mut h);
         item.item.0.hash(&mut h);
         item.start.0.hash(&mut h);
@@ -372,8 +379,10 @@ fn structure_hash(item: &TrackItem) -> u64 {
         item.audio_stream.hash(&mut h);
         item.speed.to_bits().hash(&mut h);
         item.reverse.hash(&mut h);
+        item.frame_hold.map(|t| t.0).hash(&mut h);
         item.maintain_pitch.hash(&mut h);
         for e in item.effects.iter().filter(|e| e.effect == crate::remix::EFFECT) {
+            e.enabled.hash(&mut h);
             if let Some(filmcraft_project::ParamValue::Text(plan)) = e.param("plan").map(|p| &p.value) {
                 plan.hash(&mut h);
             }
@@ -382,6 +391,9 @@ fn structure_hash(item: &TrackItem) -> u64 {
     for (e, m) in active(item) {
         e.effect.hash(&mut h);
         m.dsp.hash(&mut h);
+        if text.is_some() {
+            serde_json::to_vec(&e.params).ok().hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -398,9 +410,11 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
         // absolute block grid: parameters update at the same samples however requests are cut
         let pos = in0 + i as i64;
         let end = (((pos.div_euclid(BLOCK as i64) + 1) * BLOCK as i64 - in0) as usize).min(n);
-        let mt = item.source_time_at(Tick::from_units(pos.div_euclid(BLOCK as i64) * BLOCK as i64, sr as i64));
-        for ((e, m), d) in act.iter().zip(chain.fx.iter_mut()) {
-            (m.apply)(d.as_mut(), e, mt);
+        if !act.is_empty() {
+            let mt = item.source_time_at(Tick::from_units(pos.div_euclid(BLOCK as i64) * BLOCK as i64, sr as i64));
+            for ((e, m), d) in act.iter().zip(chain.fx.iter_mut()) {
+                (m.apply)(d.as_mut(), e, mt);
+            }
         }
         if let (Some((format, processor)), [left, right]) = (&mut chain.audio, &mut *input) {
             let mut stereo = [0.0; BLOCK * 2];
@@ -417,9 +431,11 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
                 }
             }
         }
-        let mut chans: Vec<&mut [f32]> = input.iter_mut().map(|c| &mut c[i..end]).collect();
-        for d in chain.fx.iter_mut() {
-            d.process(&mut chans);
+        if !chain.fx.is_empty() {
+            let mut chans: Vec<&mut [f32]> = input.iter_mut().map(|c| &mut c[i..end]).collect();
+            for d in chain.fx.iter_mut() {
+                d.process(&mut chans);
+            }
         }
         i = end;
     }
@@ -429,7 +445,7 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
 /// raw planar audio (2 channels, or 6 on a 5.1 track) for timeline samples `[x0, x0 + len)`
 /// (silence outside the clip).
 pub fn process(item: &TrackItem, a0: i64, n: usize, sr: u32, read: &dyn Fn(i64, usize) -> Vec<Vec<f32>>) -> Vec<Vec<f32>> {
-    process_for_source(item, a0, n, sr, read, None)
+    process_for_source(item, a0, n, sr, read, None, &|| true)
 }
 
 pub(crate) fn process_for_source(
@@ -439,27 +455,37 @@ pub(crate) fn process_for_source(
     sr: u32,
     read: &dyn Fn(i64, usize) -> Vec<Vec<f32>>,
     source: Option<&SharedSource>,
+    valid: &dyn Fn() -> bool,
 ) -> Vec<Vec<f32>> {
     let width = read(a0, 0).len().max(1);
-    let key = (item.id.0, structure_hash(item), sr, width, source.map(|s| SourceIdentity(Arc::downgrade(s))));
     let text = chain_text(item);
-    let pool = cache(text.is_some());
-    let taken = {
-        let mut c = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (item.id.0, structure_hash(item, text), sr, width, source.map(|s| SourceIdentity(Arc::downgrade(s))));
+    let taken = if text.is_some() {
+        let mut states = audio_states().lock().unwrap_or_else(|e| e.into_inner());
+        states
+            .iter()
+            .position(|(k, ch)| k == &key && (0..=ch.forward_gap).contains(&a0.saturating_sub(ch.next_out)))
+            .and_then(|i| states.remove(i))
+            .map(|(_, ch)| ch)
+    } else {
+        let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
         c.get_mut(&key).and_then(|v| v.iter().position(|ch| ch.next_out == a0).map(|i| v.swap_remove(i)))
     };
-    let (mut chain, mut input, skip) = match taken {
-        Some(chain) => {
-            let l = chain.latency as i64;
-            (chain, read(a0 + l, n), 0usize)
-        }
+    let mut chain = match taken {
+        Some(chain) => chain,
         None => {
             let act = active(item);
             let mt = item.source_time_at(Tick::from_units(a0, sr as i64));
             let pre_s = act.iter().map(|(e, m)| (m.preroll)(e, mt)).fold(0.0, f64::max);
+            let mut history = SHORT_HISTORY_SECONDS;
             let audio = text.filter(|_| width == 2).and_then(|text| {
                 let format = Format::new(sr, width).ok()?;
                 let recipe = serde_json::from_str::<AudioChain>(text).ok()?;
+                if recipe.stages.iter().any(|stage| matches!(stage, Stage::Echo { .. })) {
+                    history = MAX_CHAIN_SECONDS;
+                } else if recipe.stages.iter().all(|stage| matches!(stage, Stage::Gain { .. } | Stage::Clip { .. })) {
+                    history = 0;
+                }
                 Some((format, recipe.prepare(format).ok()?))
             });
             let mut pre = (pre_s * sr as f64).ceil() as usize;
@@ -472,33 +498,44 @@ pub(crate) fn process_for_source(
             let latency = fx.iter().map(|d| d.latency()).sum::<usize>();
             if audio.is_some() {
                 let elapsed = a0.saturating_sub(item.start.to_units_floor(sr as i64));
-                pre = pre.max(elapsed.clamp(0, MAX_CHAIN_SECONDS * sr as i64) as usize + latency);
+                pre = pre.max(elapsed.clamp(0, history * sr as i64) as usize + latency);
             }
-            let mut chain = Chain { audio, fx, latency, next_out: a0 - pre as i64 };
-            if chain.audio.is_some() {
-                while pre > 4096 {
-                    let start = chain.next_out + latency as i64;
-                    let mut block = read(start, 4096);
-                    run(&mut chain, item, start, &mut block, sr);
-                    pre -= 4096;
-                    chain.next_out += 4096;
-                }
-            }
-            let x0 = a0 - pre as i64;
-            (chain, read(x0 + latency as i64, pre + n), pre)
+            let forward_gap = if audio.is_some() { history.min(SHORT_HISTORY_SECONDS) * i64::from(sr) } else { 0 };
+            Chain { audio, fx, latency, next_out: a0 - pre as i64, forward_gap }
         }
     };
+    let mut skip = (a0 - chain.next_out) as usize;
+    while text.is_some() && skip > 0 {
+        if filmcraft_media::cancel::cancelled() {
+            return vec![vec![0.0; n]; width];
+        }
+        let count = skip.min(4096);
+        let start = chain.next_out + chain.latency as i64;
+        let mut block = read(start, count);
+        run(&mut chain, item, start, &mut block, sr);
+        skip -= count;
+        chain.next_out += count as i64;
+    }
     let in0 = chain.next_out + chain.latency as i64;
+    let mut input = read(in0, n + skip);
     run(&mut chain, item, in0, &mut input, sr);
     chain.next_out = a0 + n as i64;
-    let out: Vec<Vec<f32>> = input.iter().map(|c| c[skip..].to_vec()).collect();
-    let mut c = pool.lock().unwrap_or_else(|e| e.into_inner());
-    if text.is_some() && c.len() >= 8 && !c.contains_key(&key) {
-        c.clear();
+    let out = if skip == 0 { input } else { input.iter().map(|c| c[skip..].to_vec()).collect() };
+    if text.is_some() {
+        if source.is_some() && valid() && (chain.audio.is_some() || !chain.fx.is_empty()) && !filmcraft_media::cancel::cancelled() {
+            let mut states = audio_states().lock().unwrap_or_else(|e| e.into_inner());
+            states.retain(|(k, _)| k != &key && k.4.as_ref().is_some_and(|s| s.0.strong_count() > 0));
+            if states.len() >= MAX_AUDIO_STATES {
+                states.pop_front();
+            }
+            states.push_back((key, chain));
+        }
+        return out;
     }
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     let v = c.entry(key).or_default();
     v.push(chain);
-    if v.len() > if text.is_some() { 1 } else { 4 } {
+    if v.len() > 4 {
         v.remove(0);
     }
     if c.len() > 256 {

@@ -1058,3 +1058,36 @@ fn a_stretched_clip_aligns_on_the_channels_it_plays() {
     both.source_channels = vec![0, 1];
     assert!(stretched(&both, &ltc, 60_000, 4_800, 1024)[1].iter().any(|s| s.abs() > 0.5));
 }
+
+#[test]
+fn audio_chain_bounds_cold_history_and_reuses_only_matching_forward_state() {
+    use crate::audio_fx::{MAX_CHAIN_SECONDS, process_for_source};
+    use filmcraft_project::EffectInstance;
+    use std::cell::Cell;
+
+    let mut rig = Rig::new(&[dc]);
+    let mut item = rig.track(0).items[0].clone();
+    item.duration = Tick(3600 * TICKS_PER_SECOND);
+    item.effects.push(EffectInstance::new_audio_chain(r#"{"version":1,"stages":[{"Echo":{"delay_ms":500,"feedback":0.75,"mix":0.5}}]}"#.into()));
+    let source = rig.map.0.get(&item.item).unwrap();
+    let rate = 8000;
+    let start = 3000 * rate;
+    let count = Cell::new(0);
+    let read = |at: i64, n: usize| {
+        assert!(n <= 4096);
+        count.set(count.get() + n);
+        let mut samples = vec![0.0; n];
+        if at <= start && start < at + n as i64 {
+            samples[(start - at) as usize] = 0.5;
+        }
+        vec![samples; 2]
+    };
+    let pull = |clip: &filmcraft_project::TrackItem, pos| process_for_source(clip, pos, 100, rate as u32, &read, Some(source), &|| true);
+    pull(&item, start);
+    assert!(count.replace(0) <= (MAX_CHAIN_SECONDS * rate) as usize + 100);
+    assert!(pull(&item, start + rate)[0][0] > 0.0);
+    assert_eq!(count.replace(0), rate as usize);
+    item.source_in = Tick(TICKS_PER_SECOND);
+    pull(&item, start + rate + 100);
+    assert!(count.get() > rate as usize);
+}

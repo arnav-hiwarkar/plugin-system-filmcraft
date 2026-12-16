@@ -93,3 +93,59 @@ fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
     std::fs::rename(&wav, dir.path().join("moved.wav")).unwrap();
     assert!(changed.apply(&mut fresh).is_err());
 }
+
+#[test]
+fn audio_chain_long_echo_seeks_and_stereo_wav_export_match_continuous_mix() {
+    use filmcraft_export::{ExportSettings, Format, Progress, SampleFormat, export};
+    use filmcraft_time::{Tick, TimeRange};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Echo mix","audio":2,"video":1})).unwrap();
+    let frames = 14 * 48000;
+    let mut pcm = vec![0.0; frames * 2];
+    pcm[200..202].copy_from_slice(&[0.7, -0.4]);
+    let mut place = |track: &str, samples: &[f32]| {
+        let wav = dir.path().join(format!("{track}.wav"));
+        std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(samples, 48000)).unwrap();
+        let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+        s.execute("timeline.place", json!({"item":item,"audioTrack":track,"seconds":0.0})).unwrap()["clips"][0].as_u64().unwrap()
+    };
+    let clip = place("A1", &pcm);
+    pcm.fill(0.0);
+    pcm[2 * 48000 + 30] = 0.25;
+    place("A2", &pcm);
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let path = dir.path().join("echo.json");
+    std::fs::write(&path, r#"{"version":1,"stages":[{"Echo":{"delay_ms":500,"feedback":0.75,"mix":0.5}}]}"#).unwrap();
+    preview(&s, &path).apply(&mut s).unwrap();
+    let provider = s.media.provider(s.project.clone(), s.services.clone());
+    let mix_at = |start, n| filmcraft_render::audio::mix_sequence(&s.project, s.active_sequence().unwrap(), start, n, &provider).channels;
+    let reference = mix_at(0, frames);
+    assert!(reference[0][48000 + 15] > 0.1);
+    for second in [12, 13, 11] {
+        let start = second * 48000 - 37;
+        let seek = mix_at(start as i64, 777);
+        for (actual, expected) in seek.iter().zip(&reference) {
+            assert!(actual.iter().any(|x| x.abs() > 1e-6));
+            assert_eq!(actual, &expected[start..start + 777]);
+        }
+    }
+    for start in [0, 12 * 48000] {
+        let path = dir.path().join(format!("mixed-{start}.wav"));
+        let mut settings = ExportSettings {
+            format: Format::Wav,
+            path: path.to_string_lossy().into_owned(),
+            range: Some(TimeRange::new(Tick::from_units(start as i64, 48000), Tick::from_units((frames - start) as i64, 48000))),
+            ..Default::default()
+        };
+        settings.audio.set_sample_format(SampleFormat::Float32);
+        export(&s.project, s.state.active_sequence.unwrap(), &settings, &provider, &Progress::default()).unwrap();
+        let source = filmcraft_codecs::open_bytes("mixed.wav", std::fs::read(path).unwrap().into()).unwrap();
+        let decoded = source.audio(0, frames - start, 48000).unwrap();
+        assert_eq!(decoded.channels.len(), 2);
+        for (actual, expected) in decoded.channels.iter().zip(&reference) {
+            assert!(actual.as_slice() == &expected[start..], "stereo PCM differs for range starting at {start}");
+        }
+    }
+}
