@@ -28,8 +28,63 @@ pub fn direct_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &Expor
     factory_with(format, w, h, rate, s, Session::open)
 }
 
-/// [`factory`] with the session open replaced, so what it declines is tested without the hardware.
+pub(crate) fn av1_enabled() -> bool {
+    std::env::var_os("FILMCRAFT_AMF_AV1").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+pub(crate) fn av1_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
+    if format != Format::Av1 || !av1_enabled() {
+        return None;
+    }
+    if let Err(why) = crate::amf_av1::check(s) {
+        filmcraft_export::record_hw_encode_decline("AMD AMF", &why);
+        return None;
+    }
+    if !super::av1_available() {
+        filmcraft_export::record_hw_encode_decline("AMD AMF", "AV1 encode and drain probe failed");
+        return None;
+    }
+    open_encoder(format, w, h, rate, s, Session::open)
+}
+
+pub(super) fn probe_av1(cfg: &Config) -> std::result::Result<(), String> {
+    let mut session = Session::open(cfg)?;
+    let pixels = (cfg.width * cfg.height) as usize;
+    let uv = vec![128; pixels / 4];
+    let mut packets = session.encode_8bit(&vec![16; pixels], &uv, &uv, 0, crate::amf_av1::timing(0, cfg.fps)?.1)?;
+    packets.extend(session.drain()?);
+    let [p] = packets.as_slice() else {
+        return Err("expected one AMD AV1 packet".into());
+    };
+    if p.pts != 0 {
+        return Err("unexpected AMD AV1 probe timestamp".into());
+    }
+    sdr_config(p).map(|_| ())
+}
+
+fn sdr_config(p: &super::Packet) -> std::result::Result<Av1Config, String> {
+    let config = av1_config(p.key, &p.data)?;
+    if config.seq_profile != 0 || config.high_bitdepth || config.monochrome || !config.chroma_subsampling_x || !config.chroma_subsampling_y {
+        return Err("AMD AV1 output is not 8-bit Main 4:2:0".into());
+    }
+    Ok(config)
+}
+
 fn factory_with(
+    format: Format,
+    w: u32,
+    h: u32,
+    rate: FrameRate,
+    s: &ExportSettings,
+    open: impl FnOnce(&Config) -> std::result::Result<Session, String>,
+) -> Option<Result<Box<dyn VideoEncoder>>> {
+    if format == Format::Av1 {
+        return None;
+    }
+    open_encoder(format, w, h, rate, s, open)
+}
+
+fn open_encoder(
     format: Format,
     w: u32,
     h: u32,
@@ -68,6 +123,8 @@ fn factory_with(
         vps: Vec::new(),
         hvcc: None,
         av1c: None,
+        submitted: 0,
+        received: 0,
         y: Vec::new(),
         u: Vec::new(),
         v: Vec::new(),
@@ -84,6 +141,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
     let codec = match format {
         Format::H264 if s.hardware_encoding == HardwareEncoding::Auto && !s.signal.is_hdr() => Codec::H264,
         Format::Hevc => Codec::Hevc,
+        Format::Av1 => Codec::Av1,
         _ => return Ok(None),
     };
     if s.format.is_mxf() {
@@ -128,7 +186,8 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
     let fps_val = f64::from(timescale) / f64::from(frame_duration);
     let keyint = s.keyframe_distance.filter(|&k| k > 0).unwrap_or_else(|| (fps_val * 2.0).round().max(1.0) as u32);
     let kbps = s.bitrate_kbps.max(100);
-    let max_kbps = s.max_bitrate_kbps.filter(|&m| m >= kbps).unwrap_or(kbps.saturating_mul(3) / 2);
+    let max_kbps =
+        if s.bitrate_mode == BitrateMode::Cbr { kbps } else { s.max_bitrate_kbps.filter(|&m| m >= kbps).unwrap_or_else(|| kbps.saturating_add(kbps / 2)) };
     let profile = match codec {
         Codec::H264 => match s.h264_profile {
             H264Profile::Baseline => Profile::H264Baseline,
@@ -165,6 +224,8 @@ struct AmfEncoder {
     vps: Vec<u8>,
     hvcc: Option<HevcConfig>,
     av1c: Option<Av1Config>,
+    submitted: u64,
+    received: u64,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -183,6 +244,13 @@ impl AmfEncoder {
             let codec = self.session.codec();
             let is_av1 = codec == Codec::Av1;
 
+            if is_av1 {
+                let expected = crate::amf_av1::timing(self.received, (self.rate.num as u32, self.rate.den as u32)).map_err(ExportError::Encode)?.0;
+                if self.received >= self.submitted || p.pts != expected || p.data.is_empty() {
+                    return Err(ExportError::Encode("AMD AV1 returned an empty, extra or out-of-order picture".into()));
+                }
+                self.received += 1;
+            }
             if !is_av1 {
                 // Parse parameter sets from keyframe Annex B if not parsed yet
                 if self.sps.is_empty() {
@@ -196,7 +264,7 @@ impl AmfEncoder {
                 }
             } else if self.av1c.is_none() {
                 // the `av1C` must match the stream's sequence header, which the first keyframe carries
-                self.av1c = Some(av1_config(p.key, &p.data).map_err(ExportError::Encode)?);
+                self.av1c = Some(sdr_config(&p).map_err(ExportError::Encode)?);
             }
 
             let data = if is_av1 {
@@ -235,6 +303,10 @@ impl VideoEncoder for AmfEncoder {
         }
     }
 
+    fn final_sample_entry(&self) -> Option<SampleEntry> {
+        self.av1c.as_ref().map(|_| self.sample_entry())
+    }
+
     fn timescale(&self) -> u32 {
         u32::try_from(self.rate.num).unwrap_or(u32::MAX)
     }
@@ -252,8 +324,13 @@ impl VideoEncoder for AmfEncoder {
             return Err(ExportError::Encode(format!("AMD AMF: picture size {}x{} does not match encoder {}x{}", f.width, f.height, self.w, self.h)));
         }
 
-        let pts = i64::try_from(f.index).unwrap_or(0).saturating_mul(self.rate.den);
-        let duration = self.rate.den;
+        let (pts, duration) = crate::amf_av1::timing(f.index, (self.rate.num as u32, self.rate.den as u32)).map_err(ExportError::Encode)?;
+        if self.session.codec() == Codec::Av1 {
+            if self.submitted - self.received >= 64 {
+                return Err(ExportError::Encode("AMD AV1 stalled for 64 pictures".into()));
+            }
+            self.submitted += 1;
+        }
 
         let raw = match (self.session.is_ten_bit(), f.hdr) {
             (true, Some(rgb)) => {
@@ -287,7 +364,11 @@ impl VideoEncoder for AmfEncoder {
 
     fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
         let packets = self.session.drain().map_err(|e| ExportError::Encode(format!("AMD AMF drain failed: {e}")))?;
-        self.process_raw_packets(packets)
+        let tail = self.process_raw_packets(packets)?;
+        if self.submitted != self.received {
+            return Err(ExportError::Encode(format!("AMD AV1 returned {} of {} pictures", self.received, self.submitted)));
+        }
+        Ok(tail)
     }
 }
 
@@ -317,39 +398,6 @@ fn parameter_sets(codec: Codec, key: bool, data: &[u8], size: (u32, u32), ten_bi
         }
         Codec::Av1 => Err("AMD AMF: AV1 has no Annex B parameter sets".into()),
     }
-}
-
-/// The OBUs of a temporal unit (each with a size field, as AMF writes them): `(type, whole OBU, payload)`.
-fn av1_obus(data: &[u8]) -> Vec<(u8, &[u8], &[u8])> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let start = pos;
-        let b0 = data[pos];
-        let (obu_type, extension, has_size) = ((b0 >> 3) & 0x0f, (b0 >> 2) & 1 == 1, (b0 >> 1) & 1 == 1);
-        pos += 1 + usize::from(extension);
-        if !has_size {
-            break;
-        }
-        let mut len = 0usize;
-        let mut shift = 0;
-        loop {
-            let Some(&b) = data.get(pos) else { return out };
-            pos += 1;
-            len |= usize::from(b & 0x7f) << shift;
-            shift += 7;
-            if b & 0x80 == 0 {
-                break;
-            }
-            if shift > 56 {
-                return out;
-            }
-        }
-        let Some(end) = pos.checked_add(len).filter(|&e| e <= data.len()) else { return out };
-        out.push((obu_type, &data[start..end], &data[pos..end]));
-        pos = end;
-    }
-    out
 }
 
 /// `seq_tier[0]` of a sequence header OBU's payload (AV1 §5.5.1): coded only for a level above 3.3.
@@ -419,8 +467,11 @@ fn av1_config(key: bool, data: &[u8]) -> std::result::Result<Av1Config, String> 
     if !key {
         return Err("AMD AMF: the first AV1 packet is not a keyframe, so it carries no sequence header".into());
     }
-    let (obu, payload) =
-        av1_obus(data).into_iter().find(|(t, ..)| *t == 1).map(|(_, o, p)| (o, p)).ok_or("AMD AMF: the first AV1 keyframe has no sequence header")?;
+    let unit = crate::amf_av1::unit(data).ok_or("AMD AMF: invalid AV1 temporal unit")?;
+    if unit.frame_key != Some(true) {
+        return Err("AMD AMF: missing AV1 key picture".into());
+    }
+    let (obu, payload) = unit.sequence.ok_or("AMD AMF: the first AV1 keyframe has no sequence header")?;
     let seq = craft_video::av1::decode::SequenceHeader::parse(payload).map_err(|e| format!("AMD AMF: the AV1 sequence header is unusable: {e}"))?;
     let c = &seq.color;
     Ok(Av1Config {
@@ -501,7 +552,7 @@ mod factory_tests {
             ("BT.601 SDR", Format::Hevc, ExportSettings { signal: ColorSignal { primaries: 6, transfer: 6, matrix: 6 }, ..auto() }),
             ("PQ with BT.709 primaries", Format::Hevc, ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 1 }, ..auto() }),
             ("H.264 with Hardware encoding off", Format::H264, ExportSettings::default()),
-            ("AV1 deferred to follow-up", Format::Av1, auto()),
+            ("AV1 without the separate host opt-in", Format::Av1, auto()),
         ] {
             assert!(!opens(format, 1920, 1080, &s), "{what}: declined");
         }

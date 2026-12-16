@@ -85,7 +85,7 @@ pub fn av1_available() -> bool {
             profile: Profile::Av1Main,
             signal: ColorSignal::default(),
         };
-        let res = Session::open(&probe);
+        let res = export::probe_av1(&probe);
         if let Err(why) = &res {
             log::info!("no AMD AMF AV1 encoder: {why}");
         }
@@ -135,7 +135,6 @@ pub fn warm_av1_probe() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("amf-av1-probe".into()).spawn(|| {
             let _ = std::panic::catch_unwind(av1_available);
-            let _ = std::panic::catch_unwind(av1_hdr_available);
         });
         if let Err(e) = spawned {
             log::info!("AMD AMF AV1 probe thread not started: {e}");

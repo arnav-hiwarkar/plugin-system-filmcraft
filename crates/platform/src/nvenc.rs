@@ -330,38 +330,51 @@ pub fn hevc_probed() -> bool {
     HEVC_AVAILABLE.answered()
 }
 
-/// Whether this system's NVENC can encode AV1: a session opened and an AV1 encoder created for a
-/// small picture, once (the answer is kept). What makes the AV1 export format available.
+/// Whether NVENC emitted an AV1 keyframe. Failed probes can retry after a minute.
 pub fn av1_available() -> bool {
-    *AV1_AVAILABLE.get_or_init(|| {
-        let probe = Config {
-            width: 640,
-            height: 360,
-            fps: (30, 1),
-            bitrate_kbps: 2000,
-            max_bitrate_kbps: 3000,
-            cbr: false,
-            keyint: 30,
-            profile: Profile::Av1Main,
-            level: None,
-            sar: None,
-            bframes: false,
-            cqp: false,
-            qp: 23,
-            multipass: false,
-            spatial_aq: false,
-            lookahead: None,
+    AV1_AVAILABLE.get(|| probe_av1(false, false))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn av1_cqp_available() -> bool {
+    static CQP: ProbeAnswer = ProbeAnswer::new();
+    CQP.get(|| av1_available() && probe_av1(false, true))
+}
+
+fn probe_av1(ten_bit: bool, cqp: bool) -> bool {
+    let cfg = Config {
+        width: 640,
+        height: 360,
+        bitrate_kbps: 2000,
+        max_bitrate_kbps: 3000,
+        profile: if ten_bit { Profile::Av1Main10 } else { Profile::Av1Main },
+        cqp,
+        ..Config::default()
+    };
+    let signal = if ten_bit { export::nvenc_signal(&filmcraft_export::ColorSignal::PQ) } else { Signal::default() };
+    let result = Nvenc::with_signal(&cfg, &signal).and_then(|mut enc| {
+        let pixels = (cfg.width * cfg.height) as usize;
+        let mut packets = if ten_bit {
+            let uv = vec![512; pixels / 4];
+            enc.encode_10(&vec![64; pixels], &uv, &uv, 0)?
+        } else {
+            let uv = vec![128; pixels / 4];
+            enc.encode(&vec![16; pixels], &uv, &uv, 0)?
         };
-        let result = Nvenc::new(&probe);
-        if let Err(why) = &result {
-            log::info!("no hardware AV1 encoder: {why}");
+        packets.extend(enc.flush()?);
+        match packets.as_slice() {
+            [packet] if packet.key && !packet.data.is_empty() => Ok(()),
+            _ => Err("expected one AV1 keyframe".into()),
         }
-        result.is_ok()
-    })
+    });
+    if let Err(why) = &result {
+        log::info!("NVENC AV1 probe (10-bit={ten_bit}, CQP={cqp}) failed: {why}");
+    }
+    result.is_ok()
 }
 
 /// The answer of [`av1_available`], once asked.
-static AV1_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static AV1_AVAILABLE: ProbeAnswer = ProbeAnswer::new();
 
 /// Ask [`av1_available`] on a thread of its own (once, however often this is called), so the
 /// first draw of Export's format list does not wait for the probe session.
@@ -375,6 +388,10 @@ pub fn warm_av1_probe() {
             if std::panic::catch_unwind(av1_hdr_available).is_err() {
                 log::warn!("the hardware AV1 Main 10 probe panicked; the export will ask again");
             }
+            #[cfg(target_os = "windows")]
+            if std::panic::catch_unwind(av1_cqp_available).is_err() {
+                log::warn!("the AV1 CQP probe panicked");
+            }
         });
         if let Err(e) = spawned {
             log::info!("hardware AV1 probe thread not started: {e}");
@@ -382,51 +399,22 @@ pub fn warm_av1_probe() {
     });
 }
 
-/// Whether this system's NVENC can encode AV1 Main 10 (10-bit): AV1 works and a Main 10 session
-/// opened for a small picture, once (the answer is kept). What makes HDR AV1 exports possible:
-/// `filmcraft_export::hdr_available(Format::Av1)`.
+/// Whether NVENC emitted an AV1 Main 10 keyframe with the PQ export configuration.
 pub fn av1_hdr_available() -> bool {
-    *AV1_HDR_AVAILABLE.get_or_init(|| {
-        if !av1_available() {
-            return false;
-        }
-        let probe = Config {
-            width: 640,
-            height: 360,
-            fps: (30, 1),
-            bitrate_kbps: 2000,
-            max_bitrate_kbps: 3000,
-            cbr: false,
-            keyint: 30,
-            profile: Profile::Av1Main10,
-            level: None,
-            sar: None,
-            bframes: false,
-            cqp: false,
-            qp: 23,
-            multipass: false,
-            spatial_aq: false,
-            lookahead: None,
-        };
-        let result = Nvenc::with_signal(&probe, &Signal::default());
-        if let Err(why) = &result {
-            log::info!("no hardware AV1 Main 10 encoder: {why}");
-        }
-        result.is_ok()
-    })
+    AV1_HDR_AVAILABLE.get(|| av1_available() && probe_av1(true, false))
 }
 
 /// The answer of [`av1_hdr_available`], once asked.
-static AV1_HDR_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static AV1_HDR_AVAILABLE: ProbeAnswer = ProbeAnswer::new();
 
 /// Whether [`av1_hdr_available`] has its answer yet (diagnostics and tests).
 pub fn av1_hdr_probed() -> bool {
-    AV1_HDR_AVAILABLE.get().is_some()
+    AV1_HDR_AVAILABLE.answered()
 }
 
 /// Whether [`av1_available`] has its answer yet (diagnostics and tests).
 pub fn av1_probed() -> bool {
-    AV1_AVAILABLE.get().is_some()
+    AV1_AVAILABLE.answered()
 }
 
 impl Nvenc {
@@ -488,6 +476,9 @@ impl Nvenc {
         let room_for_bframes = codec == Codec::H264 || cfg.keyint > 2;
         let bframes = u32::from(cfg.bframes && cfg.profile != Profile::Baseline && caps.max_bframes >= 1 && room_for_bframes);
         let max_lookahead = 31u32.saturating_sub(bframes);
+        if codec == Codec::Av1 && cfg.lookahead.is_some_and(|la| la > max_lookahead || (la > 0 && !caps.lookahead)) {
+            return Err("requested AV1 lookahead exceeds this encoder's capability".into());
+        }
         let lookahead = if caps.lookahead {
             cfg.lookahead.filter(|&la| la > 0).map(|la| la.clamp(1, max_lookahead))
         } else {

@@ -32,6 +32,8 @@
 // on every system.
 #[cfg(target_os = "windows")]
 pub mod amf;
+#[cfg(any(target_os = "windows", test))]
+mod amf_av1;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod annexb;
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
@@ -107,7 +109,6 @@ pub fn register() -> Availability {
         Availability::Available("VideoToolbox")
     }
     // Export ▸ H.265: NVENC and AMD AMF are FilmCraft's hardware encoders on Windows
-    // (AMD AMF AV1 export is deferred to a follow-up pending RDNA 3/4 hardware verification).
     #[cfg(target_os = "windows")]
     {
         filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, nvenc::hevc_available);
@@ -117,6 +118,11 @@ pub fn register() -> Availability {
         filmcraft_export::register_hdr_probe(filmcraft_export::Format::Hevc, amf::hevc_hdr_available);
         filmcraft_export::register_format_probe(filmcraft_export::Format::Av1, nvenc::av1_available);
         filmcraft_export::register_hdr_probe(filmcraft_export::Format::Av1, nvenc::av1_hdr_available);
+        filmcraft_export::register_cqp_probe(filmcraft_export::Format::Av1, nvenc::av1_cqp_available);
+        if amf::export::av1_enabled() {
+            filmcraft_export::register_format_probe(filmcraft_export::Format::Av1, amf::av1_available);
+            amf::warm_av1_probe();
+        }
         filmcraft_export::register_cqp_probe(filmcraft_export::Format::H264, nvenc::available);
         filmcraft_export::register_cqp_probe(filmcraft_export::Format::Hevc, nvenc::hevc_available);
         nvenc::warm_hevc_probe();
@@ -132,6 +138,9 @@ pub fn register() -> Availability {
         // and an NVIDIA card encodes on the card. Asking NVENC first instead would count its
         // "no NVIDIA GPU" answer as a declined hardware export on every AMD machine.
         ENCODERS.call_once(|| {
+            if amf::export::av1_enabled() {
+                filmcraft_export::register_encoder(amf::export::av1_factory);
+            }
             filmcraft_export::register_encoder(nvenc::export::factory);
             filmcraft_export::register_encoder(amf::export::factory);
         });

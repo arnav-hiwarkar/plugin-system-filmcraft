@@ -464,7 +464,7 @@ impl Session {
                     let is_key = self.check_output_buffer_keyframe(buf, data);
                     packets.push(Packet { data: data.to_vec(), key: is_key, pts, dts: pts });
                     ((*(*buf).vtbl).release)(buf);
-                } else if res == AMF_REPEAT {
+                } else if res == AMF_REPEAT || (res == AMF_OK && out_data.is_null()) {
                     if !wait {
                         break;
                     }
@@ -672,63 +672,7 @@ fn is_keyframe(codec: Codec, data: &[u8]) -> bool {
 
 /// Whether a temporal unit's OBUs hold a sequence header or the frame header of a shown key frame.
 fn av1_is_keyframe(data: &[u8]) -> bool {
-    // Parse OBUs: check for sequence header (1) or key frame in frame header (3, 6)
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let b0 = data[pos];
-        if (b0 >> 7) & 1 != 0 {
-            break;
-        }
-        let obu_type = (b0 >> 3) & 0x0F;
-        let extension_flag = (b0 >> 2) & 1;
-        let has_size = (b0 >> 1) & 1;
-        pos += 1;
-        if extension_flag != 0 {
-            if pos >= data.len() {
-                break;
-            }
-            pos += 1;
-        }
-        let payload_start = if has_size != 0 {
-            let mut payload_len = 0usize;
-            let mut shift = 0;
-            let mut valid = false;
-            while pos < data.len() {
-                let b = data[pos];
-                pos += 1;
-                payload_len |= ((b & 0x7F) as usize) << shift;
-                shift += 7;
-                if (b & 0x80) == 0 {
-                    valid = true;
-                    break;
-                }
-            }
-            if !valid {
-                break;
-            }
-            let start = pos;
-            pos = pos.saturating_add(payload_len);
-            start
-        } else {
-            let start = pos;
-            pos = data.len();
-            start
-        };
-
-        if obu_type == 1 {
-            return true;
-        }
-        if (obu_type == 3 || obu_type == 6)
-            && let Some(&p0) = data.get(payload_start)
-        {
-            let show_existing_frame = (p0 >> 7) & 1;
-            let frame_type = (p0 >> 5) & 3;
-            if show_existing_frame == 0 && frame_type == 0 {
-                return true;
-            }
-        }
-    }
-    false
+    crate::amf_av1::unit(data).is_some_and(|unit| unit.frame_key.unwrap_or(unit.sequence.is_some()))
 }
 
 #[cfg(test)]

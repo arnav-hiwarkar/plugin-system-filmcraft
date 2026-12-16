@@ -80,7 +80,7 @@ let availability = filmcraft_platform::register(); // Available("VideoToolbox") 
   ends it with an error, since a hardware stream cannot be finished in software. The same session,
   ring and input path encode H.265, see [Hardware H.265 (HEVC) encoding (Windows and 64-bit Linux, NVENC)](#hardware-h265-hevc-encoding-windows-and-64-bit-linux-nvenc).
 - **Windows: AMD AMF H.264 and H.265 (HEVC Main / Main 10) encoding** (`amf/`, #880) for Export
-  (AV1 export is deferred to a follow-up PR).
+  with a separate [experimental AV1 path](#windows-av1-export).
   `amfrt64.dll`, installed with AMD's driver, is loaded from System32 at run time (no SDK is linked
   or bundled), so machines without an AMD GPU start as before. Pictures go in as host NV12 (8-bit) or
   P010 (10-bit) surfaces from the CPU's 4:2:0 conversion. HEVC streams carry their colour
@@ -402,8 +402,73 @@ but nothing imports it into wgpu yet, which needs raw Vulkan (`wgpu-hal`) and a 
 B-frames in the VideoToolbox encoders and 10-bit / HDR HEVC (Main 10) in
 VideoToolbox; VP9 and AV1 through VA-API (Linux), and VA-API encoding; field-coded H.264; 4:4:4 and 4:2:2 encoding with NVENC, HDR
 H.264 with NVENC (HDR H.264 stays with the software encoder), HDR10 MaxCLL / MaxFALL measured from
-the pictures (they are written as 0, unknown), AV1 with NVENC, H.265 with the other Windows vendors and on Linux, and encoders
+the pictures (they are written as 0, unknown), H.265 with the other Windows vendors and on Linux, and encoders
 from other vendors on Windows (through Media Foundation); VP9 / AV1 4:4:4 and 12-bit on Windows.
+
+### Windows AV1 export
+
+Hardware requires a hardware encoder for the whole stream. Auto can try another
+factory at setup. A failure after encoding starts ends the job. Software AV1
+still requires the supported host and its SVT opt-in. GPU compositing is a
+separate setting. A CPU compositor warning does not identify the encoder.
+
+Windows checks NVENC first. SDR, PQ Main 10 and constant QP each have a
+640×360 encode and drain probe. Failed NVENC probes retry on demand after
+one minute. CQP does not accept peak bitrate, lookahead, spatial AQ or multipass.
+For VBR the specified maximum must cover the target after adaptive scaling.
+
+AMD AV1 is experimental and unverified on physical hardware. Start the host
+with `FILMCRAFT_AMF_AV1=1` to register it after NVENC in selection order.
+It uses the default D3D11 adapter. The probe needs a keyframe with a parseable
+8-bit Main 4:2:0 sequence header. Export accepts BT.709 SDR MP4, one-pass VBR
+or CBR. It rejects reordered or missing output and stops at 64 outstanding
+pictures. AMD AV1 HDR and MKV are unavailable. Inspect the report's
+`encoder_id` and warnings, and verify the file independently.
+
+From the FilmCraft root on Mac, run these focused regressions.
+
+```text
+cargo test --locked -j 3 -p filmcraft-platform --lib amf_av1 -- --test-threads=3
+cargo test --locked -j 3 -p filmcraft-export --lib -- av1_ sequential_mixed_job gpu_hook_scenarios hdr_with_audio_is_the_same_file sound_starts_with_the_first_frame --test-threads=1
+```
+
+On 64-bit Windows with an AV1-capable NVIDIA GPU and FFmpeg and FFprobe on
+PATH, use a fresh PowerShell session. Require the capability test and all
+three round-trip, order and HDR tests. Reject any skip or zero-test run.
+
+```powershell
+$env:FILMCRAFT_REQUIRE_ORACLES = "1"
+cargo test --locked -p filmcraft-platform --test nvenc_av1 -- --include-ignored --nocapture --test-threads=1
+```
+
+On an AMD AV1 host with AMD as the default adapter and no NVENC AV1 device,
+use a separate PowerShell session. Require one passing test. It checks the
+reported backend, a 72-frame VBR export, seeks across GOPs and one CBR frame
+whose configuration can arrive during drain.
+
+```powershell
+$env:FILMCRAFT_AMF_AV1 = "1"
+cargo test --locked -p filmcraft-platform --test amf_export -- test_amf_av1_export_and_decode --exact --ignored --nocapture --test-threads=1
+```
+
+For sustained export use a 30,000/1,001 fps timeline with 18,000 frames,
+moving footage, titles and 48 kHz stereo. Align flashes and tone clicks at
+frames 0, 9,000 and 17,970. Request Hardware AV1, one-pass VBR at 12,000 kbps
+and a 16,000 kbps peak. Run once with GPU rendering Off and once with Auto
+on DX12. Save separate reports, adapter and driver versions, host and device
+memory peaks and outputs. For each file run the following commands in its
+directory with the movie named `mixed.mp4`.
+
+```text
+ffprobe -v error -count_frames -show_entries stream=codec_name,pix_fmt,nb_read_frames,start_time,duration,sample_rate,avg_frame_rate -of json mixed.mp4
+ffmpeg -v error -xerror -i mixed.mp4 -map 0:v:0 -map 0:a:0 -f null -
+```
+
+Require 18,000 decoded AV1 frames, 600.6 seconds of picture and continuous
+audio. Check all three clicks against their flashes after accounting for audio
+priming. Inspect frame order, abrupt bitrate excursions, fallback warnings and
+memory growth over time. Repeat and cancel during a busy section. Require a
+cancelled job and a successful fresh export. These checks remain owed on Windows.
 
 ### Linux NVENC sources and limits
 

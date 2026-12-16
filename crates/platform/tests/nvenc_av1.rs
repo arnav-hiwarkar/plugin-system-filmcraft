@@ -3,6 +3,17 @@
 use filmcraft_platform::nvenc::{Config, Nvenc, Profile, Signal};
 
 #[test]
+#[ignore = "requires an NVIDIA AV1 encoder with Main 10 and CQP"]
+fn require_nvenc_av1() {
+    use filmcraft_export::{Format, cqp_available, registered_available};
+    filmcraft_platform::register();
+    assert!(filmcraft_platform::nvenc::av1_available());
+    assert!(filmcraft_platform::nvenc::av1_hdr_available());
+    assert!(registered_available(Format::Av1));
+    assert!(cqp_available(Format::Av1));
+}
+
+#[test]
 fn av1_export_round_trips_mp4_sdr_pq_and_hlg() {
     use filmcraft_export::{ExportSettings, Format, Multiplexer, Progress, export};
     use filmcraft_media::generators::GeneratorSource;
@@ -52,18 +63,23 @@ fn av1_export_round_trips_mp4_sdr_pq_and_hlg() {
         let mut sources = filmcraft_render::SourceMap::default();
         sources.0.insert(clip, Arc::new(g));
         let p = Arc::new(p);
-        for (multiplexer, ext) in [(Multiplexer::Mp4, "mp4")] {
-            let path = filmcraft_testkit::temp_path(&filmcraft_testkit::fixtures_dir("nvenc-av1").join(format!("{}.{ext}", working.id())));
+        use filmcraft_export::BitrateMode;
+        for bitrate_mode in [BitrateMode::Vbr1Pass, BitrateMode::Cbr, BitrateMode::Cqp] {
+            let path = filmcraft_testkit::temp_path(&filmcraft_testkit::fixtures_dir("nvenc-av1").join(format!("{}-{bitrate_mode:?}.mp4", working.id())));
             let settings = ExportSettings {
                 format: Format::Av1,
-                multiplexer,
+                av1_encoder: filmcraft_export::Av1Encoder::Hardware,
+                multiplexer: Multiplexer::Mp4,
+                bitrate_mode,
                 path: path.to_string_lossy().into(),
                 include_audio: false,
                 bitrate_kbps: 8000,
                 keyframe_distance: Some(4),
                 ..Default::default()
             };
-            assert_eq!(export(&p, seq, &settings, &sources, &Progress::default()).unwrap().frames, 8);
+            let report = export(&p, seq, &settings, &sources, &Progress::default()).unwrap();
+            assert_eq!(report.frames, 8);
+            assert_eq!(report.encoder_id, "nvenc");
             let out = std::process::Command::new(&ffprobe)
                 .args(["-v", "error", "-show_entries", "stream=codec_name,codec_tag_string,pix_fmt,color_transfer,nb_frames", "-of", "json"])
                 .arg(&path)

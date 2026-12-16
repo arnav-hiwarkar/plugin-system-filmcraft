@@ -220,21 +220,20 @@ fn test_amf_h264_export_and_decode() {
 }
 
 #[test]
-#[ignore = "AMF AV1 export is deferred to a follow-up pending RDNA 3/4 hardware verification"]
+#[ignore = "requires FILMCRAFT_AMF_AV1=1 and an AMD AV1 encoder on the default adapter"]
 fn test_amf_av1_export_and_decode() {
     let _lock = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !av1_available() {
-        eprintln!("No AMD AMF AV1 encoder on this system, skipping test.");
-        return;
-    }
-
-    filmcraft_export::register_encoder(filmcraft_platform::amf::export::factory);
+    assert_eq!(std::env::var("FILMCRAFT_AMF_AV1").as_deref(), Ok("1"));
+    filmcraft_platform::register();
+    assert!(av1_available(), "AMD AV1 probe failed");
+    assert!(filmcraft_export::registered_available(Format::Av1));
 
     // Cross two GOP boundaries so delayed output and later keyframes are exercised.
     let (p, seq, m) = project(640, 360, 72);
     let out_path = tmp("amf_test_av1.mp4");
     let settings = ExportSettings {
         format: Format::Av1,
+        av1_encoder: filmcraft_export::Av1Encoder::Hardware,
         path: out_path.clone(),
         include_audio: false,
         bitrate_kbps: 2000,
@@ -248,6 +247,7 @@ fn test_amf_av1_export_and_decode() {
     let report = export(&p, seq, &settings, &m, &Progress::default()).expect("AMF AV1 export failed");
     let after = hw_encode_stats();
     assert_eq!(report.frames, 72);
+    assert_eq!(report.encoder_id, "amf");
     assert_eq!(report.encoder.as_deref(), Some("AMD AMF"), "the report names the encoder that ran");
     assert!(report.warnings.is_empty(), "no software-fallback warning: {:?}", report.warnings);
     assert_eq!(after.sessions - before.sessions, 1, "AV1 must use one AMF session");
@@ -267,6 +267,12 @@ fn test_amf_av1_export_and_decode() {
     }
 
     std::fs::remove_file(&out_path).unwrap();
+    let short =
+        ExportSettings { bitrate_mode: BitrateMode::Cbr, range: Some(TimeRange::new(Tick::ZERO, rate.tick_of(1))), path: tmp("amf-av1-short.mp4"), ..settings };
+    let report = export(&p, seq, &short, &m, &Progress::default()).unwrap();
+    assert_eq!(report.encoder_id, "amf");
+    assert_eq!(decode(&short.path).len(), 1);
+    std::fs::remove_file(&short.path).unwrap();
 }
 
 #[test]

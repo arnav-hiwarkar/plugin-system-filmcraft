@@ -180,7 +180,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
     if s.bitrate_mode == BitrateMode::Crf {
         return Err("CRF (constant quality)".into());
     }
-    if !hevc && s.h264_intra_only {
+    if !wide && s.h264_intra_only {
         return Err("all-intra H.264".into());
     }
     // the hardware path writes the aspect ratio of H.264 only
@@ -205,6 +205,12 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
     let fps = (num, den);
     let kbps = s.bitrate_kbps.max(100);
     let cqp = s.bitrate_mode == BitrateMode::Cqp;
+    if av1 && !cqp {
+        let peak = if s.bitrate_mode == BitrateMode::Cbr { kbps } else { s.max_bitrate_kbps.unwrap_or_else(|| kbps.saturating_add(kbps / 2)) };
+        if peak < kbps || peak.checked_mul(1000).is_none() {
+            return Err("AV1 bitrate range cannot be represented by NVENC".into());
+        }
+    }
     let qp = s.qp.unwrap_or(23).min(51);
     Ok(Config {
         width: w,
@@ -245,7 +251,7 @@ pub fn factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettin
         return hevc_factory(w, h, rate, s);
     }
     if format == Format::Av1 {
-        return if cfg!(target_os = "windows") { av1_factory(w, h, rate, s) } else { None };
+        return if cfg!(target_os = "windows") && s.av1_encoder != filmcraft_export::Av1Encoder::Software { av1_factory(w, h, rate, s) } else { None };
     }
     factory_with(format, w, h, rate, s, |cfg| open(cfg, &Signal::default()))
 }
@@ -325,7 +331,7 @@ fn hevc_factory(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<R
 fn av1_factory(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
     let declined = |why: &str| {
         log::info!("hardware AV1 encoding declined: {why}");
-        filmcraft_export::note_hw_encode_declined();
+        filmcraft_export::note_hw_encode_declined_by("NVENC", why);
         Some(Err(ExportError::Unsupported(format!("AV1 export with NVENC: {why}"))))
     };
     let cfg = match config(Format::Av1, w, h, rate, s) {
@@ -336,11 +342,6 @@ fn av1_factory(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Re
         Ok(enc) => {
             filmcraft_export::note_hw_encode_session();
             Some(Ok(Box::new(new_encoder(enc, w, h, rate, s.signal))))
-        }
-        // no AV1 encoder here at all: not a hardware attempt, the export's own "encoder not available" error
-        Err(why) if !super::av1_available() => {
-            log::info!("no hardware AV1 encoder: {why}");
-            None
         }
         Err(why) => declined(&why),
     }
