@@ -228,6 +228,13 @@ Apply inserts one Color Grading effect with editable controls, leaving other cli
 A proposal with every channel at neutral cannot be applied. Cancel discards all measurements. Shot detection can
 mistake rapid motion or intentional flashes for cuts.
 
+Choose **Preview previous shot** or **Preview next shot** to render the first frame of a neighboring
+shot. The largest-change button previews the frame farthest from the selected channel's neutral
+setting in this shot. It uses the displayed curve. Preview again after changing the range to refresh
+that curve. Unchanged frames can reuse their private images when every grading channel still
+matches at that frame. **Stop preview and keep settings** interrupts the current render and
+discards its result. Preview again to enable Apply, or cancel the dialog to end access.
+
 **Dialogue** is available in desktop FilmCraft. In a 48 kHz editing sequence, select one normal-speed
 multi-camera video clip without transitions. Show two synchronized cameras including the current
 angle, each with a continuous picture and an embedded mono or stereo microphone feed.
@@ -280,6 +287,9 @@ range while Dialogue is Off. Choose **Allow Volume keyframes** to give FilmCraft
 that single edit. The package keeps its existing microphone inputs and receives no access to the
 destination clip's audio.
 
+During microphone analysis, **Stop analysis and turn off** discards the pending result and ends
+access. Import again to start with the permission switches off.
+
 After analysis, choose **Review audio ducking…**, set the threshold and reduction, and choose
 **Preview Volume keyframes**. Single-output packages use sustained activity on either microphone
 and 200 ms fades. With an API 1.26 package such as Underscore, open **Adjust detection** to
@@ -295,6 +305,17 @@ levels stay between the original Volume and the reviewed reduction limit, down t
 The first and last keys are fixed. **Preview Volume keyframes** regenerates the proposal and
 discards manual edits. FilmCraft checks file metadata for the microphones and destination
 before edits and adoption. It does not decode the destination for ducking.
+
+Each key shows the two microphone levels in the order listed on the permission screen. These
+are unweighted RMS readings in dBFS from the 100 ms analysis window containing the key. Moving a
+key across a window boundary updates both readings from memory. The meters describe the inputs,
+before package weighting. They do not play or measure the resulting mix.
+
+For an extra point in a fade, enter **New key sample from overlap start** and **New key reduction
+(dB)**. Choose **Insert Volume key** to open its page. A reduction of zero restores the clip's
+original level there. Leave at least one sample on each side and stay between the two fixed
+endpoints. **Remove key** joins the adjacent keys. Keep at least one reduced key. Both operations
+edit only the proposal until you apply it.
 
 **Apply Audio Ducking** adds only these keys to the selected audio clip as one undo
 step. Changing settings requires a new preview. Cancel or Escape discards the proposal. A change
@@ -532,6 +553,12 @@ exposure with triangular weights up to 12 frames either side, stopping at detect
 range edges. Fades ramp from zero at both endpoints over up to 60 frames. Overlapping fades
 reduce the peak. Set both sliders to zero for the unfiltered correction. Choose **Preview review
 frame** again before applying. Cancel leaves the sequence unchanged.
+
+To preserve an intentional flash, choose **Mark single frame** at the flash and turn on **Protect
+marked frames from exposure correction**. Use **Mark current shot** to protect a whole shot instead.
+Protection sets exposure correction to zero inside the marked interval. Fades run outward from
+its edges and smoothing excludes the protected frames. Other grading channels still apply.
+**Reset range and fades** restores normal correction over the full clip.
 
 With **Allow a private before-and-after filmstrip**, each available adjacent thumbnail also shows
 the absolute RGB difference between its proposed image and the proposed review frame, amplified
