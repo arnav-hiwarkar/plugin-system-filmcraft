@@ -438,3 +438,28 @@ fn stale_destination_revocation_changed_package_and_lock_refuse_insertion() {
     .unwrap();
     assert!(Target::capture(&s, bin).is_err());
 }
+
+#[test]
+fn converting_a_subclip_admits_an_independent_loop_without_adding_an_item() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.craftplugin");
+    let (mut s, bin) = scene(&path);
+    let consent = Target::capture(&s, bin).unwrap().open(&mut s, Package::File(&path)).unwrap();
+    let preview = wait(|wake| consent.preview(&s, wake));
+    let master = preview.apply(&mut s, bin).unwrap();
+    let made = s.execute("clip.makeSubclip", json!({"item": master.0, "startFrame": 1, "endFrame": 4})).unwrap();
+    let sub = ItemId(made["item"].as_u64().unwrap());
+    let count = s.project.items.len();
+    s.execute("clip.editSubclip", json!({"item": sub.0, "convertToMaster": true})).unwrap();
+    assert_eq!(s.project.items.len(), count);
+    let first = s.source(sub).unwrap();
+    assert!(Arc::ptr_eq(&first, &s.source(sub).unwrap()));
+    assert!(!Arc::ptr_eq(&first, &s.source(master).unwrap()));
+    s.undo().unwrap();
+    assert!(s.media.cached(sub).is_none());
+    s.redo().unwrap();
+    let restored = s.source(sub).unwrap();
+    assert!(Arc::ptr_eq(&restored, &s.source(sub).unwrap()));
+}

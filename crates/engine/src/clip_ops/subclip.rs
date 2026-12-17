@@ -130,6 +130,9 @@ pub(super) fn edit_subclip(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if convert {
         s.media.remove(item);
+        // Conversion changes the item's kind in place, so the usual item-count
+        // check cannot see that a loop has gained a new independent master.
+        s.loop_owner.sync(&s.media, &s.project);
     }
     Ok(json!({"item": item.0, "converted": convert}))
 }
