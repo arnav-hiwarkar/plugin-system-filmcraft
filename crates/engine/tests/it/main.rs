@@ -6,6 +6,8 @@ mod audio_chain;
 mod card_plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod cue_plugin;
+#[cfg(not(target_arch = "wasm32"))]
+mod curves_plugin;
 mod marker_search;
 mod plugin_review;
 #[cfg(not(target_arch = "wasm32"))]

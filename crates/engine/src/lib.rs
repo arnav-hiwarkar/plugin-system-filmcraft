@@ -23,6 +23,8 @@ pub mod commands;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cue_plugin;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod curves_plugin;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod delivery_plugin;
 pub mod demo;
 pub mod doc_path;

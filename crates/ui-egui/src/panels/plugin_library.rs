@@ -26,6 +26,7 @@ pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::command_forms::close_dialogue(app, ctx);
     super::audio_chain::dismiss(ctx);
     super::cue_plugin::dismiss(ctx);
+    super::curves_plugin::dismiss(ctx);
     super::repair_plugin::dismiss(ctx);
     super::delivery_plugin::dismiss(ctx);
     super::wipe_plugin::dismiss(ctx);

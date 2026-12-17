@@ -149,6 +149,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("multicam.toggleView", "Multi-Camera View", ["View"], Some("Shift+0")),
     uic!("multicam.recordToggle", "Multi-Camera Record On/Off Toggle", [], Some("0")),
     uic!("plugin.quiet", "Shorten Pauses…", ["Clip"], None),
+    uic!("plugin.curves", "Curve Adjustment…", ["Clip"], None),
     uic!("plugin.repair", "Temporal Repair…", ["Clip"], None),
     uic!("plugin.wipe", "Package Wipe…", ["Clip"], None),
     uic!("plugin.cues", "Captions and Markers…", ["Clip"], None),
@@ -536,6 +537,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         | "plugin.audioChain"
         | "plugin.quiet"
         | "plugin.cues"
+        | "plugin.curves"
         | "plugin.repair"
         | "plugin.wipe"
         | "plugin.gradeDialog"
@@ -1032,6 +1034,10 @@ fn route_command(
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.quiet" {
         return crate::panels::quiet_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "plugin.curves" {
+        return crate::panels::curves_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.repair" {

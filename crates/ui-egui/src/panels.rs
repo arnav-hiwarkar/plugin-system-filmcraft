@@ -18,6 +18,8 @@ pub(crate) mod command_forms;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cue_plugin;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod curves_plugin;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod delivery_plugin;
 pub mod dialogs;
 pub mod effect_controls;
