@@ -194,7 +194,9 @@ impl Target {
         let sequence = s.renderable_sequence(scale).map_err(|e| e.to_string())?;
         let sides = [Side::capture(s, a, start, end)?, Side::capture(s, b, start, end)?];
         if let Some(record) = &existing {
-            record.check_inputs(track.id, &sides)?;
+            let saved_first = cut.checked_sub(record.timing.before()).ok_or(STALE)?;
+            let saved_end = saved_first.checked_add(record.timing.frames).ok_or(STALE)?;
+            record.check_inputs(track.id, &sides, rate.tick_of(saved_first), rate.tick_of(saved_end))?;
         }
         Ok(Self { session, timing, sequence, track: track.id, sides, media: s.media.last_change(), start, end, existing, scale })
     }

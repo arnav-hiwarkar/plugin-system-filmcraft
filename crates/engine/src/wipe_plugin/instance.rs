@@ -160,8 +160,13 @@ impl Record {
         Ok(Some(record))
     }
 
-    pub fn check_inputs(&self, track: TrackId, sides: &[Side; 2]) -> Result<(), String> {
-        if track != self.track || self.inputs != sides.each_ref().map(|side| side.input) || self.clips != sides.each_ref().map(|side| side.clip) {
+    pub fn check_inputs(&self, track: TrackId, sides: &[Side; 2], start: Tick, end: Tick) -> Result<(), String> {
+        if start != self.start
+            || end - start != self.duration
+            || track != self.track
+            || self.inputs != sides.each_ref().map(|side| side.input)
+            || self.clips != sides.each_ref().map(|side| side.clip)
+        {
             return Err(CHANGED.into());
         }
         Ok(())

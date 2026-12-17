@@ -303,7 +303,7 @@ fn legacy_or_modified_native_data_is_never_adopted() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = scene(dir.path());
     review(&mut s, dir.path()).apply(&mut s).unwrap();
-    for case in 0..8 {
+    for case in 0..9 {
         select_wipe(&mut s);
         assert!(Target::capture(&s).is_ok());
         s.edit_sequence("Independent edit", |q, _, _| {
@@ -320,6 +320,12 @@ fn legacy_or_modified_native_data_is_never_adopted() {
                 4 => params.get_mut("slant").unwrap().value = ParamValue::Float(0.55),
                 5 => track.items[1].source_in += Tick(1),
                 6 => tr.from = tr.to,
+                7 => {
+                    let ParamValue::Text(text) = &mut params.get_mut("craft_wipe_instance").unwrap().value else { panic!() };
+                    let changed = text.replace("\"frames\":12", "\"frames\":10");
+                    assert_ne!(*text, changed);
+                    *text = changed;
+                }
                 _ => {
                     let ParamValue::Text(text) = &mut params.get_mut("craft_wipe_instance").unwrap().value else { panic!() };
                     *text = text.replace("\"schema\":1", "\"schema\":2");
