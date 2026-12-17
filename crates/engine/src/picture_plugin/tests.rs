@@ -38,7 +38,7 @@ fn wrong_tool_and_linear_frames_cannot_be_enabled() {
 
 #[test]
 fn reject_relative_parent_device_and_wrong_extension() {
-    for bad in ["frame.qoi", "../other.qoi", "/dev/null", "/tmp/../frame.qoi", r"\\host\share\frame.qoi", "frame.png"] {
+    for bad in ["frame.qoi", "../other.qoi", "/dev/null", "/frames/../frame.qoi", r"\\host\share\frame.qoi", "frame.png"] {
         assert!(destination::chosen(Path::new(bad)).is_err());
     }
 }
