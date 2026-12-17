@@ -5,7 +5,7 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::audio_chain::{Consent, Package, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 
 use std::sync::{
     Arc, Weak,
@@ -14,7 +14,7 @@ use std::sync::{
 
 enum Step {
     Choose,
-    Picking(Receiver<Picked>),
+    Picking(crate::native_dialogs::PluginPick),
     Review(Consent),
     Rendering(PreviewTask<Preview>, Consent),
     Ready(Box<Preview>, Consent),
@@ -272,14 +272,10 @@ impl AudioDialog {
                     self.browser = None;
                     app.session.clear_plugin_review();
                     self.wet = 100;
-                    let (tx, rx) = channel();
-                    let wake = ctx.clone();
                     let extensions: &[&str] = if self.editing { &["craftplugin"] } else { &["craftplugin", "json"] };
-                    app.pick(PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), extensions), move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
-                    self.step = Step::Picking(rx);
+                    self.step = Step::Picking(
+                        app.pick_plugin(ctx, PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), extensions))?,
+                    );
                 }
                 Action::Allow => {
                     if let Step::Review(consent) = previous {

@@ -5,11 +5,11 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::curves_plugin::{Channel, Consent, Job, Measurements, Package, Preview, Target};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 
 enum Step {
     Choose,
-    Picking(Receiver<Picked>),
+    Picking(crate::native_dialogs::PluginPick),
     Review(Box<Consent>),
     Rendering(Job),
     Ready(Box<Preview>, Vec<egui::TextureHandle>),
@@ -203,13 +203,7 @@ impl CurvesDialog {
                 Action::Choose => {
                     app.session.clear_plugin_review();
                     let request = PickRequest::open("plugin.curves").title(tl!("Choose curve package")).filter(tl!("Plug-in"), &["craftplugin"]);
-                    let (tx, rx) = channel();
-                    let wake = ctx.clone();
-                    app.pick(request, move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
-                    self.step = Step::Picking(rx);
+                    self.step = Step::Picking(app.pick_plugin(ctx, request)?);
                 }
                 Action::Reference => {
                     if let Step::Review(mut consent) = previous {

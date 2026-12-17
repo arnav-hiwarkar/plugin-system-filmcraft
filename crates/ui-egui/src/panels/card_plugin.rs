@@ -6,7 +6,7 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::card_plugin::{Enabled, Package, Target, Values};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 
 enum Action {
     Browse,
@@ -17,7 +17,7 @@ enum Action {
 
 struct CardDialog {
     target: Target,
-    pick: Option<Receiver<Picked>>,
+    pick: Option<crate::native_dialogs::PluginPick>,
     browser: Option<super::plugin_library::Ticket>,
     package: Option<Package>,
     text: String,
@@ -169,14 +169,8 @@ impl CardDialog {
                 self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Card));
             }
             Action::File => {
-                let (tx, rx) = channel();
                 let request = PickRequest::open("plugin.card").title(tl!("Choose card package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
-                let wake = ctx.clone();
-                app.pick(request, move |_, picked| {
-                    let _ = tx.send(picked);
-                    wake.request_repaint();
-                })?;
-                self.pick = Some(rx);
+                self.pick = Some(app.pick_plugin(ctx, request)?);
             }
             Action::Enable => {
                 if let Some(package) = self.package.take() {

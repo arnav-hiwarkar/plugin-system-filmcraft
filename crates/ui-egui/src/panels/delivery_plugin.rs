@@ -13,10 +13,7 @@ use filmcraft_engine::{
     library::Route,
 };
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    mpsc::{Receiver, TryRecvError, channel},
-};
+use std::sync::{Arc, mpsc::TryRecvError};
 
 const KEY: &str = "plugin.delivery";
 const STALE: &str = "Export settings changed or locked. Reopen Delivery Settings.";
@@ -81,7 +78,7 @@ impl Scope {
 
 enum Step {
     Choose,
-    Picking(Receiver<Picked>),
+    Picking(crate::native_dialogs::PluginPick),
     Review(Box<Consent>),
     Ready(Box<Preview>),
     Restore(Arc<Restore>),
@@ -214,13 +211,7 @@ impl Dialog {
                 Action::Choose => {
                     app.session.clear_plugin_review();
                     let request = PickRequest::open(KEY).title(tl!("Choose delivery package")).filter(tl!("Plug-in"), &["craftplugin"]);
-                    let (tx, rx) = channel();
-                    let wake = ctx.clone();
-                    app.pick(request, move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
-                    self.step = Step::Picking(rx);
+                    self.step = Step::Picking(app.pick_plugin(ctx, request)?);
                 }
             }
         }

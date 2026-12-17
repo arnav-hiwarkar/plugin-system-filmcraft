@@ -9,10 +9,7 @@ use filmcraft_engine::{
     library::{Action, Entry, Host, Library, Route},
     library_panel,
 };
-use std::sync::{
-    Arc, Mutex, Weak,
-    mpsc::{Receiver, TryRecvError, channel},
-};
+use std::sync::{Arc, Mutex, Weak, mpsc::TryRecvError};
 
 const KEY: &str = "plugin.library";
 
@@ -38,6 +35,7 @@ pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
 /// Run outside the dialog host lock, before any owner can consume an answer.
 /// A new review opened in the same pass gets its own epoch in begin().
 pub(crate) fn sync_document(app: &mut FilmcraftApp) {
+    app.forget_abandoned_pick();
     if let Some((_, ctx)) = app.plugin_window.take_if(|(epoch, _)| app.quit_confirmed || *epoch != app.session.document_epoch) {
         if app.quit_confirmed {
             app.session.clear_plugin_review();
@@ -85,7 +83,7 @@ pub(crate) struct Browser {
     saved_audio: Option<filmcraft_engine::audio_chain::Saved>,
     owner: Weak<Mutex<Option<Entry>>>,
     choose: bool,
-    picker: Option<Receiver<Picked>>,
+    picker: Option<crate::native_dialogs::PluginPick>,
     error: Option<String>,
 }
 
@@ -178,13 +176,7 @@ impl Browser {
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
         if std::mem::take(&mut self.choose) && !app.synthetic_pass {
             self.error = None;
-            let (tx, rx) = channel();
-            let wake = ctx.clone();
-            app.pick(PickRequest::folder(KEY).title(tl!("Choose a local plug-in folder")), move |_, picked| {
-                let _ = tx.send(picked);
-                wake.request_repaint();
-            })?;
-            self.picker = Some(rx);
+            self.picker = Some(app.pick_plugin(ctx, PickRequest::folder(KEY).title(tl!("Choose a local plug-in folder")))?);
         }
         if let Some(rx) = &self.picker {
             let picked = match rx.try_recv() {

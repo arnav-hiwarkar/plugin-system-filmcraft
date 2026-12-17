@@ -86,7 +86,7 @@ fn automation_cannot_launch_and_retired_answers_cannot_cancel_a_new_choice() {
     review.pump(&mut app, &ctx);
     assert_eq!(files.requests().len(), 1);
     assert!(old.live());
-    review.retire(&mut app, &ctx);
+    review.retire(&mut app);
     assert!(!old.live());
     assert!(!app.pending_pick());
     let new = review.files.request(true, &status(), &[], &[1.0; 3]).unwrap();
@@ -107,7 +107,22 @@ fn refusal_preserves_an_unrelated_picker_and_allows_another_attempt() {
     assert!(!token.live());
     assert!(!review.pending());
     assert!(review.files.message().is_some());
-    review.retire(&mut app, &ctx);
+    review.retire(&mut app);
     assert!(app.pending_pick());
     assert!(review.files.request(false, &status(), &[], &[0.0; 3]).is_ok());
+}
+
+#[test]
+fn dropping_the_preset_review_releases_its_native_request() {
+    let (ctx, mut app, files) = desktop();
+    let mut review = Review::default();
+    review.request = Some(review.files.request(true, &status(), &[], &[0.0; 3]).unwrap());
+    review.pump(&mut app, &ctx);
+    app.poll_native_dialog(&ctx);
+    assert_eq!(files.open(), 1);
+    drop(review);
+    app.poll_native_dialog(&ctx);
+    assert_eq!(files.open(), 0);
+    assert!(!app.pending_pick());
+    assert!(files.written().is_empty());
 }

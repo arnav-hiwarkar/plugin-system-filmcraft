@@ -5,13 +5,13 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::loop_plugin::{Consent, Package, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 
 const KEY: &str = "plugin.generateLoop";
 
 enum Step {
     Choose,
-    Picking(Receiver<Picked>),
+    Picking(crate::native_dialogs::PluginPick),
     Review(Box<Consent>),
     Rendering(PreviewTask<Preview>),
     Ready(Box<Preview>, egui::TextureHandle),
@@ -160,12 +160,7 @@ impl LoopDialog {
                 Action::Choose => {
                     app.session.clear_plugin_review();
                     let request = PickRequest::open(KEY).title(tl!("Choose loop package")).filter(tl!("Plug-in"), &["craftplugin"]);
-                    let (tx, rx) = channel();
-                    app.pick(request, move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
-                    self.step = Step::Picking(rx);
+                    self.step = Step::Picking(app.pick_plugin(ctx, request)?);
                 }
                 Action::Allow => {
                     if let Step::Review(consent) = previous {
@@ -299,4 +294,70 @@ pub(super) fn dismiss(ctx: &egui::Context) {
         host.cancel_by_id(ctx, dialog_id(KEY));
         let _ = host.take::<LoopDialog>();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framework::{HostServices, install_headless_with};
+    use crate::panels::{dialogs, plugin_library};
+    use craft::host::ScriptedFiles;
+    use craft::window::system::NoWindows;
+    use filmcraft_engine::Session;
+    use std::sync::Arc;
+
+    fn choosing() -> (egui::Context, FilmcraftApp, Arc<ScriptedFiles>) {
+        let ctx = egui::Context::default();
+        let files = Arc::new(ScriptedFiles::held());
+        let services = HostServices { files: files.clone(), ..HostServices::headless() };
+        install_headless_with(&ctx, Arc::new(NoWindows), services);
+        let mut session = Session::default();
+        session.execute("file.newSequence", json!({"width":320,"height":180,"fps":25,"video":1})).unwrap();
+        let mut app = FilmcraftApp::new(session, &ctx);
+        open(&mut app, &ctx).unwrap();
+        dialogs::host(&ctx).with(|h| h.get_mut::<LoopDialog>().unwrap().action = Some(Action::Choose));
+        pump(&mut app, &ctx);
+        assert!(app.dialog_holds_input());
+        (ctx, app, files)
+    }
+
+    #[test]
+    fn cancelling_before_submission_leaves_the_next_project_picker_alone() {
+        let (ctx, mut app, files) = choosing();
+        dialogs::host(&ctx).with(|h| h.cancel_by_id(&ctx, dialog_id(KEY)));
+        assert!(!app.dialog_holds_input());
+        app.pick(PickRequest::save("project"), |app, _| app.status("answered")).unwrap();
+        pump(&mut app, &ctx);
+        plugin_library::sync_document(&mut app);
+        app.poll_native_dialog(&ctx);
+        assert_eq!(files.requests().len(), 1);
+        assert_eq!(files.requests()[0].purpose, "project");
+        assert!(files.answer(Picked::Cancelled).is_some());
+        app.poll_native_dialog(&ctx);
+        assert_eq!(app.ui.status, "answered");
+    }
+
+    #[test]
+    fn stale_loop_target_releases_the_open_picker() {
+        let (ctx, mut app, files) = choosing();
+        app.poll_native_dialog(&ctx);
+        assert_eq!(files.open(), 1);
+        app.session.execute("file.newSequence", json!({"width":640,"height":360,"fps":25,"video":1})).unwrap();
+        pump(&mut app, &ctx);
+        plugin_library::sync_document(&mut app);
+        assert!(!app.dialog_holds_input());
+        assert_eq!(files.open(), 0);
+    }
+
+    #[test]
+    fn cancelled_review_does_not_report_an_undelivered_picker_failure() {
+        let (ctx, mut app, files) = choosing();
+        app.poll_native_dialog(&ctx);
+        assert!(files.answer(Picked::Failed("late failure".into())).is_some());
+        dialogs::host(&ctx).with(|h| h.cancel_by_id(&ctx, dialog_id(KEY)));
+        app.status("current");
+        app.poll_native_dialog(&ctx);
+        assert_eq!(app.ui.status, "current");
+        assert!(!app.pending_pick());
+    }
 }

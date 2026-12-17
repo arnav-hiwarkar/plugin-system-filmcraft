@@ -2,10 +2,7 @@ mod presets;
 mod strip;
 
 use std::collections::BTreeMap;
-use std::sync::{
-    Arc,
-    mpsc::{Receiver, TryRecvError, channel},
-};
+use std::sync::{Arc, mpsc::TryRecvError};
 
 use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
@@ -30,7 +27,7 @@ enum Action {
 
 struct GradeDialog {
     target: Target,
-    pick: Option<Receiver<Picked>>,
+    pick: Option<crate::native_dialogs::PluginPick>,
     browser: Option<super::plugin_library::Ticket>,
     consent: Option<Consent>,
     enabled: Option<Enabled>,
@@ -438,14 +435,8 @@ impl GradeDialog {
                 self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Clip));
             }
             Action::File => {
-                let (tx, rx) = channel();
                 let request = PickRequest::open("plugin.grade").title(tl!("Import Color Package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
-                let wake = ctx.clone();
-                app.pick(request, move |_, picked| {
-                    let _ = tx.send(picked);
-                    wake.request_repaint();
-                })?;
-                self.pick = Some(rx);
+                self.pick = Some(app.pick_plugin(ctx, request)?);
             }
             Action::Pulse => {
                 self.consent = Some(self.target.import_pulse(&mut app.session)?);
@@ -681,7 +672,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
         dialog.allow_preset_files = !app.synthetic_pass && !app.control_input_only;
         if let Err(error) = dialog.update(app, ctx) {
             app.session.clear_plugin_review();
-            dialog.presets.retire(app, ctx);
+            dialog.presets.retire(app);
             dialog.browser = None;
             dialog.pulse_access = PulseAccess::default();
             dialog.enabled = None;

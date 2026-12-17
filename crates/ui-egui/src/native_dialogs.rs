@@ -20,6 +20,8 @@
 //! While a pick is open the app is modal ([`FilmcraftApp::dialog_holds_input`], #2018): the window system's input is
 //! dropped, so nothing outside the dialog starts or changes work; Quit still quits.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
 use craft::host::{FileHandle, PickId, PickRequest, Picked};
@@ -44,13 +46,51 @@ enum Submission {
 pub(crate) struct PendingDialog {
     #[cfg(not(target_arch = "wasm32"))]
     plugin: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    owner: Option<(Weak<()>, egui::Context)>,
     request: Option<Submission>,
     id: Option<PickId>,
     then: Continuation,
     handles: Option<HandlesContinuation>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PluginPick {
+    receiver: mpsc::Receiver<Picked>,
+    owner: Arc<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PluginPick {
+    pub(crate) fn try_recv(&self) -> Result<Picked, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
 impl FilmcraftApp {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_plugin(&mut self, ctx: &egui::Context, request: PickRequest) -> Result<PluginPick, String> {
+        let (tx, receiver) = mpsc::channel();
+        self.pick(request, move |_, answer| {
+            let _ = tx.send(answer);
+        })?;
+        let pick = PluginPick { receiver, owner: Arc::new(()) };
+        if let Some(pending) = &mut self.native_dialog {
+            pending.owner = Some((Arc::downgrade(&pick.owner), ctx.clone()));
+        }
+        Ok(pick)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forget_abandoned_pick(&mut self) {
+        if let Some((owner, ctx)) = self.native_dialog.as_ref().and_then(|p| p.owner.as_ref())
+            && owner.strong_count() == 0
+        {
+            let ctx = ctx.clone();
+            self.forget_plugin_pick(&ctx);
+        }
+    }
+
     /// Asks for `request` and calls `then` with the answer on a later frame. Answers
     /// `{"dialog": "open"}` while the pick is pending; a second pick is refused.
     pub fn pick(&mut self, request: PickRequest, then: impl FnOnce(&mut FilmcraftApp, Picked) + Send + 'static) -> Result<Value, String> {
@@ -80,6 +120,8 @@ impl FilmcraftApp {
 
     /// Records `submission` in the one pending slot; a second one is refused.
     fn queue(&mut self, submission: Submission, then: Continuation) -> Result<Value, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.forget_abandoned_pick();
         if self.pending_pick() {
             return Err(tl!("A file dialog is already open").into());
         }
@@ -88,6 +130,8 @@ impl FilmcraftApp {
         self.native_dialog = Some(PendingDialog {
             #[cfg(not(target_arch = "wasm32"))]
             plugin,
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: None,
             request: Some(submission),
             id: None,
             then,
@@ -107,7 +151,7 @@ impl FilmcraftApp {
     /// Keep project saves and independent export destinations in the slot.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn forget_plugin_pick(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = self.native_dialog.take_if(|pending| pending.plugin)
+        if let Some(pending) = self.native_dialog.take_if(|pending| pending.plugin || pending.owner.is_some())
             && let Some(id) = pending.id
             && let Some(host) = craft::host::Host::try_of_ctx(ctx)
         {
@@ -117,6 +161,10 @@ impl FilmcraftApp {
 
     /// Whether a pick is waiting for its answer.
     pub fn pending_pick(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((owner, _)) = self.native_dialog.as_ref().and_then(|p| p.owner.as_ref()) {
+            return owner.strong_count() != 0;
+        }
         self.native_dialog.is_some()
     }
 
@@ -148,6 +196,8 @@ impl FilmcraftApp {
     /// Submits a queued request to the host's `Files` and runs the continuation once the answer is
     /// there (called first thing every frame). While the pick is open the frame loop polls at a low rate.
     pub(crate) fn poll_native_dialog(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.forget_abandoned_pick();
         let Some(pending) = self.native_dialog.as_mut() else { return };
         let Some(host) = craft::host::Host::try_of_ctx(ctx) else {
             return self.finish_pick(ctx, Picked::Unavailable(tl!("No file service is available").into()));

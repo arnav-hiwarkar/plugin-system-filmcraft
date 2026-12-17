@@ -8,11 +8,7 @@ use craft::ui::{
 };
 use filmcraft_engine::picture_plugin::{Offer, PreviewTask, Review, Target};
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    sync::mpsc::{Receiver, TryRecvError, channel},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::mpsc::TryRecvError, time::Duration};
 
 const KEY: &str = "plugin.picture";
 enum Action {
@@ -25,7 +21,7 @@ enum Action {
 #[derive(Default)]
 struct Choices {
     browser: Option<super::plugin_library::Ticket>,
-    picker: Option<(bool, Receiver<Picked>)>,
+    picker: Option<(bool, crate::native_dialogs::PluginPick)>,
     description: String,
     offer: Option<Offer>,
     path: Option<PathBuf>,
@@ -176,12 +172,7 @@ impl Dialog {
                     app.session.clear_plugin_review();
                     PickRequest::open(KEY).title(tl!("Choose QOI package")).filter(tl!("Craft plug-in"), &["craftplugin"])
                 };
-                let (tx, rx) = channel();
-                app.pick(request, move |_, picked| {
-                    let _ = tx.send(picked);
-                    wake.request_repaint()
-                })?;
-                c.picker = Some((dest, rx));
+                c.picker = Some((dest, app.pick_plugin(ctx, request)?));
             }
             Action::Preview => {
                 if let (Some(offer), Some(path)) = (c.offer.take(), c.path.take()) {

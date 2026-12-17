@@ -3,7 +3,7 @@
 use crate::FilmcraftApp;
 use craft::host::{PickRequest, Picked};
 use filmcraft_engine::grade_plugin::{Enabled, PresetFiles, PresetPicker, preset_files};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +12,7 @@ mod tests;
 pub(super) struct Review {
     files: PresetFiles,
     request: Option<PresetPicker>,
-    pending: Option<(PresetPicker, Receiver<Picked>)>,
+    pending: Option<(PresetPicker, crate::native_dialogs::PluginPick)>,
 }
 
 impl Review {
@@ -29,15 +29,9 @@ impl Review {
         self.files.pending() || self.request.is_some() || self.pending.is_some()
     }
 
-    pub(super) fn retire(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) {
-        // An answered picker has already vacated the shared slot. Another
-        // command may have taken it before this dialog's next pump.
-        if let Some((_, rx)) = &self.pending
-            && matches!(rx.try_recv(), Err(TryRecvError::Empty))
-        {
-            app.forget_plugin_pick(ctx);
-        }
+    pub(super) fn retire(&mut self, app: &mut FilmcraftApp) {
         *self = Self::default();
+        app.forget_abandoned_pick();
     }
 
     pub(super) fn pump(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) {
@@ -52,7 +46,10 @@ impl Review {
                     self.request = None;
                     return;
                 }
-                Err(TryRecvError::Empty) => app.forget_plugin_pick(ctx),
+                Err(TryRecvError::Empty) => {
+                    drop(rx);
+                    app.forget_abandoned_pick();
+                }
                 Err(TryRecvError::Disconnected) => self.answer(picker, Picked::Cancelled),
                 Ok(answer) => self.answer(picker, answer),
             }
@@ -69,13 +66,8 @@ impl Review {
             PickRequest::open("plugin.grade.preset").title(tl!("Choose grade preset"))
         }
         .filter(tl!("Grade preset"), &["json"]);
-        let (tx, rx) = channel();
-        let wake = ctx.clone();
-        match app.pick(request, move |_, picked| {
-            let _ = tx.send(picked);
-            wake.request_repaint();
-        }) {
-            Ok(_) => self.pending = Some((picker, rx)),
+        match app.pick_plugin(ctx, request) {
+            Ok(rx) => self.pending = Some((picker, rx)),
             Err(error) => self.answer(picker, Picked::Failed(error)),
         }
         ctx.request_repaint();

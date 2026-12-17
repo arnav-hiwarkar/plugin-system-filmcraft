@@ -2,7 +2,7 @@ mod ducking;
 mod regions;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 
 use craft::host::{PickRequest, Picked};
@@ -48,7 +48,7 @@ struct Owner {
     ctx: egui::Context,
     target: Target,
     stage: Arc<Mutex<Stage>>,
-    pick: Option<Receiver<Picked>>,
+    pick: Option<crate::native_dialogs::PluginPick>,
     browser: Option<Ticket>,
     task: Option<PreviewTask<Preview>>,
     retune: Option<PreviewTask<Retuned>>,
@@ -597,12 +597,9 @@ impl FormOwner for Owner {
                 self.imported(app, form, result);
             }
             "import" => {
-                let (send, receive) = mpsc::channel();
                 let pick = PickRequest::open("dialogue").title(tl!("Import Dialogue Package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
-                match app.pick(pick, move |_, picked| {
-                    let _ = send.send(picked);
-                }) {
-                    Ok(_) => {
+                match app.pick_plugin(&self.ctx, pick) {
+                    Ok(receive) => {
                         self.pick = Some(receive);
                         self.ctx.request_repaint();
                     }

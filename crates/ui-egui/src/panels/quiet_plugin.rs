@@ -5,7 +5,7 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::quiet_plugin::{Audition, Consent, Package, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -13,7 +13,7 @@ use std::sync::{
 
 enum Step {
     Choose,
-    Picking(Receiver<Picked>),
+    Picking(crate::native_dialogs::PluginPick),
     Review(Box<Consent>),
     Rendering(PreviewTask<Preview>),
     Ready(Box<Preview>),
@@ -197,13 +197,7 @@ impl QuietDialog {
                 Action::Choose => {
                     app.session.clear_plugin_review();
                     let request = PickRequest::open("plugin.quiet").title(tl!("Choose pause package")).filter(tl!("Plug-in"), &["craftplugin"]);
-                    let (tx, rx) = channel();
-                    let wake = ctx.clone();
-                    app.pick(request, move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
-                    self.step = Step::Picking(rx);
+                    self.step = Step::Picking(app.pick_plugin(ctx, request)?);
                 }
                 Action::Allow => {
                     if let Step::Review(consent) = previous {

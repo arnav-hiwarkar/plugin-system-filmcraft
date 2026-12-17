@@ -5,11 +5,11 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::cue_plugin::{BeatEdit, BeatReview, Consent, Package, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::TryRecvError;
 
 enum Step {
     Choose,
-    Picking(Receiver<Picked>, Option<Box<Consent>>),
+    Picking(crate::native_dialogs::PluginPick, Option<Box<Consent>>),
     Review(Box<Consent>),
     Rendering(PreviewTask<Preview>),
     Ready(Box<Preview>),
@@ -264,13 +264,7 @@ impl CueDialog {
                         app.session.clear_plugin_review();
                         (PickRequest::open("plugin.cues").title(tl!("Choose cue package")).filter(tl!("Plug-in"), &["craftplugin"]), None)
                     };
-                    let (tx, rx) = channel();
-                    let wake = ctx.clone();
-                    app.pick(request, move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
-                    self.step = Step::Picking(rx, consent);
+                    self.step = Step::Picking(app.pick_plugin(ctx, request)?, consent);
                 }
                 Action::Allow => {
                     if let Step::Review(consent) = previous {
