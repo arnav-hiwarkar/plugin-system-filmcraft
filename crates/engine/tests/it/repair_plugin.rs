@@ -350,7 +350,7 @@ fn flow_scrubs_inside_trim_then_survives_seek_undo_reopen_and_export() {
 #[test]
 fn flow_holds_current_across_detected_cut_and_refuses_extended_shot() {
     let dir = tempfile::tempdir().unwrap();
-    let mut s = fixture(dir.path(), Command::Flow(Flow { time: 1.0, ..Flow::default() }), |i, _, _| if i < 3 { 0 } else { 255 });
+    let mut s = fixture(dir.path(), Command::Flow(Flow { time: 1.0, ..Flow::default() }), |i, _, _| [0, 1, 0, 255, 254][i as usize]);
     let preview = review(&mut s, dir.path());
     assert_eq!(preview.samples()[0], preview.samples()[1]);
     preview.apply(&mut s).unwrap();

@@ -281,7 +281,7 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
     pcm[200..202].copy_from_slice(&[0.8, -0.4]);
     std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&pcm, 48000)).unwrap();
     let mut s = Session::default();
-    s.execute("file.newSequence", json!({"name":"Voice","audio":1,"video":1})).unwrap();
+    s.execute("file.newSequence", json!({"name":"Voice","audio":1,"video":1,"fps":25})).unwrap();
     let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
     let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":0.0})).unwrap()["clips"][0].as_u64().unwrap();
     s.execute("timeline.select", json!({"clips":[clip]})).unwrap();

@@ -239,7 +239,8 @@ fn review_comments_are_bound_to_the_file_range_and_single_undo() {
         consent.choose_notes(&input)?;
         review(s, consent)
     };
-    for invalid in [Sheet::new(1000, vec![note(10, 0, "Early")]), Sheet::new(rate, vec![note(rate - 1, 2, "Late")])] {
+    let end = s.active_sequence().unwrap().duration().0 as u64;
+    for invalid in [Sheet::new(1000, vec![note(10, 0, "Early")]), Sheet::new(rate, vec![note(end - 1, 2, "Late")])] {
         fs::write(&input, invalid.unwrap().write().unwrap()).unwrap();
         assert!(import(&mut s).is_err());
     }

@@ -33,11 +33,12 @@ fn change(s: &mut Session, f: impl FnOnce(&mut TrackItem)) {
     .unwrap();
 }
 
-fn enable(s: &mut Session) -> Enabled {
+fn enable(s: &mut Session) -> (tempfile::TempDir, Enabled) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guest.craftplugin");
     std::fs::write(&path, Card::guest().pack().unwrap()).unwrap();
-    Package::load(s, &path).unwrap().enable(s, &Target::capture(s).unwrap(), "text", "show_dot").unwrap()
+    let enabled = Package::load(s, &path).unwrap().enable(s, &Target::capture(s).unwrap(), "text", "show_dot").unwrap();
+    (dir, enabled)
 }
 
 fn values() -> Values {
@@ -60,7 +61,7 @@ fn fills_only_the_selected_copy_and_survives_without_the_package() {
     });
     let before = s.project.clone();
     let history = s.history.undo.len();
-    let mut e = enable(&mut s);
+    let (package_dir, mut e) = enable(&mut s);
     let v = values();
     let frame = e.preview(&s, &v).unwrap();
     assert!(frame.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
@@ -78,6 +79,7 @@ fn fills_only_the_selected_copy_and_survives_without_the_package() {
         }
     }
     e.apply(&mut s, &v).unwrap();
+    drop(package_dir);
     assert_eq!(s.history.undo.len(), history + 1);
     assert_eq!(s.project.to_json(), expected.to_json());
     s.undo().unwrap();
@@ -116,7 +118,7 @@ fn invalid_template_bindings_are_ineligible() {
 fn edits_after_preview_never_partially_commit() {
     for case in 0..5 {
         let mut s = scene();
-        let mut e = enable(&mut s);
+        let (_package, mut e) = enable(&mut s);
         let mut v = values();
         e.preview(&s, &v).unwrap();
         match case {
@@ -152,7 +154,7 @@ fn edits_after_preview_never_partially_commit() {
 fn cancellation_noop_and_incidental_transition_cleanup_leave_history_alone() {
     let mut s = scene();
     let history = s.history.undo.len();
-    let mut e = enable(&mut s);
+    let (_package, mut e) = enable(&mut s);
     assert!(e.preview(&s, &e.original().clone()).is_err());
     e.preview(&s, &values()).unwrap();
     drop(e);
@@ -170,7 +172,7 @@ fn cancellation_noop_and_incidental_transition_cleanup_leave_history_alone() {
         reverse: false,
     });
     let before = s.project.clone();
-    let mut e = enable(&mut s);
+    let (_package, mut e) = enable(&mut s);
     e.preview(&s, &values()).unwrap();
     assert!(e.apply(&mut s, &values()).unwrap_err().contains("orphan"));
     assert!(Arc::ptr_eq(&before, &s.project));
@@ -193,7 +195,7 @@ fn replacement_at_the_same_path_requires_new_review() {
 #[test]
 fn refuses_shared_masters_and_does_not_reuse_a_failed_preview() {
     let mut s = scene();
-    let mut e = enable(&mut s);
+    let (_package, mut e) = enable(&mut s);
     let before = s.project.clone();
     let v = values();
     e.preview(&s, &v).unwrap();
