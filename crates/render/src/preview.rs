@@ -90,9 +90,15 @@ pub struct Segment {
     pub cost_ms: f64,
     /// Visible clips (including both sides of transitions), for Render Selection.
     pub clips: Vec<ClipId>,
+    #[serde(skip)]
+    repair_sources: Vec<ItemId>,
 }
 
 impl Segment {
+    pub fn matches_sources(&self, project: &Project, sources: &dyn crate::SourceProvider) -> bool {
+        self.repair_sources.iter().all(|&id| sources.repair_source(id).is_some_and(|src| crate::repair::matches_reader(project, id, &src)))
+    }
+
     pub fn contains_frame(&self, f: i64) -> bool {
         f >= self.first_frame && f < self.first_frame + self.frames
     }
@@ -204,7 +210,17 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
         } else {
             Need::Realtime
         };
-        out.push(Segment { first_frame: fa, frames: fb - fa, start: t, end: rate.tick_of(fb), hash: h.hex(), need, cost_ms, clips });
+        out.push(Segment {
+            first_frame: fa,
+            frames: fb - fa,
+            start: t,
+            end: rate.tick_of(fb),
+            hash: h.hex(),
+            need,
+            cost_ms,
+            clips,
+            repair_sources: h.reviewed_sources,
+        });
     }
     out
 }
@@ -277,7 +293,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
             continue;
         }
         let t = Tick::from_units(a, sr);
-        let mut h = Fnv128 { state: global.state, spectrum_sources: Vec::new() };
+        let mut h = Fnv128 { state: global.state, reviewed_sources: Vec::new() };
         h.json(&(b - a));
         let mut heard = false;
         for (ti, tr) in seq.audio_tracks.iter().enumerate() {
@@ -307,7 +323,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
             }
         }
         if heard {
-            out.push(AudioSegment { first_sample: a, samples: b - a, hash: h.hex(), spectrum_sources: h.spectrum_sources });
+            out.push(AudioSegment { first_sample: a, samples: b - a, hash: h.hex(), spectrum_sources: h.reviewed_sources });
         }
     }
     out
@@ -331,11 +347,18 @@ fn hash_item(h: &mut Fnv128, project: &Project, it: &TrackItem, origin: Tick, ki
         c.name.clear();
     }
     h.json(&c);
+    if kind == TrackKind::Video && crate::repair::enabled(it).is_some() {
+        let record = project.item(it.item).and_then(|i| i.as_media()).and_then(|m| m.last_read.as_ref());
+        if !h.reviewed_sources.contains(&it.item) {
+            h.reviewed_sources.push(it.item);
+        }
+        h.json(&("repair-reader-1", it.item, record));
+    }
     // Spectrum approval depends on fields intentionally omitted from MediaContent.
     if kind == TrackKind::Audio && crate::audio_fx::spectrum::attached(it, false) {
         let media = project.item(it.item).and_then(|i| i.as_media());
-        if !h.spectrum_sources.contains(&it.item) {
-            h.spectrum_sources.push(it.item);
+        if !h.reviewed_sources.contains(&it.item) {
+            h.reviewed_sources.push(it.item);
         }
         // Exclude WAVs made before decoder verification.
         h.json(&("spectrum-reader-1", it.item, media.map(|m| (&m.last_read, m.proxy.is_some()))));
@@ -565,14 +588,14 @@ fn native(project: &Project, seq: &Sequence, it: &TrackItem) -> bool {
 struct Fnv128 {
     state: u128,
     // Collect dependencies in the same traversal that hashes nested clips.
-    spectrum_sources: Vec<ItemId>,
+    reviewed_sources: Vec<ItemId>,
 }
 
 impl Fnv128 {
     const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
     const PRIME: u128 = 0x0000000001000000000000000000013B;
     fn new() -> Self {
-        Self { state: Self::OFFSET, spectrum_sources: Vec::new() }
+        Self { state: Self::OFFSET, reviewed_sources: Vec::new() }
     }
     fn json<T: Serialize + ?Sized>(&mut self, v: &T) {
         let _ = serde_json::to_writer(&mut *self, v);

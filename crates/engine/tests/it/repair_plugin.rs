@@ -130,6 +130,9 @@ struct Recorded {
     missing: Option<Tick>,
 }
 impl MediaSource for Recorded {
+    fn video_origin(&self) -> Option<filmcraft_media::ReaderOrigin> {
+        self.source.video_origin()
+    }
     fn info(&self) -> &MediaInfo {
         self.source.info()
     }
@@ -482,5 +485,73 @@ fn applying_a_preview_checks_file_content_even_with_an_unchanged_stamp() {
         change_palette(dir.path());
         assert!(preview.apply(&mut s).is_err());
         assert!(Target::capture(&s).is_ok(), "no effect should have been inserted");
+    }
+}
+
+#[test]
+fn reopened_decoder_must_match_even_for_a_rendered_shot_with_an_unchanged_stamp() {
+    use filmcraft_export::{ExportError, ExportSettings, Format, GpuRendering, Progress, export};
+
+    for make in [moving as fn(&Path) -> Session, scene] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = make(dir.path());
+        review(&mut s, dir.path()).apply(&mut s).unwrap();
+        let file = dir.path().join("reviewed.fcproj");
+        s.execute("file.saveAs", json!({"path":file})).unwrap();
+        let mut fresh = Session::default();
+        fresh.execute("file.open", json!({"path":file})).unwrap();
+        let seq = fresh.state.active_sequence.unwrap();
+        let clip = &fresh.active_sequence().unwrap().video_tracks[0].items[0];
+        let (item, clip_id) = (clip.item, clip.id);
+        let proxy_path = dir.path().join("proxy.gif");
+        std::fs::copy(dir.path().join("flash.gif"), &proxy_path).unwrap();
+        let media = Arc::make_mut(&mut fresh.project).item_mut(item).unwrap().as_media_mut().unwrap();
+        media.attach_proxy(filmcraft_project::MediaRef::File { path: proxy_path.to_string_lossy().into_owned() }, media.last_read.clone());
+        fresh.media.set_use_proxies(true);
+        fresh.state.selection = vec![clip_id];
+        fresh.previews.set_dir(Some(dir.path().join("previews")));
+        fresh.execute("sequence.renderSelection", json!({"wait":true})).unwrap();
+        let project = fresh.project.clone();
+        let original = fresh.media.provider(project.clone(), fresh.services.clone());
+        let reader = original.repair_source(item).unwrap();
+        let old = reader.video_origin().unwrap();
+        let segments = fresh.previews.segments(&project, seq);
+        assert!(segments[0].matches_sources(&project, &original));
+        assert!(fresh.previews.frame_with_sources(&fresh.media, &project, seq, 1, 1.0, &original).is_some());
+        let proxy = original.source(item).unwrap();
+        assert!(proxy.video_origin().is_none());
+        let substitute = |_| Some(proxy.clone());
+        assert!(!segments[0].matches_sources(&project, &substitute));
+        assert!(checked_frame(&substitute, |p| render_sequence(&project, seq, Tick::ZERO, Default::default(), p)).is_err());
+        let mut changed = (*project).clone();
+        changed.item_mut(item).unwrap().as_media_mut().unwrap().last_read.as_mut().unwrap().stamp.as_mut().unwrap().modified ^= 1;
+        assert_ne!(segments[0].hash, filmcraft_render::preview::video_segments(&changed, seq)[0].hash);
+        assert!(!segments[0].matches_sources(&changed, &original));
+
+        change_palette(dir.path());
+        fresh.media.clear();
+        let job = fresh.media.full_res_provider(project.clone(), fresh.services.clone()).own_sources();
+        let opened = job.repair_source(item).unwrap();
+        let new = opened.video_origin().unwrap();
+        assert_eq!((old.size, old.modified), (new.size, new.modified));
+        assert_ne!(old.fingerprint, new.fingerprint);
+        assert_eq!(reader.video_origin(), Some(old));
+        assert!(!segments[0].matches_sources(&project, &job));
+        assert!(fresh.previews.frame_with_sources(&fresh.media, &project, seq, 1, 1.0, &original).is_none());
+        assert!(fresh.previews.frame(&fresh.media, &project, seq, 1, 1.0).is_none());
+        assert!(checked_shot(&fresh).unwrap_err().contains("opened movie"));
+        let time = fresh.sequence_rate().tick_of(1);
+        let playback = fresh.try_render_program_at(1.0, time).unwrap();
+        assert!(playback.over_black_rgba8().chunks_exact(4).all(|pixel| pixel[..3] == [0; 3]));
+        let settings = ExportSettings {
+            format: Format::PngSequence,
+            path: dir.path().join("refused.png").to_string_lossy().into_owned(),
+            include_audio: false,
+            gpu_rendering: GpuRendering::Off,
+            ..Default::default()
+        };
+        let result = export(&project, seq, &settings, &job, &Progress::default());
+        assert!(matches!(result, Err(ExportError::Render(message)) if message.contains("opened movie")));
+        assert!(!dir.path().join("refused000.png").exists());
     }
 }

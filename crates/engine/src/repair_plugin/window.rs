@@ -46,7 +46,11 @@ impl Lease {
         let expected = movie.last_read.as_ref().and_then(|r| r.identity).ok_or(STALE)?;
         let reader = provider.services.reader(&target.path).ok_or(STALE)?.map_err(|_| STALE)?;
         let stamp = FileStamp::new(reader.len(), reader.modified().ok_or(STALE)?);
-        if stamp != target.stamp || stop() || crate::relink::identity_of_reader(&*reader).map_err(|_| STALE)? != expected || stop() {
+        if stamp != target.stamp || stop() {
+            return Err(STALE.into());
+        }
+        let identity = crate::relink::identity_of_reader(&*reader).map_err(|_| STALE)?;
+        if identity != expected || stop() {
             return Err(STALE.into());
         }
         let name = target.path.rsplit(['/', '\\']).next().ok_or(STALE)?;
@@ -66,6 +70,7 @@ impl Lease {
             source = source.with_raw_settings(raw).ok_or(STALE)?;
         }
         let source = crate::dolby_vision::showable(source).map_err(|e| e.to_string())?;
+        let source = crate::media_pool::with_origin(source, identity, stamp);
         Ok(Window(target.item, Arc::new(Reader { source, reads, frames: Mutex::new(frames) })))
     }
 
@@ -106,6 +111,9 @@ fn retained_bytes(frame: &VideoFrame) -> usize {
 }
 
 impl MediaSource for Reader {
+    fn video_origin(&self) -> Option<filmcraft_media::ReaderOrigin> {
+        self.source.video_origin()
+    }
     fn info(&self) -> &MediaInfo {
         self.source.info()
     }

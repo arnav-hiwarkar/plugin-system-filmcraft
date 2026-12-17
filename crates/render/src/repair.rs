@@ -5,7 +5,7 @@ use craft_field::{
     frames::{self, Frame, Grid, Read, Restore, Slot},
 };
 use filmcraft_project::{
-    EffectInstance, MediaRef, Param, ParamValue, Project, Sequence, TimeInterpolation, TrackItem,
+    EffectInstance, ItemId, MediaRef, Param, ParamValue, Project, Sequence, TimeInterpolation, TrackItem,
     effect::{self, PACKAGE_FLOW},
 };
 use filmcraft_time::Tick;
@@ -43,13 +43,23 @@ impl Settings {
 #[derive(Clone, PartialEq)]
 pub struct Shot(String);
 
+fn reviewed_origin(project: &Project, id: ItemId) -> Result<filmcraft_media::ReaderOrigin, String> {
+    let record =
+        project.item(id).and_then(|item| item.as_media()).filter(|m| !m.offline && matches!(m.media, MediaRef::File { .. })).and_then(|m| m.last_read.as_ref());
+    let Some((id, stamp)) = record.and_then(|r| r.identity.zip(r.stamp)).filter(|(id, stamp)| id.size == stamp.size) else {
+        return Err("Refresh or relink the movie to verify its identity before Temporal Repair.".into());
+    };
+    Ok(filmcraft_media::ReaderOrigin { size: id.size, fingerprint: id.fingerprint, modified: stamp.modified })
+}
+
+pub(crate) fn matches_reader(project: &Project, id: ItemId, source: &filmcraft_media::SharedSource) -> bool {
+    !source.is_offline_slate() && reviewed_origin(project, id).is_ok_and(|origin| source.video_origin() == Some(origin))
+}
+
 impl Shot {
     pub fn capture(project: &Project, clip: &TrackItem) -> Result<Self, String> {
-        let record = project.item(clip.item).and_then(|item| item.as_media()).and_then(|m| m.last_read.as_ref());
-        let Some((identity, stamp)) = record.and_then(|r| r.identity.zip(r.stamp)) else {
-            return Err("Refresh or relink the movie to verify its identity before Temporal Repair.".into());
-        };
-        Ok(Self(format!("v2:{}:{}:{}:{}:{:016x}:{}", clip.item.0, clip.source_in.0, clip.duration.0, identity.size, identity.fingerprint, stamp.modified)))
+        let origin = reviewed_origin(project, clip.item)?;
+        Ok(Self(format!("v2:{}:{}:{}:{}:{:016x}:{}", clip.item.0, clip.source_in.0, clip.duration.0, origin.size, origin.fingerprint, origin.modified)))
     }
 }
 
@@ -183,6 +193,9 @@ pub fn frame(
         return Err("Repair cancelled.".into());
     }
     let source = sources.repair_source(clip.item).ok_or("Cannot open the repair movie.")?;
+    if !matches_reader(project, clip.item, &source) {
+        return Err("Cannot verify the opened movie against the reviewed shot. Relink the original or remove the effect and review again.".into());
+    }
     let rate = seq.settings.frame_rate;
     let (w, h) = crate::source_size(project, clip.item).ok_or("Missing repair dimensions.")?;
     let actual = source.info();

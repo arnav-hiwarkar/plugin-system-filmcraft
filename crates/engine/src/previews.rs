@@ -528,6 +528,18 @@ impl PreviewStore {
 
     /// The preview frame for sequence frame `frame`, if its segment has been rendered.
     pub fn frame(&self, pool: &MediaPool, project: &Arc<Project>, seq: ItemId, frame: i64, scale: f32) -> Option<Arc<VideoFrame>> {
+        self.frame_with_sources(pool, project, seq, frame, scale, &|id| pool.cached_original(project, id))
+    }
+
+    pub fn frame_with_sources(
+        &self,
+        pool: &MediaPool,
+        project: &Arc<Project>,
+        seq: ItemId,
+        frame: i64,
+        scale: f32,
+        sources: &dyn filmcraft_render::SourceProvider,
+    ) -> Option<Arc<VideoFrame>> {
         if self.files.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return None;
         }
@@ -539,6 +551,9 @@ impl PreviewStore {
             let p = video.get(&seg.hash)?.iter().find(|p| p.off <= rel && rel < p.off.saturating_add(p.len))?;
             (p.name.clone(), p.off)
         };
+        if !seg.matches_sources(project, sources) {
+            return None;
+        }
         let src = self.open(pool, &name)?;
         let rate = project.sequence(seq)?.settings.frame_rate;
         src.video_frame(FrameRequest { time: rate.tick_of(rel - off), scale }).ok()

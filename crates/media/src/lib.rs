@@ -263,13 +263,19 @@ impl FrameRequest {
 
 /// File evidence captured from the reader that supplied this decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AudioOrigin {
+pub struct ReaderOrigin {
     pub size: u64,
     pub fingerprint: u64,
     pub modified: i128,
 }
 
+pub use ReaderOrigin as AudioOrigin;
+
 pub trait MediaSource: Send + Sync {
+    /// Evidence from the decoder supplying the original picture, never a proxy.
+    fn video_origin(&self) -> Option<ReaderOrigin> {
+        None
+    }
     /// Never infer this from a path or the project's last read.
     fn audio_origin(&self) -> Option<AudioOrigin> {
         None

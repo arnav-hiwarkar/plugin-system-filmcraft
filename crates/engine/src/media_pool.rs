@@ -45,7 +45,7 @@ use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::generators::GeneratorSource;
 use filmcraft_media::raw::RawSettings;
 use filmcraft_media::sequence::ImageSequenceRate;
-use filmcraft_media::{AudioOrigin, FrameRequest, MediaError, MediaInfo, MediaSource, Opener, SharedReader, SharedSource};
+use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, Opener, ReaderOrigin, SharedReader, SharedSource};
 use filmcraft_project::{FileRecord, FileStamp, ItemId, MediaClip, MediaRef, Project};
 use filmcraft_render::offline::OfflineReason;
 
@@ -153,25 +153,36 @@ pub(crate) fn read_record(path: &str, services: &dyn Services, identify: Identif
 
 /// Keep the open reader's evidence with its decoder through pool eviction and
 /// private job opens. Nothing on the playback path reopens or hashes the file.
-struct RecordedAudio {
+struct RecordedSource {
     inner: SharedSource,
-    origin: AudioOrigin,
+    origin: ReaderOrigin,
 }
 
-fn recorded_audio(inner: SharedSource, record: &FileRecord) -> SharedSource {
-    if inner.info().has_audio()
+fn needs_origin(info: &MediaInfo) -> bool {
+    info.has_audio() || info.kind == filmcraft_media::MediaKind::Movie
+}
+
+fn recorded_source(inner: SharedSource, record: &FileRecord) -> SharedSource {
+    if needs_origin(inner.info())
         && let Some((identity, stamp)) = record.identity.zip(record.stamp)
         && identity.size == stamp.size
     {
-        let origin = AudioOrigin { size: identity.size, fingerprint: identity.fingerprint, modified: stamp.modified };
-        return Arc::new(RecordedAudio { inner, origin });
+        return with_origin(inner, identity, stamp);
     }
     inner
 }
 
-impl MediaSource for RecordedAudio {
-    fn audio_origin(&self) -> Option<AudioOrigin> {
-        Some(self.origin)
+pub(crate) fn with_origin(inner: SharedSource, identity: filmcraft_project::MediaIdentity, stamp: FileStamp) -> SharedSource {
+    let origin = ReaderOrigin { size: identity.size, fingerprint: identity.fingerprint, modified: stamp.modified };
+    Arc::new(RecordedSource { inner, origin })
+}
+
+impl MediaSource for RecordedSource {
+    fn video_origin(&self) -> Option<ReaderOrigin> {
+        self.inner.info().has_video().then_some(self.origin)
+    }
+    fn audio_origin(&self) -> Option<ReaderOrigin> {
+        self.inner.info().has_audio().then_some(self.origin)
     }
     fn info(&self) -> &MediaInfo {
         self.inner.info()
@@ -754,6 +765,13 @@ impl MediaPool {
         self.sources.read().unwrap_or_else(PoisonError::into_inner).cached.get(&item).map(|cached| cached.source.clone())
     }
 
+    pub(crate) fn cached_original(&self, project: &Project, item: ItemId) -> Option<SharedSource> {
+        let key = media_key(project.item(item)?.as_media()?);
+        let sources = self.sources.read().unwrap_or_else(PoisonError::into_inner);
+        let cached = sources.cached.get(&item)?;
+        (cached.key == key).then(|| cached.source.clone())
+    }
+
     /// Sources opened so far (originals and proxies; `perf.stats`).
     pub fn open_sources(&self) -> usize {
         self.sources.read().unwrap_or_else(PoisonError::into_inner).cached.len() + self.proxies.read().unwrap_or_else(PoisonError::into_inner).len()
@@ -805,18 +823,18 @@ impl MediaPool {
         let input = Input::open(path, services)?;
         let src = self.decode_input(path, input.clone())?;
         let record = input.record(identify)?;
-        Ok((recorded_audio(src, &record), record))
+        Ok((recorded_source(src, &record), record))
     }
 
     /// Open `input`, the file `path` as the host gives it.
     pub(crate) fn open_input(&self, path: &str, input: Input) -> Result<SharedSource, MediaError> {
         let src = self.decode_input(path, input.clone())?;
-        Self::bind_audio(src, input)
+        Self::bind_source(src, input)
     }
 
-    fn bind_audio(src: SharedSource, input: Input) -> Result<SharedSource, MediaError> {
-        if src.info().has_audio() && matches!(&input.bytes, Bytes::Reader(r) if r.modified().is_some()) {
-            return Ok(recorded_audio(src, &input.record(Identify::IfReadable)?));
+    fn bind_source(src: SharedSource, input: Input) -> Result<SharedSource, MediaError> {
+        if needs_origin(src.info()) && matches!(&input.bytes, Bytes::Reader(r) if r.modified().is_some()) {
+            return Ok(recorded_source(src, &input.record(Identify::IfReadable)?));
         }
         Ok(src)
     }
@@ -1106,7 +1124,7 @@ impl MediaPool {
             let whole = if private && m.info.kind == filmcraft_media::MediaKind::Still { PROBE_WHOLE_FILE_MAX } else { 0 };
             let src =
                 filmcraft_media::reader::open_reader_within(&file_name(&file), reader.clone(), &filmcraft_codecs::reader_openers(), &openers, whole).ok()?;
-            Self::bind_audio(src, Input { file, bytes: Bytes::Reader(reader) }).ok()?
+            Self::bind_source(src, Input { file, bytes: Bytes::Reader(reader) }).ok()?
         };
         let (source, state, _) = self.unsupported_as_slate(item, path, with_item_raw_settings(src, m, path));
         state.bound.store(seen, Ordering::Relaxed);
@@ -1471,7 +1489,10 @@ impl UnsupportedAsSlate {
 }
 
 impl MediaSource for UnsupportedAsSlate {
-    fn audio_origin(&self) -> Option<AudioOrigin> {
+    fn video_origin(&self) -> Option<ReaderOrigin> {
+        self.inner.video_origin()
+    }
+    fn audio_origin(&self) -> Option<ReaderOrigin> {
         self.inner.audio_origin()
     }
     fn info(&self) -> &MediaInfo {
@@ -1536,7 +1557,10 @@ struct DamagedAsSlate {
 }
 
 impl MediaSource for DamagedAsSlate {
-    fn audio_origin(&self) -> Option<AudioOrigin> {
+    fn video_origin(&self) -> Option<ReaderOrigin> {
+        self.inner.video_origin()
+    }
+    fn audio_origin(&self) -> Option<ReaderOrigin> {
         self.inner.audio_origin()
     }
     fn info(&self) -> &MediaInfo {

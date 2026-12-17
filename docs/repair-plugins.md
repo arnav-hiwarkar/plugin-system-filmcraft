@@ -98,8 +98,13 @@ rates, reverse, holds, multicam, nests, subclips and repair masks are unsupporte
 
 Moving the playhead, changing the selection or edit, or changing media
 invalidates review. Refresh or relink changed media and reopen the dialog.
-File checks use the resolved path, size and modification time. Replacement
-that preserves them can escape detection. Preview checks one window only.
+Each newly opened movie decoder carries the size, modification time and
+sampled fingerprint from its own reader. Playback, rendered preview reuse
+and export check that evidence against the reviewed shot. A replacement
+with the same size and timestamp fails the check if its sampled bytes
+differ. A decoder already open can keep showing the original. FilmCraft
+does not resample the file on every frame, so refresh after editing a file
+in place. Preview checks one window only.
 An unreadable frame or invalid effect may leave the layer blank in playback
 and fails checked export. Disable the effect or restore the original movie
 before retrying.
