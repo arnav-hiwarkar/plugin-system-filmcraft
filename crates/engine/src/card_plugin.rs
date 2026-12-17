@@ -1,7 +1,8 @@
 //! One desktop review for one existing template instance. Only the host sees the graphic.
+use crate::plugin_review::PackageSource;
 use crate::{EngineError, Session};
+use craft_plugin_review::card::CardGrant;
 pub use craft_plugin_review::card::{CardOffer, Values};
-use craft_plugin_review::{Review, card::CardGrant};
 use filmcraft_project::{
     ClipId, ItemId, ItemKind, ParamValue, Project, TrackId, TrackItem, TrackKind, graphic,
     gtemplate::{ControlKind, layer_uid},
@@ -10,7 +11,7 @@ use filmcraft_render::{Image, graphic_clip};
 use filmcraft_time::Tick;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Weak},
 };
 
@@ -192,7 +193,7 @@ struct Binding {
 }
 
 pub struct Package {
-    path: PathBuf,
+    source: PackageSource,
     offer: CardOffer,
 }
 
@@ -200,12 +201,12 @@ impl Package {
     pub fn load(s: &mut Session, path: &Path) -> Result<Self, String> {
         s.clear_plugin_review();
         s.plugin_review.import_file(path)?;
-        Ok(Self { path: path.to_owned(), offer: s.plugin_review.card_offer()? })
+        Ok(Self { source: PackageSource::File(path.to_owned()), offer: s.plugin_review.card_offer()? })
     }
 
     pub fn from_entry(s: &mut Session, entry: &crate::library::Entry) -> Result<Self, String> {
         s.import_library_entry(entry, crate::library::Route::Card)?;
-        Ok(Self { path: entry.path.clone(), offer: s.plugin_review.card_offer()? })
+        Ok(Self { source: PackageSource::Library(Box::new(entry.clone())), offer: s.plugin_review.card_offer()? })
     }
     pub fn offer(&self) -> &CardOffer {
         &self.offer
@@ -213,7 +214,7 @@ impl Package {
 
     pub fn enable(self, s: &Session, target: &Target, text: &str, badge: &str) -> Result<Enabled, String> {
         let binding = target.bind(s, text, badge)?;
-        if Review::default().import_file(&self.path)?.digest != self.offer.status.digest {
+        if self.source.current()?.digest != self.offer.status.digest {
             return Err("Package changed. Choose it again and review the new digest.".into());
         }
         let grant = s.plugin_review.enable_card(&self.offer, binding.clone())?;

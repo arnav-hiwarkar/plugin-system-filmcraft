@@ -2,6 +2,7 @@
 pub use crate::plugin_review::Package;
 use crate::{Session, cue_plugin::Target as SequenceTarget};
 mod instance;
+use crate::plugin_review::PackageSource as Source;
 use craft_field::frames::Grid;
 pub use craft_field::frames::Wipe;
 use craft_plugin_review::{
@@ -11,7 +12,7 @@ use craft_plugin_review::{
 use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef, Param, ParamValue, TrackId, TrackItem, Transition, TransitionId, effect::package_wipe_def};
 use filmcraft_render::{RenderOptions, package_wipe};
 use filmcraft_time::Tick;
-use instance::{Identity, Record, Source};
+use instance::{Identity, Record};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

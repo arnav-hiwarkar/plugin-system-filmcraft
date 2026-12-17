@@ -15,21 +15,12 @@ pub(super) struct Identity {
     pub digest: String,
 }
 
-pub(super) enum Source {
-    File(std::path::PathBuf),
-    Library(Box<crate::library::Entry>),
-}
-
 impl Identity {
     pub fn read(status: &crate::PluginReviewStatus) -> Self {
         Self { id: status.id.clone(), version: status.version.map(|v| v as u64), digest: status.digest.clone() }
     }
     pub fn check(&self, source: &Source) -> Result<(), String> {
-        let mut review = craft_plugin_review::Review::default();
-        let status = match source {
-            Source::File(path) => review.import_file(path)?,
-            Source::Library(entry) => entry.open(&mut review)?,
-        };
+        let status = source.current()?;
         if Self::read(&status) != *self {
             return Err("The package changed. Choose the original file and review again.".into());
         }

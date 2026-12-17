@@ -57,3 +57,20 @@ impl Session {
         self.plugin_review.tool_offer(crate::library::Host::FilmCraft).inspect_err(|_| self.clear_plugin_review())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum PackageSource {
+    File(std::path::PathBuf),
+    Library(Box<crate::library::Entry>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PackageSource {
+    pub(crate) fn current(&self) -> Result<PluginReviewStatus, String> {
+        let mut review = craft_plugin_review::Review::default();
+        match self {
+            Self::File(path) => review.import_file(path),
+            Self::Library(entry) => entry.open(&mut review),
+        }
+    }
+}

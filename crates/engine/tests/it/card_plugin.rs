@@ -244,3 +244,25 @@ fn library_replacement_revokes_the_private_card_even_when_open_fails() {
         assert_eq!(history, s.history.undo.len());
     }
 }
+
+#[test]
+fn selecting_a_card_in_a_suite_binds_the_exact_outer_revision() {
+    use craft_plugin_review::suite::Suite;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("titles.craftplugin");
+    let make = |name: &str| {
+        let mut another = Card::guest();
+        another.id = "org.example.second".into();
+        another.title = name.into();
+        Suite::build("org.example.titles", "Titles", [1, 0, 0], &[another.pack().unwrap(), Card::guest().pack().unwrap()]).unwrap()
+    };
+    std::fs::write(&path, make("First")).unwrap();
+    let entry = filmcraft_engine::library::Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let mut s = scene();
+    let target = Target::capture(&s).unwrap();
+    let open = |s: &mut Session| Package::from_entry(s, &entry).unwrap();
+    assert!(open(&mut s).enable(&s, &target, "text", "show_dot").is_ok());
+    let reviewed = open(&mut s);
+    std::fs::write(&path, make("Replacement")).unwrap();
+    assert!(reviewed.enable(&s, &target, "text", "show_dot").is_err());
+}
