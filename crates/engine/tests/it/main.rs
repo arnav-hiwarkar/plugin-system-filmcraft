@@ -12,3 +12,5 @@ mod plugin_review;
 mod quiet_plugin;
 mod subclip_transcript;
 mod transcribe_options;
+#[cfg(not(target_arch = "wasm32"))]
+mod wipe_plugin;

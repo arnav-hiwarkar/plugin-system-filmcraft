@@ -46,6 +46,8 @@ pub mod media_browser;
 pub mod media_pool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quiet_plugin;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wipe_plugin;
 
 use media_pool::OfflineChange;
 #[cfg(not(target_arch = "wasm32"))]

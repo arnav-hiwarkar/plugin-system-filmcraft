@@ -93,6 +93,8 @@ pub mod transition_controls;
 pub mod trim_monitor;
 pub mod tts;
 pub mod voiceover;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wipe_plugin;
 pub mod workspaces;
 
 use crate::FilmcraftApp;
