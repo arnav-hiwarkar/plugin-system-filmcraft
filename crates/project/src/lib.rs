@@ -190,7 +190,11 @@ impl Project {
     /// counts, so there is always one.
     pub fn max_id(&self) -> u64 {
         let mut max = 0;
-        let mut see = |id: u64| max = max.max(id);
+        self.visit_ids(|id| max = max.max(id));
+        max
+    }
+
+    pub fn visit_ids(&self, mut see: impl FnMut(u64)) {
         let mut bins = vec![&self.root];
         while let Some(bin) = bins.pop() {
             see(bin.id.0);
@@ -247,7 +251,6 @@ impl Project {
                 _ => {}
             }
         }
-        max
     }
 
     /// Add an item to a bin (root when None / not found).

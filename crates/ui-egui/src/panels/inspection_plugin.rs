@@ -1,4 +1,3 @@
-//! Private, desktop-only results. Navigation changes only the dialog cursor.
 use super::plugin_library::{self, Ticket};
 use crate::FilmcraftApp;
 use craft::host::{PickRequest, Picked};
@@ -7,7 +6,7 @@ use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::{
     Session,
-    inspection_plugin::{Command, Consent, Package, Results, Target},
+    inspection_plugin::{Cleanup, Command, Consent, Package, Results, Target},
     library::Route,
 };
 use serde_json::{Value, json};
@@ -19,6 +18,8 @@ enum Step {
     Choose,
     Picking(Receiver<Picked>),
     Review(Box<Consent>),
+    Cleanup(Box<Cleanup>, usize),
+    Removed,
     Done(Box<Results>, Page),
     Failed(String),
 }
@@ -27,6 +28,9 @@ enum Action {
     Browse,
     File,
     Inspect,
+    List,
+    ChooseMarker,
+    Remove,
     Go(usize),
 }
 
@@ -115,15 +119,15 @@ impl Dialog {
                 return;
             }
             Step::Choose => {
-                ui.label(tl!("Choose a plug-in to check this sequence’s video and audio tracks."));
+                ui.label(tl!("Choose a plug-in to inspect tracks or review one sequence comment for removal."));
             }
             Step::Review(consent) => {
                 let offer = consent.package();
                 let [a, b, c] = offer.status.version;
                 ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
                 ui.label(offer.status.digest.as_str());
-                ui.label(tl!("Inspect once reads track names, output and mute states, locks, track count and canvas dimensions. No clip or media access. No edits or saved report."));
                 if let Command::Inspect(rules) = &offer.tool.command {
+                    ui.label(tl!("Inspect once reads track names, output and mute states, locks, track count and canvas dimensions. No clip or media access. No edits or saved report."));
                     let mut checks = Vec::new();
                     if rules.duplicate_names {
                         checks.push(tl!("Duplicate names"));
@@ -151,8 +155,63 @@ impl Dialog {
                     if ui.button(tl!("Inspect once")).clicked() {
                         self.action = Some(Action::Inspect);
                     }
+                } else if let Command::RemoveMarker { prefix } = &offer.tool.command {
+                    ui.label(tl!("FilmCraft will read sequence markers and check project ID references locally. Removal requires a separate confirmation."));
+                    ui.label(tl!("Match names starting exactly with"));
+                    ui.monospace(format!("{prefix:?}"));
+                    if ui.button(tl!("List matching comments")).clicked() {
+                        self.action = Some(Action::List);
+                    }
                 }
                 ui.separator();
+            }
+            Step::Cleanup(cleanup, index) => {
+                let offer = cleanup.package();
+                let [a, b, c] = offer.status.version;
+                ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
+                ui.label(offer.status.digest.as_str());
+                let count = cleanup.choices().len();
+                let Some(marker) = cleanup.selected().or_else(|| cleanup.choices().get(*index)) else {
+                    ui.label(tl!("No matching unlinked point comments without a URL."));
+                    return;
+                };
+                let position = *index + 1;
+                ui.label(tlf!("Comment {position} of {count}", position, count));
+                let id = marker.id.0;
+                let ticks = marker.start.0;
+                let seconds = format!("{:.3}", ticks as f64 / filmcraft_time::TICKS_PER_SECOND as f64);
+                ui.strong(tlf!("Marker #{id} · {seconds} s · sequence tick {ticks}", id, seconds, ticks));
+                let color = marker.color_value();
+                ui.label(tlf!("Color · {color}", color));
+                ui.label(tl!("Name"));
+                ui.monospace(format!("{:?}", marker.name));
+                ui.label(tl!("Comment"));
+                ui.monospace(format!("{:?}", marker.comment));
+                ui.label(tl!("Author"));
+                ui.monospace(format!("{:?}", marker.author));
+                if cleanup.selected().is_some() {
+                    ui.strong(tl!("Remove this marker, including its comment, author and color? All other markers and clips stay in place. Undo restores it."));
+                    if ui.push_id(("confirm-removal", id), |ui| ui.button(tl!("Remove this comment"))).inner.clicked() {
+                        self.action = Some(Action::Remove);
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(*index > 0, egui::Button::new(tl!("Previous comment"))).clicked() {
+                            self.action = Some(Action::Go(index.saturating_sub(1)));
+                        }
+                        if ui.add_enabled(position < count, egui::Button::new(tl!("Next comment"))).clicked() {
+                            self.action = Some(Action::Go(position));
+                        }
+                    });
+                    if ui.button(tl!("Review removal of this comment")).clicked() {
+                        self.action = Some(Action::ChooseMarker);
+                    }
+                }
+                return;
+            }
+            Step::Removed => {
+                ui.label(tl!("One comment removed. Undo restores it."));
+                return;
             }
             Step::Done(_, page) => {
                 self.action = page.show(ui);
@@ -170,12 +229,13 @@ impl Dialog {
     }
 
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
-        if matches!(self.step, Step::Failed(_)) {
+        if matches!(self.step, Step::Failed(_) | Step::Removed) {
             return Ok(());
         }
         self.target.check(&app.session)?;
         match &self.step {
             Step::Review(c) => c.check(&app.session)?,
+            Step::Cleanup(cleanup, _) => cleanup.check(&app.session)?,
             Step::Done(results, _) => {
                 results.report(&app.session)?;
             }
@@ -183,6 +243,7 @@ impl Dialog {
             _ => {}
         }
         if app.synthetic_pass {
+            self.action = None;
             return Ok(());
         }
         if let Some(entry) = Ticket::take(&mut self.browser) {
@@ -228,7 +289,32 @@ impl Dialog {
                     self.step = Step::Done(Box::new(results), page);
                 }
             }
+            Action::List => {
+                if let Step::Review(consent) = std::mem::replace(&mut self.step, Step::Choose) {
+                    self.step = Step::Cleanup(Box::new(consent.cleanup(&app.session)?), 0);
+                }
+            }
+            Action::ChooseMarker => {
+                if let Step::Cleanup(cleanup, index) = &mut self.step {
+                    let id = cleanup.choices().get(*index).ok_or(tl!("Choose a matching comment."))?.id;
+                    cleanup.select(id)?;
+                }
+            }
+            Action::Remove => {
+                if let Step::Cleanup(cleanup, _) = std::mem::replace(&mut self.step, Step::Choose) {
+                    cleanup.confirm(&mut app.session)?;
+                    app.session.clear_plugin_review();
+                    self.label.clear();
+                    self.step = Step::Removed;
+                }
+            }
             Action::Go(index) => {
+                if let Step::Cleanup(cleanup, current) = &mut self.step
+                    && cleanup.selected().is_none()
+                    && index < cleanup.choices().len()
+                {
+                    *current = index;
+                }
                 if let Step::Done(results, page) = &mut self.step {
                     *page = Page::read(results, &app.session, index)?;
                 }
