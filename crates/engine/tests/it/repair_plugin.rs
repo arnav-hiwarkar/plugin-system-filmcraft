@@ -420,3 +420,51 @@ fn legacy_effects_open_without_granting_a_new_movie_approval() {
         assert!(checked_shot(&reopened).unwrap_err().contains("cannot be verified"));
     }
 }
+
+#[test]
+fn revised_windows_match_cold_previews_and_require_the_original_import() {
+    for flow in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = if flow { moving(dir.path()) } else { scene(dir.path()) };
+        let path = dir.path().join("repair.craftplugin");
+        let mut preview = review(&mut s, dir.path());
+        let original = preview.samples().to_vec();
+        for frame in [3, 2, 1, 2] {
+            let mut consent = preview.revise();
+            consent.scrub(frame);
+            preview = preview_at(&s, consent);
+            if frame == 2 {
+                assert_eq!(preview.samples(), original.as_slice());
+            }
+        }
+        let old = preview.revise();
+        let fresh = Target::capture(&s).unwrap().open(&mut s, Package::File(&path)).unwrap();
+        assert!(old.preview(&s, || {}).is_err());
+        let revised = preview_at(&s, fresh).revise();
+        s.clear_plugin_review();
+        assert!(revised.preview(&s, || {}).is_err());
+    }
+}
+
+#[test]
+fn complete_overlap_still_checks_the_reader_when_the_stamp_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = moving(dir.path());
+    let revised = review(&mut s, dir.path()).revise();
+    let path = dir.path().join("flash.gif");
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Change one palette byte without changing the file length or frame plan.
+    bytes[13] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (tx, rx) = mpsc::channel();
+    let job = revised
+        .preview(&s, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert!(matches!(job.poll(), Some(Err(reason)) if reason.contains("Reopen Temporal Repair")));
+}

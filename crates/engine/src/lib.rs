@@ -646,6 +646,8 @@ pub enum Event {
 
 pub struct Session {
     plugin_review: craft_plugin_review::Review,
+    #[cfg(not(target_arch = "wasm32"))]
+    repair_window: Option<repair_plugin::WindowStore>,
     plugin_selection: Arc<()>,
     plugin_frame_epoch: u64,
     pub project: Arc<Project>,
@@ -868,6 +870,8 @@ impl Session {
     pub fn new(services: Arc<dyn Services>) -> Self {
         Self {
             plugin_review: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            repair_window: None,
             plugin_selection: Arc::new(()),
             plugin_frame_epoch: 0,
             project: Arc::new(Project::new("Untitled")),

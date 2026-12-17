@@ -17,9 +17,10 @@ timeline clip as one shot.
 3. Compare **Before** and **After**. These show the source over black before
    Motion, Opacity or other tracks. The repair runs at full resolution.
    The dialog reduces the result to at most 512 pixels on the long edge.
-   Use **Review another frame** to discard that preview and grant a fresh
-   read. **Stop preview** cancels cooperatively. A decoder may take time to
-   stop. Cancel closes the review without editing.
+   Use **Review another frame** to discard the comparison and approve the
+   next window. FilmCraft can reuse listed frames from the last window.
+   **Stop preview** cancels cooperatively. A decoder may take time to stop.
+   Cancel closes the review without editing.
 4. **Apply** adds one native video effect to the entire clip. Audio and clip
    duration stay unchanged. Undo once to remove it. The project stores
    constant settings and renders without the package after reopening.
@@ -58,6 +59,20 @@ For example, a white flash between two black frames disappears at full
 strength with threshold 0.5 and tolerance 0.05. A black-to-white cut with
 different neighbors stays intact. Rapid motion or a deliberate flash can
 still look like a defect. Split around intentional flashes or undo the edit.
+
+## Scrubbing HalfStep and DustGuard
+
+Each preview checks the opened movie’s size, modification time and sampled
+fingerprint, even if every requested picture overlaps. HalfStep can reuse
+the next picture as the new current picture. DustGuard can reuse two
+pictures between adjacent interior windows. At a trimmed edge only the
+listed pictures remain eligible. No extra frames are prefetched.
+
+One review keeps at most three decoded CPU frames (128 MiB total) between
+requests. Device surfaces and frames that do not fit are decoded again.
+The decoder closes after each preview. Cancelling or replacing the review
+drops stored frames. An active worker releases its own inputs as it stops.
+Applying the edit, playback and export never consult this cache.
 
 ## Limits and recovery
 

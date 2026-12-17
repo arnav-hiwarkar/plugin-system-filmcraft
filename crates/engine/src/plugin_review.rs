@@ -21,6 +21,10 @@ impl Session {
     }
 
     pub fn compare_plugin_receipt(&mut self, line: &str) -> Result<PluginReviewStatus, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.repair_window = None;
+        }
         self.plugin_review.compare(line)
     }
 
@@ -29,6 +33,10 @@ impl Session {
     }
 
     pub fn clear_plugin_review(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.repair_window = None;
+        }
         self.plugin_review.clear();
     }
 }

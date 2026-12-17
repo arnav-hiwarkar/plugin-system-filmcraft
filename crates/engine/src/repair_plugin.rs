@@ -1,4 +1,5 @@
 //! One movie, one reviewed source window, one native clip edit.
+mod window;
 pub use crate::plugin_review::Package;
 use crate::{Session, cue_plugin::Target as SequenceTarget};
 use craft_field::frames::Restore;
@@ -9,7 +10,7 @@ use craft_plugin_review::{
 use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef};
 use filmcraft_render::repair::{self, Settings};
 use filmcraft_time::Tick;
-use std::sync::atomic::Ordering;
+pub(crate) use window::WindowStore;
 
 const STALE: &str = "The shot, playhead or media changed. Reopen Temporal Repair.";
 const SELECT: &str = "Select one enabled movie on a visible, unlocked track and park on it.";
@@ -111,7 +112,10 @@ impl Target {
                 );
             }
         };
-        let consent = Consent { target: self.clone(), settings, offer, frame: self.current };
+        let store = WindowStore::default();
+        let window = window::Lease::new(&store);
+        s.repair_window = Some(store);
+        let consent = Consent { target: self.clone(), settings, offer, frame: self.current, window, grant: None };
         consent.preflight(s).inspect_err(|_| s.clear_plugin_review())?;
         Ok(consent)
     }
@@ -121,6 +125,8 @@ pub struct Consent {
     target: Target,
     settings: Settings,
     offer: ToolOffer,
+    window: window::Lease,
+    grant: Option<ToolGrant<Target>>,
     frame: i64,
 }
 impl Consent {
@@ -160,25 +166,32 @@ impl Consent {
         repair::plan(&s.project, q, clip, time, self.settings)?;
         Ok(time)
     }
-    pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<Job, String> {
+    pub fn preview(mut self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<Job, String> {
         self.target.check(s)?;
         let time = self.preflight(s)?;
         let target = self.target.clone();
-        let grant = s.plugin_review.enable_tool(&self.offer, target.clone())?;
+        let grant = match self.grant.take() {
+            Some(grant) => grant,
+            None => s.plugin_review.enable_tool(&self.offer, target.clone())?,
+        };
         let ticket = grant.begin(&s.plugin_review, &target)?;
-        let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([target.item]);
+        let provider = s.media.full_res_provider(s.project.clone(), s.services.clone());
         PreviewTask::start_interruptible(
             move |interrupt| {
+                let decoder = grant.cancellation().for_request(interrupt.clone())?;
                 filmcraft_media::cancel::with_cancel(&interrupt, || {
-                    let stop = || interrupt.load(Ordering::Acquire) || ticket.is_cancelled();
+                    let stop = || decoder.is_cancelled() || ticket.is_cancelled();
                     let unchanged =
                         || provider.pool.last_change() == target.media && provider.services.file_stamp(&target.path).ok().flatten() == Some(target.stamp);
-                    if !unchanged() {
+                    if stop() || !unchanged() {
                         return Err(STALE.into());
                     }
                     let q = provider.project.sequence(target.sequence).ok_or(STALE)?;
                     let (_, clip) = q.find_item(target.clip).ok_or(STALE)?;
-                    let (before, after) = repair::frame(&provider.project, q, clip, time, self.settings, &provider, &stop)?;
+                    let plan = repair::plan(&provider.project, q, clip, time, self.settings)?;
+                    let reads = plan.reads().iter().map(|r| q.settings.frame_rate.tick_of(r.index)).collect();
+                    let source = self.window.open(&provider, &target, reads, &stop)?;
+                    let (before, after) = repair::frame(&provider.project, q, clip, time, self.settings, &source, &stop)?;
                     let mut samples = Vec::new();
                     for mut image in [before, after] {
                         while image.w.max(image.h) > 512 {
@@ -199,6 +212,7 @@ impl Consent {
                     if !unchanged() {
                         return Err(STALE.into());
                     }
+                    self.window.publish(source, &stop)?;
                     Ok(Preview { consent: self, grant, ticket, samples })
                 })
             },
@@ -217,7 +231,8 @@ impl Preview {
     pub fn frame(&self) -> i64 {
         self.consent.frame
     }
-    pub fn revise(self) -> Consent {
+    pub fn revise(mut self) -> Consent {
+        self.consent.grant = Some(self.grant);
         self.consent
     }
     pub fn samples(&self) -> &[([usize; 2], Vec<u8>)] {
