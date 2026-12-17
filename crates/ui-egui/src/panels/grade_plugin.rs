@@ -251,13 +251,14 @@ impl GradeDialog {
                     })
                     .inner
                 });
+                let status = &enabled.package().status;
                 dirty |= filmcraft_engine::grade_plugin::control_panel!(
                     ui,
-                    ("filmcraft.grade", enabled.package().status.id.as_str()),
+                    ("filmcraft.grade", status.id.as_str(), status.digest.as_str()),
                     enabled.controls(),
                     self.values.as_mut_slice()
                 );
-                dirty |= filmcraft_engine::grade_plugin::preference_panel!(ui, &enabled.package().status, enabled.controls(), self.values.as_mut_slice());
+                dirty |= filmcraft_engine::grade_plugin::preference_panel!(ui, status, enabled.controls(), self.values.as_mut_slice());
                 if self.allow_preset_files && !synthetic {
                     dirty |= self.presets.show(ui, enabled, &mut self.values);
                 }

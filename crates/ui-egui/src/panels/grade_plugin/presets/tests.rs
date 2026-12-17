@@ -32,7 +32,7 @@ fn native_save_and_load_answers_wait_for_separate_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("preset.json");
     let mut review = Review::default();
-    let mut draft = [0.25, 0.5, 0.75];
+    let mut draft = [0.25, 0.5, 0.75, 0.0, 1.0, 0.125];
     let saved = draft;
     review.request = Some(review.files.request(true, &status(), &[], &draft).unwrap());
     review.pump(&mut app, &ctx);
@@ -50,7 +50,7 @@ fn native_save_and_load_answers_wait_for_separate_confirmation() {
     assert!(path.is_file());
     assert!(!review.pending());
 
-    draft = [0.0; 3];
+    draft = [0.0; 6];
     review.request = Some(review.files.request(false, &status(), &[], &draft).unwrap());
     review.pump(&mut app, &ctx);
     app.poll_native_dialog(&ctx);
@@ -59,7 +59,7 @@ fn native_save_and_load_answers_wait_for_separate_confirmation() {
     app.poll_native_dialog(&ctx);
     review.pump(&mut app, &ctx);
     assert!(!review.files.confirm(&status(), &[], &mut draft).unwrap());
-    assert_eq!(draft, [0.0; 3]);
+    assert_eq!(draft, [0.0; 6]);
     assert!(review.pending());
     assert!(review.files.confirm(&status(), &[], &mut draft).unwrap());
     assert_eq!(draft, saved);
