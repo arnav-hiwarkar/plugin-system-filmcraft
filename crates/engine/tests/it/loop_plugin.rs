@@ -172,6 +172,51 @@ fn anamorphic_loop_keeps_its_aspect_across_pool_eviction_and_reopen() {
 }
 
 #[test]
+fn delayed_loop_sources_cannot_repopulate_the_pool_after_undo_or_close() {
+    use filmcraft_render::SourceProvider;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.craftplugin");
+    let (mut s, bin) = scene(&path);
+    let consent = Target::capture(&s, bin).unwrap().open(&mut s, Package::File(&path)).unwrap();
+    let preview = wait(|wake| consent.preview(&s, wake));
+    let frame = FrameRequest::full(s.sequence_rate().tick_of(0));
+    let expected = preview.sample().1.to_vec();
+    let id = preview.apply(&mut s, bin).unwrap();
+    let snapshot = s.project.clone();
+    let export = s.media.full_res_provider(snapshot.clone(), s.services.clone()).own_sources();
+    let playback = s.media.provider(snapshot.clone(), s.services.clone());
+    s.undo().unwrap();
+    assert!(s.media.cached(id).is_none());
+    let revision = s.media.source_revision();
+    let private = export.source(id).unwrap();
+    assert_eq!(private.video_frame(frame).unwrap().to_rgba8(), expected);
+    assert!(Arc::ptr_eq(&private, &export.source(id).unwrap()));
+    drop(private);
+    drop(export);
+    assert!(s.media.cached(id).is_none());
+    assert!(playback.source(id).is_some());
+    assert!(s.media.cached(id).is_none());
+    assert_eq!(s.media.source_revision(), revision);
+
+    s.redo().unwrap();
+    let live = s.source(id).unwrap();
+    assert!(Arc::ptr_eq(&live, &s.media.cached(id).unwrap()));
+    let queued = s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources();
+    s.execute("file.closeProject", json!({"force":true})).unwrap();
+    assert!(s.media.cached(id).is_none());
+    // A frame server can take the old project first and create its provider
+    // after the change. Its fresh generation cannot authorize an old item.
+    let late = s.media.provider(snapshot, s.services.clone());
+    assert!(late.source(id).is_some());
+    assert!(queued.source(id).is_some());
+    drop(queued);
+    drop(late);
+    assert!(s.media.cached(id).is_none());
+}
+
+#[test]
 fn scrub_uses_frozen_tiles_but_cannot_commit_after_a_suite_repack() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.craftplugin");

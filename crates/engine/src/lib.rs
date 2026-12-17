@@ -855,7 +855,7 @@ impl Session {
     /// Replacing a document invalidates all outstanding work and its backing revision.
     fn begin_document(&mut self) {
         self.retire_plugin_work();
-        self.media.drop_orphaned_loops(&self.project);
+        self.media.sync_loops(&self.project);
         self.project_instance = Arc::new(());
         self.document_epoch = self.document_epoch.wrapping_add(1);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1391,6 +1391,9 @@ impl Session {
             self.drop_orphan_transitions(&mut p);
         }
         let old = std::mem::replace(&mut self.project, Arc::new(p));
+        if old.items.len() != self.project.items.len() {
+            self.media.sync_loops(&self.project);
+        }
         self.note_transcript_changes(&old);
         // in `one_undo_step`, only the project from before its first edit is kept
         if self.history.one_step_from.is_none_or(|n| self.history.undo.len() <= n) {
@@ -1424,6 +1427,9 @@ impl Session {
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
         let before = std::mem::replace(&mut self.project, Arc::new(p));
+        if before.items.len() != self.project.items.len() {
+            self.media.sync_loops(&self.project);
+        }
         self.note_transcript_changes(&before);
         self.state = st;
         self.drop_stale_gap();
@@ -1655,9 +1661,8 @@ impl Session {
                 self.media.remove(*id);
             }
             relink::refresh(self);
-        } else {
-            self.media.drop_orphaned_loops(&self.project);
         }
+        self.media.sync_loops(&self.project);
         // A history change swaps the whole project, offline flags and all, without touching the
         // pool. The watcher stops looking at the file of media made offline, so that file may have
         // changed unseen while the flag said offline: for every media item whose flag the swap

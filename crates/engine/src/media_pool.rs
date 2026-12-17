@@ -271,6 +271,9 @@ pub(crate) fn set_seam(seam: &'static Seam, run: impl FnOnce() + 'static) {
 struct Sources {
     revision: u64,
     cached: HashMap<ItemId, CachedSource>,
+    /// Only the editor can admit generated items. Keep this across decoder
+    /// cache clears so a delayed snapshot cannot register its own old loop.
+    live_loops: HashMap<ItemId, String>,
     /// Per item, the generation it last changed at.
     changed: HashMap<ItemId, u64>,
     /// The generation the last [`MediaPool::clear`] took: that of every item not changed since.
@@ -386,6 +389,18 @@ pub fn media_key(m: &MediaClip) -> String {
         }
         MediaRef::Generator(g) => format!("generator:{g:?}"),
     }
+}
+
+fn generator_source(g: &filmcraft_media::Generator, m: &MediaClip, name: &str) -> SharedSource {
+    let v = m.info.video.as_ref();
+    let (w, h, r) = v.map(|v| (v.width, v.height, v.frame_rate)).unwrap_or((1920, 1080, Default::default()));
+    let mut source = GeneratorSource::new(g.clone(), w, h, r, m.info.duration).with_name(name);
+    if matches!(g, filmcraft_media::Generator::TileMotion(_))
+        && let Some(video) = v
+    {
+        source = source.with_pixel_aspect(video.par);
+    }
+    Arc::new(source)
 }
 
 /// The proxy file the pool reads a media clip's pictures from while proxies are `on`. None for
@@ -603,6 +618,11 @@ impl MediaPool {
         if sources.generation(item) != seen {
             return false;
         }
+        // A queued frame can start after Undo and read the new generation with
+        // an old project. Serve its loop without caching over the live item.
+        if entry.key.starts_with(LOOP_KEY) && sources.live_loops.get(&item) != Some(&entry.key) {
+            return true;
+        }
         // The transition's own record outlives a generation the late caller can still read fresh.
         if self
             .offline
@@ -672,22 +692,21 @@ impl MediaPool {
         (Arc::new(source), state, offline)
     }
 
-    /// Generated loops carry a prepared tile and a frame cache. Undo and document
-    /// replacement can remove their bin items outside the file-import commands.
-    /// Redo reconstructs them on demand. Existing renders keep their own handles.
-    pub(crate) fn drop_orphaned_loops(&self, project: &Project) {
-        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
-        let removed: Vec<_> = sources
-            .cached
+    /// Replace loop admission and evict removed sources in one critical section.
+    /// Preparing a tile stays lazy, including when Redo restores an item.
+    pub(crate) fn sync_loops(&self, project: &Project) {
+        let live: HashMap<_, _> = project
+            .items
             .iter()
-            .filter_map(|(&id, cached)| {
-                if !cached.key.starts_with(LOOP_KEY) {
-                    return None;
-                }
-                let media = project.item(id).and_then(|it| it.as_media()).map(|m| &m.media);
-                (!matches!(media, Some(MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))))).then_some(id)
+            .filter_map(|(&id, it)| {
+                let m = it.as_media()?;
+                matches!(&m.media, MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))).then(|| (id, media_key(m)))
             })
             .collect();
+        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
+        let removed: Vec<_> =
+            sources.cached.iter().filter_map(|(&id, cached)| (cached.key.starts_with(LOOP_KEY) && live.get(&id) != Some(&cached.key)).then_some(id)).collect();
+        sources.live_loops = live;
         for id in removed {
             sources.advance(id);
             self.store(&mut sources, id, None, OfflineChange::Clear);
@@ -1021,17 +1040,7 @@ impl MediaPool {
                 (sources.generation(item), reopened_file)
             };
             let (src, offline): (SharedSource, OfflineChange) = match &m.media {
-                MediaRef::Generator(g) => {
-                    let v = m.info.video.as_ref();
-                    let (w, h, r) = v.map(|v| (v.width, v.height, v.frame_rate)).unwrap_or((1920, 1080, Default::default()));
-                    let mut source = GeneratorSource::new(g.clone(), w, h, r, m.info.duration).with_name(&it.name);
-                    if matches!(g, filmcraft_media::Generator::TileMotion(_))
-                        && let Some(video) = v
-                    {
-                        source = source.with_pixel_aspect(video.par);
-                    }
-                    (Arc::new(source), OfflineChange::Keep)
-                }
+                MediaRef::Generator(g) => (generator_source(g, m, &it.name), OfflineChange::Keep),
                 MediaRef::File { path } if m.offline => {
                     let slate: SharedSource = Arc::new(SlateSource::new(m.info.clone(), &file_name(path), OfflineReason::MadeOffline));
                     let made_offline = OfflineStatus { reason: OfflineReason::MadeOffline, path: path.clone(), error: "made offline".to_string() };
@@ -1160,6 +1169,11 @@ impl MediaPool {
 
     fn own_source(&self, p: &Project, item: ItemId, services: &dyn Services, as_of: u64, private: bool) -> Option<OwnCopy> {
         let (item, m, _) = p.resolve_media(item)?;
+        // Long-running exports own their prepared tiles and frame caches.
+        // Restricted file-only review readers keep their original allowlist.
+        if !private && let MediaRef::Generator(g @ filmcraft_media::Generator::TileMotion(_)) = &m.media {
+            return Some(OwnCopy { source: generator_source(g, m, &p.item(item)?.name), state: Arc::default() });
+        }
         let MediaRef::File { path } = &m.media else { return None };
         if m.offline || self.offline_status(item).is_some() {
             return None;
@@ -1269,7 +1283,7 @@ struct OwnedSources {
 }
 
 impl PoolProvider {
-    /// This full-resolution provider, reading its own copy of each file ([`MediaPool::own_source`])
+    /// This full-resolution provider, reading its own copy of each file and generated loop ([`MediaPool::own_source`])
     /// instead of the source the monitors read: a background job then never makes them wait for
     /// its frames, or seek their decoder away from the playhead. The copies close with the provider.
     pub fn own_sources(mut self) -> Self {
@@ -1476,7 +1490,7 @@ impl Default for SourceState {
     }
 }
 
-/// A file opened for one background job ([`MediaPool::own_source`]).
+/// A file or generated loop opened for one background job ([`MediaPool::own_source`]).
 #[derive(Clone)]
 struct OwnCopy {
     source: SharedSource,

@@ -27,5 +27,7 @@ per source. Smaller frames below 65,536 pixels bypass that cache.
 
 Preview and playback use the sequence pixel aspect ratio captured at approval.
 Removing a loop with Undo or closing its project releases the media pool’s
-reference to its prepared tile and frames. Independent renders can keep their
-own handles. Redo rebuilds the source from the saved settings on first use.
+reference to its prepared tile and frames. Independent exports keep their
+own loop caches until the job ends. A queued frame from an earlier project
+can still render from its snapshot without putting a removed loop back into
+the live cache. Redo rebuilds the source from the saved settings on first use.
