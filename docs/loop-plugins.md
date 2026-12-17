@@ -25,10 +25,16 @@ Review keeps one frame at up to 384 pixels on its longest side. Playback
 reuses a prepared tile per open source and caches at most 36 MiB of frames
 per source. Smaller frames below 65,536 pixels bypass that cache.
 
+Playback and each independent export keep their four most recently used
+loop sources. A cache holds up to 160 MiB of pixel data, including up to
+4 MiB per prepared tile. This limit excludes active frames and sources
+still held by callers, temporary render buffers and bookkeeping. Concurrent
+exports each have their own limit. Returning to an evicted loop rebuilds
+it on demand, so switching among more than four can require extra work.
+
 Preview and playback use the sequence pixel aspect ratio captured at approval.
 Removing a loop with Undo or closing its project releases the media pool’s
-reference to its prepared tile and frames. Independent exports keep their
-own loop caches until the job ends. A queued frame from an earlier project
+reference to its prepared tile and frames. A queued frame from an earlier project
 can still render from its snapshot without putting a removed loop back into
 the live cache. Redo rebuilds the source from the saved settings on first use.
 Opening another project or quitting also releases the previous playback

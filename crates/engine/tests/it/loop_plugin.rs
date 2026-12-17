@@ -6,9 +6,27 @@ use filmcraft_engine::{
     loop_plugin::{Package, Preview, PreviewTask, Target},
 };
 use filmcraft_media::{FrameRequest, Generator};
-use filmcraft_project::{BinEntry, BinId, MediaRef};
+use filmcraft_project::{BinEntry, BinId, ItemId, Label, MediaRef};
 use serde_json::json;
 use std::{path::Path, sync::mpsc};
+
+fn motion() -> Motion {
+    Motion {
+        frames: 5,
+        period: [37, 23],
+        travel: [1, -2],
+        pattern: Pattern {
+            seed: 17,
+            cells: [4, 3],
+            detail: 0.6,
+            threshold: 0.45,
+            feather: 0.2,
+            relief: 0.25,
+            low_linear_srgba: [0.1, 0.2, 0.3, 1.0],
+            high_linear_srgba: [0.9, 0.6, 0.1, 1.0],
+        },
+    }
+}
 
 fn scene(path: &Path) -> (Session, BinId) {
     let tool = Tool {
@@ -16,21 +34,7 @@ fn scene(path: &Path) -> (Session, BinId) {
         id: "studio.example.loop-test".into(),
         version: [1, 0, 0],
         title: "Loop Test".into(),
-        command: Command::TileMotion(Motion {
-            frames: 5,
-            period: [37, 23],
-            travel: [1, -2],
-            pattern: Pattern {
-                seed: 17,
-                cells: [4, 3],
-                detail: 0.6,
-                threshold: 0.45,
-                feather: 0.2,
-                relief: 0.25,
-                low_linear_srgba: [0.1, 0.2, 0.3, 1.0],
-                high_linear_srgba: [0.9, 0.6, 0.1, 1.0],
-            },
-        }),
+        command: Command::TileMotion(motion()),
     };
     std::fs::write(path, tool.pack().unwrap()).unwrap();
     let mut s = Session::default();
@@ -296,6 +300,87 @@ fn shutdown_and_drop_retire_only_the_owning_sessions_loops() {
         assert!(export.source(id).is_some());
         assert!(pool.cached(id).is_none());
     }
+}
+
+fn populated_pool() -> (Session, ItemId, [ItemId; 5]) {
+    use filmcraft_engine::demo::add_generator;
+    use filmcraft_media::generators::GeneratorSource;
+
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"width":512,"height":256,"fps":25})).unwrap();
+    let pool = s.media.clone();
+    let rate = s.sequence_rate();
+    let make = |generator| GeneratorSource::new(generator, 512, 256, rate, rate.tick_of(5));
+    let ordinary = s.edit("Add black video", |p, _| Ok(add_generator(p, &pool, make(Generator::BlackVideo), "Black", Label::Iris, None))).unwrap();
+    let ids = s
+        .edit("Add five loops", |p, _| {
+            Ok(std::array::from_fn(|i| {
+                let mut recipe = motion();
+                recipe.pattern.seed += i as u32;
+                add_generator(p, &pool, make(Generator::TileMotion(Box::new(recipe))), "Loop", Label::Iris, None)
+            }))
+        })
+        .unwrap();
+    (s, ordinary, ids)
+}
+
+#[test]
+fn loop_eviction_keeps_recent_sources_and_never_evicts_other_media() {
+    use std::sync::Arc;
+
+    let (mut s, ordinary, [a, b, c, d, e]) = populated_pool();
+    let black = s.media.cached(ordinary).unwrap();
+    assert!(s.media.cached(a).is_none());
+    let key = s.media.picture_key(&s.project, c);
+    let victim = Arc::downgrade(&s.media.cached(c).unwrap());
+    let warm = s.source(b).unwrap();
+    let frame = FrameRequest::full(s.sequence_rate().tick_of(0));
+    let pixels = warm.video_frame(frame).unwrap();
+    s.source(a).unwrap();
+    assert!(victim.upgrade().is_none());
+    assert_eq!(s.media.picture_key(&s.project, c), key);
+    assert!(Arc::ptr_eq(&pixels, &s.source(b).unwrap().video_frame(frame).unwrap()));
+    assert!(Arc::ptr_eq(&black, &s.media.cached(ordinary).unwrap()));
+    // A replaced slot must leave the loop order, too.
+    s.media.insert(d, black.clone());
+    s.source(c).unwrap();
+    assert!(s.media.cached(e).is_some());
+    assert!(Arc::ptr_eq(&black, &s.media.cached(d).unwrap()));
+    s.media.remove(d);
+    s.undo().unwrap();
+    s.redo().unwrap();
+    for id in [a, b, c, d, e] {
+        assert!(s.media.cached(id).is_none(), "redo should not open loop sources");
+    }
+    assert!(Arc::ptr_eq(&black, &s.media.cached(ordinary).unwrap()));
+    assert_eq!(s.source(b).unwrap().video_frame(frame).unwrap().to_rgba8(), pixels.to_rgba8());
+}
+
+#[test]
+fn an_export_bounds_its_own_loop_copies_while_outstanding_frames_stay_readable() {
+    use filmcraft_render::SourceProvider;
+    use std::sync::Arc;
+
+    let (s, _, [a, b, c, d, e]) = populated_pool();
+    let job = s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources().recording();
+    let shared = s.media.cached(b).unwrap();
+    let frame = FrameRequest::full(s.sequence_rate().tick_of(1));
+    let first = Arc::downgrade(&job.source(a).unwrap());
+    let victim = job.source(b).unwrap();
+    let pixels = victim.video_frame(frame).unwrap();
+    let old = Arc::downgrade(&victim);
+    drop(victim);
+    for id in [c, d, a, e] {
+        job.source(id).unwrap();
+    }
+    assert!(first.upgrade().is_some());
+    assert!(old.upgrade().is_none());
+    assert!(s.media.cached(a).is_none());
+    assert!(Arc::ptr_eq(&shared, &s.media.cached(b).unwrap()));
+    assert_eq!(job.source(b).unwrap().video_frame(frame).unwrap().to_rgba8(), pixels.to_rgba8());
+    assert!(job.offline_used().is_empty());
+    drop(job);
+    assert!(first.upgrade().is_none());
 }
 
 #[test]

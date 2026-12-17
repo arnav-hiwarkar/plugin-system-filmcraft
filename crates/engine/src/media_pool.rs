@@ -258,6 +258,34 @@ pub(crate) fn set_seam(seam: &'static Seam, run: impl FnOnce() + 'static) {
     seam.with(|hook| *hook.borrow_mut() = Some(Box::new(run)));
 }
 
+// Each TileMotion source retains up to 36 MiB of frames and a 512² RGBA
+// float tile (4 MiB). Count only strong cache references, never active draws.
+const LOOP_CACHE_LIMIT: usize = 4;
+
+/// Oldest first. Both caches resolve subclips to the underlying media ID.
+#[derive(Default)]
+struct LoopOrder(Vec<ItemId>);
+
+impl LoopOrder {
+    fn forget(&mut self, item: ItemId) {
+        self.0.retain(|id| *id != item);
+    }
+
+    fn touch(&mut self, item: ItemId) {
+        if self.0.last() != Some(&item) && self.0.contains(&item) {
+            self.forget(item);
+            self.0.push(item);
+        }
+    }
+
+    fn insert(&mut self, item: ItemId) -> Option<ItemId> {
+        self.forget(item);
+        let evict = (self.0.len() == LOOP_CACHE_LIMIT).then(|| self.0.remove(0));
+        self.0.push(item);
+        evict
+    }
+}
+
 /// The cached sources, with a generation per item: every change of what the pool holds for an
 /// item from outside an open ([`MediaPool::replace`]) advances the item's, and a clear every
 /// item's. [`MediaPool::picture_key`] keys the item's pictures on it, so no key from before such a
@@ -271,6 +299,8 @@ pub(crate) fn set_seam(seam: &'static Seam, run: impl FnOnce() + 'static) {
 struct Sources {
     revision: u64,
     cached: HashMap<ItemId, CachedSource>,
+    /// Hits update only this small list while holding a sources read lock.
+    loops: Mutex<LoopOrder>,
     /// Only the editor can admit generated items. Keep this across decoder
     /// cache clears so a delayed snapshot cannot register its own old loop.
     live_loops: HashMap<ItemId, String>,
@@ -301,6 +331,7 @@ impl Sources {
     fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.cached.clear();
+        *self.loops.get_mut().unwrap_or_else(PoisonError::into_inner) = LoopOrder::default();
         self.changed.clear();
         self.cleared = self.take();
     }
@@ -703,6 +734,16 @@ impl MediaPool {
                 self.offline.write().unwrap_or_else(PoisonError::into_inner).insert(item, Some(status));
             }
         }
+        let loops = sources.loops.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if entry.as_ref().is_some_and(|e| e.key.starts_with(LOOP_KEY)) {
+            if let Some(evicted) = loops.insert(item) {
+                // Cache pressure changes neither media identity nor approval.
+                // Keep the loop eligible for lazy opening from its recipe.
+                sources.cached.remove(&evicted);
+            }
+        } else {
+            loops.forget(item);
+        }
         sources.revision = sources.revision.wrapping_add(1);
         match entry {
             Some(entry) => sources.cached.insert(item, entry),
@@ -1060,7 +1101,12 @@ impl MediaPool {
             let (seen, reopened_file) = {
                 let sources = self.sources.read().unwrap_or_else(PoisonError::into_inner);
                 let reopened_file = match sources.cached.get(&item) {
-                    Some(cached) if cached.key.is_empty() || cached.key == key => return Some(cached.source.clone()),
+                    Some(cached) if cached.key.is_empty() || cached.key == key => {
+                        if cached.key.starts_with(LOOP_KEY) {
+                            sources.loops.lock().unwrap_or_else(PoisonError::into_inner).touch(item);
+                        }
+                        return Some(cached.source.clone());
+                    }
                     Some(cached)
                         if cached.reopened_for.is_some()
                             && cached.reopened_for == m.interpret.raw
@@ -1312,8 +1358,14 @@ pub struct PoolProvider {
 
 #[derive(Default)]
 struct OwnedSources {
-    copies: Mutex<HashMap<ItemId, Option<OwnCopy>>>,
+    copies: Mutex<OwnedCopies>,
     allowed: Option<Vec<ItemId>>,
+}
+
+#[derive(Default)]
+struct OwnedCopies {
+    items: HashMap<ItemId, Option<OwnCopy>>,
+    loops: LoopOrder,
 }
 
 impl PoolProvider {
@@ -1346,17 +1398,26 @@ impl PoolProvider {
         MediaPool::made_offline_status(&self.project, id)
     }
 
-    fn own_copy(&self, media: ItemId) -> Option<OwnCopy> {
+    fn own_copy(&self, media: ItemId, generated_loop: bool) -> Option<OwnCopy> {
         // opened under the lock: the job's threads open each file once
         let sources = self.own.as_ref()?;
         let mut own = sources.copies.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(copy) = own.get(&media) {
-            return copy.clone();
+        if let Some(copy) = own.items.get(&media).cloned() {
+            if generated_loop {
+                own.loops.touch(media);
+            }
+            return copy;
         }
         let copy = self.pool.own_source(&self.project, media, &*self.services, self.as_of, sources.allowed.is_some());
         // the host is still fetching the file's bytes (the browser): try again next time
         if copy.is_some() || !filmcraft_media::pending::is_set() {
-            own.insert(media, copy.clone());
+            if generated_loop
+                && copy.is_some()
+                && let Some(evicted) = own.loops.insert(media)
+            {
+                own.items.remove(&evicted);
+            }
+            own.items.insert(media, copy.clone());
         }
         copy
     }
@@ -1369,7 +1430,7 @@ impl PoolProvider {
     pub fn offline_used(&self) -> Vec<OfflineMedia> {
         let Some(used) = &self.used else { return Vec::new() };
         let used = used.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let own = self.own.as_ref().map(|own| own.copies.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_default();
+        let own = self.own.as_ref().map(|own| own.copies.lock().unwrap_or_else(PoisonError::into_inner).items.clone()).unwrap_or_default();
         used.into_iter()
             .filter_map(|(id, seen)| {
                 let st = self.made_offline_in(id).or(seen).or_else(|| match own.get(&id) {
@@ -1408,8 +1469,11 @@ impl PoolProvider {
         if allowed.is_some_and(|items| !items.contains(&item)) {
             return None;
         }
-        let media = self.project.resolve_media(item).map(|(media, _, _)| media);
-        let own = media.and_then(|media| self.own_copy(media));
+        let resolved = self.project.resolve_media(item);
+        let generated_loop =
+            resolved.as_ref().is_some_and(|(_, clip, _)| matches!(&clip.media, MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))));
+        let media = resolved.map(|(media, _, _)| media);
+        let own = media.and_then(|media| self.own_copy(media, generated_loop));
         let shared = own.is_none();
         let src = match own {
             Some(copy) => Some(copy.source),
@@ -1417,7 +1481,9 @@ impl PoolProvider {
             None if full_res => self.pool.full_res_source(&self.project, item, &*self.services),
             None => self.pool.source_for(&self.project, item, &*self.services),
         };
-        if let (Some(used), Some(media)) = (&self.used, media) {
+        // Generated loops never read offline footage. After eviction the
+        // editor may have a different file under this snapshot's old ID.
+        if !generated_loop && let (Some(used), Some(media)) = (&self.used, media) {
             let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
             let seen = used.entry(media).or_default();
             if shared && seen.is_none() {
