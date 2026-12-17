@@ -52,7 +52,9 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
 
 impl QuietDialog {
     fn ready(&self) -> bool {
-        matches!(&self.step, Step::Ready(p) if p.shift().0 > 0 && p.captions_reviewed()) && self.action.is_none() && self.listening.is_none()
+        matches!(&self.step, Step::Ready(p) if p.shift().0 > 0 && p.captions_reviewed() && p.marker_check().is_ok())
+            && self.action.is_none()
+            && self.listening.is_none()
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -82,6 +84,9 @@ impl QuietDialog {
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
                 ui.label(consent.settings());
+                if let Some(prefix) = consent.marker_prefix() {
+                    ui.label(tlf!("Cut Notes · prefix “{prefix}”. Only checked joins get sequence comments. Existing markers move only if checked.", prefix));
+                }
                 ui.label(consent.source());
                 ui.label(tl!("Read original audio before effects and gain. Apply trims the linked pair and moves every listed later clip earlier by the same amount. Quiet speech may be cut."));
                 affected(ui, &self.target, None);
@@ -122,13 +127,14 @@ impl QuietDialog {
                         self.action = Some(Action::Silence);
                     }
                 }
+                markers(ui, preview);
                 captions(ui, &self.target, Some(preview));
                 let shift = preview.shift().0;
                 ui.strong(tlf!("Remove {shift} ticks in one undo step", shift));
                 affected(ui, &self.target, Some(shift));
             }
             Step::Choose => {
-                ui.label(tl!("Choose a Quiet edits package for the selected linked picture and audio clips."));
+                ui.label(tl!("Choose a Quiet edits or Cut Notes package for the selected linked picture and audio clips."));
             }
         }
         if ui.button(tl!("Choose pause package…")).clicked() {
@@ -267,7 +273,7 @@ impl StackDialog for QuietDialog {
             .alt_resets(false)
             .ok_label(tl!("Apply"))
             .ok_enabled(can_apply)
-            .ok_reason(tl!("Stop audition and review the cuts and affected caption tracks first."))
+            .ok_reason(tl!("Stop audition, resolve marker conflicts and review cuts and affected caption tracks."))
             .show(ui, |ui, _, value| {
                 self.body(ui);
                 *value = self.ready();
@@ -352,6 +358,31 @@ fn affected(ui: &mut egui::Ui, target: &Target, shift: Option<i64>) {
             }
         }
     });
+}
+
+fn markers(ui: &mut egui::Ui, preview: &mut Preview) {
+    let Some(rows) = preview.marker_rows() else {
+        return;
+    };
+    ui.strong(tl!("Sequence markers · optional"));
+    ui.label(tl!("Changing cuts clears marker choices. Moves preserve duration. Unchecked markers stay in place."));
+    egui::ScrollArea::vertical().id_salt("quiet-markers").max_height(128.).show(ui, |ui| {
+        for (edit, checked) in rows {
+            let name = &edit.name;
+            let (a, b, to) = (edit.start.0, edit.end.0, edit.to.0);
+            let label = if let Some(id) = edit.existing {
+                let id = id.0;
+                let duration = b.saturating_sub(a);
+                tlf!("Move #{id} “{name}” · {a} → {to} ticks · duration {duration} ticks", id, name, a, to, duration)
+            } else {
+                tlf!("Add “{name}” at tick {to} · remove [{a}, {b}) ticks", name, to, a, b)
+            };
+            ui.checkbox(checked, label);
+        }
+    });
+    if let Err(error) = preview.marker_check() {
+        ui.label(error);
+    }
 }
 
 fn captions(ui: &mut egui::Ui, target: &Target, mut preview: Option<&mut Preview>) {

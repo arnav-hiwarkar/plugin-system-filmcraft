@@ -14,6 +14,9 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+mod notes;
+pub use notes::MarkerEdit;
+
 const STALE: &str = "The linked clips, media or sequence changed. Reopen Shorten Pauses.";
 const PAIR: &str = "Select exactly one linked picture and audio pair with matching sequence bounds.";
 const COLLATERAL: &str = "This ripple would affect another track, caption, link or transition. Isolate the linked pair first.";
@@ -183,9 +186,9 @@ impl Target {
         s.clear_plugin_review();
         let target = self.current(s)?;
         let offer = s.open_tool(package)?;
-        if !matches!(&offer.tool.command, Command::Quiet(_)) {
+        if let Err(error) = settings(&offer.tool.command) {
             s.clear_plugin_review();
-            return Err("Choose a Quiet edits package.".into());
+            return Err(error);
         }
         Ok(Consent { target, offer })
     }
@@ -248,7 +251,23 @@ pub struct Consent {
     offer: ToolOffer,
 }
 
+fn settings(command: &Command) -> Result<(&craft_plugin_review::field::quiet::Quiet, Option<&str>), String> {
+    match command {
+        Command::Quiet(q) => Ok((q, None)),
+        Command::CutNotes { quiet, prefix } => {
+            if prefix.trim().is_empty() || prefix.chars().count() > 32 || prefix.chars().any(char::is_control) {
+                return Err("Choose a nonblank marker prefix of 1–32 characters without controls.".into());
+            }
+            Ok((quiet, Some(prefix)))
+        }
+        _ => Err("Choose a Quiet edits or Cut Notes package.".into()),
+    }
+}
+
 impl Consent {
+    pub fn marker_prefix(&self) -> Option<&str> {
+        settings(&self.offer.tool.command).ok()?.1
+    }
     pub fn package(&self) -> &ToolOffer {
         &self.offer
     }
@@ -257,7 +276,7 @@ impl Consent {
         format!("{} · {} · source ticks [{}, {})", t.audio.label(), t.files[1].0, t.audio.clip.source_in.0, (t.audio.clip.source_in + t.audio.clip.duration).0)
     }
     pub fn settings(&self) -> String {
-        let Command::Quiet(q) = &self.offer.tool.command else {
+        let Ok((q, _)) = settings(&self.offer.tool.command) else {
             return String::new();
         };
         format!(
@@ -267,9 +286,10 @@ impl Consent {
     }
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
         let target = self.target.current(s)?;
-        let Command::Quiet(settings) = self.offer.tool.command.clone() else {
-            return Err(STALE.into());
-        };
+        let (settings, prefix) = settings(&self.offer.tool.command)?;
+        let settings = settings.clone();
+        let sequence = s.active_sequence().ok_or(STALE)?;
+        let notes = prefix.map(|prefix| notes::Notes::new(prefix, &sequence.markers));
         settings.validate()?;
         let grant = s.plugin_review.enable_tool(&self.offer, self.target)?;
         let ticket = grant.begin(&s.plugin_review, &target)?;
@@ -327,7 +347,7 @@ impl Consent {
                     return Err("No qualifying pauses. Nothing changed.".into());
                 }
                 let included = vec![true; cuts.len()];
-                Ok(Preview { target, grant, ticket: Arc::new(ticket), cuts, included, decisions: Default::default(), rate, channels })
+                Ok(Preview { notes, target, grant, ticket: Arc::new(ticket), cuts, included, decisions: Default::default(), rate, channels })
             },
             wake,
         )
@@ -335,6 +355,7 @@ impl Consent {
 }
 
 pub struct Preview {
+    notes: Option<notes::Notes>,
     target: Target,
     grant: ToolGrant<Target>,
     ticket: Arc<Ticket>,
@@ -409,6 +430,11 @@ impl Preview {
         }
         staged.check()?;
         self.verify(original, &staged, shift)?;
+        // Extract must leave markers untouched. Only now stage reviewed edits.
+        if let Some(notes) = &self.notes {
+            notes.stage(&self.included, &mut staged.markers, &mut next, &s.project)?;
+            staged.check()?;
+        }
         let current = self.target.current(s)?;
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         s.edit_sequence("Shorten Pauses", move |q, ctx, state| {

@@ -3,7 +3,7 @@
 In the desktop editor, select both members of one linked picture and audio pair.
 Align both ends of the pair to sequence frames to avoid short picture fragments.
 Choose **Clip → Shorten Pauses…** (`plugin.quiet`) and open a Quiet edits
-package such as SilenceLift from disk or the local plug-in library. The SDK
+package such as SilenceLift or a Cut Notes package from disk or the local plug-in library. The SDK
 must list FilmCraft as an available target for that package. A pending target
 refusal stops the review before audio access.
 
@@ -25,15 +25,43 @@ effects were approved for. Review each retained shot after the cuts.
    and playhead stay untouched. **Stop audition** cancels preparation or
    playback. Changing the checked ranges, replacing the package or closing
    the dialog also discards the comparison.
-3. Review **Caption tracks**. For each affected unlocked track with sync lock
+3. With Cut Notes, review **Sequence markers**. Check each comment you want
+   to add and each existing marker you want to move. All start unchecked.
+   Changing the checked pauses clears these choices.
+4. Review **Caption tracks**. For each affected unlocked track with sync lock
    on, choose **Keep original times** or **Accept listed caption edits**.
    Keeping times may break sync. Check every flagged crossing before accepting.
    Locked tracks and tracks with sync lock off always keep their original cues.
    The decision applies to the displayed set of cuts.
-4. **Apply** removes the checked ranges from both tracks and closes each gap.
-   The retained pieces stay linked in pairs. Undo restores both tracks and caption edits in one
+5. **Apply** removes the checked ranges from both tracks and closes each gap.
+   The retained pieces stay linked in pairs. Undo restores clips, markers and captions in one
    step. Normal project save and reopen retain the native edits without a
    package dependency. Cancel or stop preview to leave the project unchanged.
+
+## Marking the joins
+
+Cut Notes requests separate access. Check the prefix and permission before
+allowing preview. The package supplies the pause settings and a nonblank
+prefix of 1–32 Unicode characters without controls. It receives no marker
+text. Ordinary Quiet packages leave sequence markers untouched.
+
+Each **Add** row shows the original interval and the destination tick after
+all checked cuts. A green sequence comment names the original frame range
+and records its tick range. For example, removing frames [56, 68) and
+[78, 93) places the second comment at frame 66. Adjacent removals share
+one comment. A trim at either end has no join between retained pieces.
+
+Each **Move** row shows an existing sequence marker, its old and new start
+and its duration. A checked marker follows the closed gaps. A start inside
+removed time moves to the join. Its duration, type and notes stay intact.
+No marker is deleted. These choices apply independently of the timeline
+marker ripple preference. Clip and source markers stay with their owners.
+
+If a checked move or comment would land on another point or overlap a
+marker range, Apply waits. Uncheck the conflicting edit, or cancel and
+adjust the original marker before reopening. A range ending exactly at a
+join leaves that join free. Check the choice again after changing cuts.
+Cancel discards every proposed marker edit along with the cuts.
 
 ## How captions move
 

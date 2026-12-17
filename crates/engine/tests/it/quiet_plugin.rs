@@ -448,3 +448,139 @@ fn linked_movie_with_reviewed_trim_is_refused_before_pause_analysis() {
         }
     }
 }
+
+fn cut_notes(dir: &Path) -> Session {
+    let s = scene(dir);
+    let tool = Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.join-test".into(),
+        version: [1, 0, 0],
+        title: "Cut Notes".into(),
+        command: Command::CutNotes { quiet: Quiet::default(), prefix: "Dialogue".into() },
+    };
+    std::fs::write(dir.join("pause.craftplugin"), tool.pack().unwrap()).unwrap();
+    s
+}
+
+fn existing_marker(s: &mut Session, start: i64, duration: i64) {
+    use filmcraft_project::{Label, Marker, MarkerId, MarkerKind};
+    s.edit_sequence("Existing chapter", |q, ctx, _| {
+        q.markers.push(Marker {
+            id: MarkerId(ctx.alloc()),
+            start: ms(start),
+            duration: ms(duration),
+            name: "Act two".into(),
+            comment: "Preserve this".into(),
+            kind: MarkerKind::Chapter,
+            color: Label::Green,
+            custom_color: None,
+            author: String::new(),
+            url: String::new(),
+        });
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn only_cut_notes_can_offer_markers_and_every_choice_starts_off() {
+    for notes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = if notes { cut_notes(dir.path()) } else { scene(dir.path()) };
+        s.state.ripple_sequence_markers = true;
+        existing_marker(&mut s, 5000, 300);
+        let before = s.active_sequence().unwrap().markers.clone();
+        let mut p = review(&mut s, dir.path());
+        if notes {
+            assert_eq!(p.marker_rows().unwrap().map(|(_, yes)| *yes).collect::<Vec<_>>(), [false; 3]);
+        } else {
+            assert!(p.marker_rows().is_none());
+        }
+        p.apply(&mut s).unwrap();
+        assert_eq!(s.active_sequence().unwrap().markers, before);
+    }
+}
+
+#[test]
+fn one_note_one_move_captions_and_downstream_edits_round_trip_and_undo_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = cut_notes(dir.path());
+    add_lanes(&mut s);
+    // The caption fixture uses hard-coded track IDs through 903.
+    Arc::make_mut(&mut s.project).next_id = 1000;
+    existing_marker(&mut s, 5000, 300);
+    existing_marker(&mut s, 5800, 0);
+    let before = s.active_sequence().unwrap().clone();
+    let history = s.history.undo.len();
+    let mut p = review(&mut s, dir.path());
+    for (row, yes) in p.marker_rows().unwrap() {
+        *yes = row.start == ms(3120) || row.start == ms(5000);
+    }
+    p.review_captions(TrackId(900), true).unwrap();
+    p.review_captions(TrackId(901), false).unwrap();
+    p.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let after = s.active_sequence().unwrap().clone();
+    assert_eq!(after.markers.len(), 3);
+    let note = &after.markers[0];
+    assert_eq!((note.start, note.duration), (ms(2640), Tick::ZERO));
+    assert_eq!(note.name, "Dialogue · Pause cut · frames [78, 93)");
+    assert_eq!(note.kind, filmcraft_project::MarkerKind::Comment);
+    assert!(note.comment.contains(&ms(3720).0.to_string()));
+    let mut moved = before.markers[0].clone();
+    moved.start = ms(3920);
+    assert_eq!(after.markers[1], moved);
+    assert_eq!(after.markers[2], before.markers[1]);
+    assert_eq!(after.caption_tracks[0].captions.last().unwrap().start, ms(3920));
+    assert_eq!(after.caption_tracks[1], before.caption_tracks[1]);
+    assert_eq!(after.audio_tracks[0].items.last().unwrap().start, ms(4920));
+    let file = dir.path().join("cut-notes.fcproj");
+    s.execute("file.saveAs", json!({"path":file})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap(), &before);
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":file})).unwrap();
+    assert_eq!(fresh.active_sequence().unwrap(), &after);
+}
+
+#[test]
+fn changing_cuts_rebuilds_destinations_and_revokes_old_marker_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = cut_notes(dir.path());
+    let mut p = review(&mut s, dir.path());
+    *p.marker_rows().unwrap().nth(1).unwrap().1 = true;
+    *p.rows().next().unwrap().1 = false;
+    assert!(p.marker_check().is_err());
+    let fresh: Vec<_> = p.marker_rows().unwrap().map(|(edit, yes)| (edit.to, *yes)).collect();
+    assert_eq!(fresh, [(ms(3120), false)]);
+    *p.marker_rows().unwrap().next().unwrap().1 = true;
+    s.clear_plugin_review();
+    let before = s.project.clone();
+    assert!(p.apply(&mut s).is_err());
+    assert!(Arc::ptr_eq(&before, &s.project));
+    let mut p = review(&mut s, dir.path());
+    *p.marker_rows().unwrap().next().unwrap().1 = true;
+    existing_marker(&mut s, 6000, 0);
+    let changed = s.project.clone();
+    assert!(p.apply(&mut s).is_err());
+    assert!(Arc::ptr_eq(&changed, &s.project));
+}
+
+#[test]
+fn conflicting_point_range_or_moved_marker_blocks_the_whole_transaction() {
+    for (start, duration, move_it) in [(2240, 0, false), (2200, 80, false), (2500, 0, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = cut_notes(dir.path());
+        existing_marker(&mut s, start, duration);
+        let mut p = review(&mut s, dir.path());
+        for (edit, yes) in p.marker_rows().unwrap() {
+            *yes = edit.existing.is_none() || move_it;
+        }
+        assert!(p.marker_check().unwrap_err().contains("conflict"));
+        let before = s.project.clone();
+        let history = s.history.undo.len();
+        assert!(p.apply(&mut s).is_err());
+        assert!(Arc::ptr_eq(&before, &s.project));
+        assert_eq!(s.history.undo.len(), history);
+    }
+}
