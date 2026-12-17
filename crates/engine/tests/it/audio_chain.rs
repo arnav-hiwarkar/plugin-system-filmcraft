@@ -116,6 +116,7 @@ fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
     assert_eq!(mix(&fresh, 0, 24000), after);
     fresh.execute("timeline.select", json!({"clips":[clip]})).unwrap();
     std::fs::write(&path, r#"{"version":1,"stages":[{"Gain":{"db":-12}}]}"#).unwrap();
+    assert!(Target::capture(&fresh).unwrap().saved().unwrap().is_none());
     let changed = preview(&fresh, &path);
     std::fs::rename(&wav, dir.path().join("moved.wav")).unwrap();
     assert!(changed.apply(&mut fresh).is_err());
@@ -287,6 +288,58 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
         assert!((exported.channels[0][frame] - pair[1]).abs() < 1e-6);
         assert!((exported.channels[1][frame] - pair[0]).abs() < 1e-6);
     }
+
+    use filmcraft_engine::audio_chain::Package;
+    fresh.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let reopened = Target::capture(&fresh).unwrap();
+    let saved = reopened.saved().unwrap().unwrap();
+    assert!(saved.matches(&entry.descriptor.status));
+    assert!(fresh.plugin_review_status().is_none());
+    assert!(reopened.edit(&mut fresh, Package::File(&path)).is_err());
+    let mut changed = tool;
+    let original = changed.pack().unwrap();
+    changed.title = "Changed Voice Gain".into();
+    std::fs::write(&path, changed.pack().unwrap()).unwrap();
+    assert!(reopened.edit(&mut fresh, Package::File(&path)).is_err());
+    assert!(fresh.plugin_review_status().is_none());
+    assert_eq!(mix(&fresh, 0, 4800), after);
+
+    std::fs::write(&path, &original).unwrap();
+    let consent = reopened.edit(&mut fresh, Package::Library(&entry)).unwrap();
+    assert_eq!(consent.saved_wet(), Some(50));
+    assert!(!consent.package().unwrap().status.enabled);
+    let pending = approved_mix(&fresh, consent, 100);
+    std::fs::write(&path, changed.pack().unwrap()).unwrap();
+    assert!(pending.apply(&mut fresh).is_err());
+    assert_eq!(mix(&fresh, 0, 4800), after);
+
+    std::fs::write(&path, original).unwrap();
+    let consent = reopened.edit(&mut fresh, Package::File(&path)).unwrap();
+    let retired = approved_mix(&fresh, consent, 75);
+    let audio = retired.audition(&fresh).unwrap().upgrade().unwrap();
+    fresh.retire_plugin_work();
+    stopped.fill(1.);
+    assert!(audio.fill(true, 48000, &mut 0, &mut stopped, 2, [0, 1]));
+    assert_eq!(stopped, [0.; 256]);
+    assert!(retired.apply(&mut fresh).is_err());
+    let reopened = Target::capture(&fresh).unwrap();
+    let consent = reopened.edit(&mut fresh, Package::File(&path)).unwrap();
+    let pending = approved_mix(&fresh, consent, 0);
+    let audition = pending.audition(&fresh).unwrap().upgrade().unwrap();
+    let mut dry = vec![0.; pcm.len()];
+    assert!(audition.fill(true, 48000, &mut 0, &mut dry, 2, [0, 1]));
+    assert!((dry[200] - pcm[200]).abs() < 1e-6);
+    pending.apply(&mut fresh).unwrap();
+    assert_eq!(mix(&fresh, 0, 4800), before);
+    assert!(reopened.remove(&mut fresh).is_err());
+    fresh.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mix(&fresh, 0, 4800), after);
+    std::fs::remove_file(&path).unwrap();
+    fresh.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    Target::capture(&fresh).unwrap().remove(&mut fresh).unwrap();
+    assert_eq!(mix(&fresh, 0, 4800), before);
+    fresh.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mix(&fresh, 0, 4800), after);
 }
 
 #[test]

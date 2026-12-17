@@ -1,3 +1,5 @@
+mod instance;
+pub use crate::plugin_review::Package;
 use crate::{EngineError, Session};
 use craft_field::audio::{Chain, Format, Stage};
 use craft_field::spectrum::Spectrum;
@@ -12,6 +14,7 @@ use filmcraft_render::{
     SourceProvider,
     audio_fx::{AUDIO_CHAIN, MAX_CHAIN_BYTES, encode_audio_chain, preview_audio_chain},
 };
+pub use instance::Saved;
 use std::{
     io::Read,
     path::Path,
@@ -126,7 +129,7 @@ impl Target {
         }
         let chain: Chain = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         chain.prepare(self.format)?;
-        Ok(Consent { requests: Arc::default(), target: self.clone(), recipe: Recipe::Chain(chain), offer: None, stamp: self.stamp(s)? })
+        Ok(Consent { edit: None, requests: Arc::default(), target: self.clone(), recipe: Recipe::Chain(chain), offer: None, stamp: self.stamp(s)? })
     }
 
     pub fn choose(&self, s: &mut Session, path: &Path) -> Result<Consent, String> {
@@ -162,7 +165,7 @@ impl Target {
                 }
                 _ => return Err("Audio Chain accepts only audio processing packages.".into()),
             };
-            Ok(Consent { requests: Arc::default(), target: self.clone(), recipe, offer: Some(offer), stamp: self.stamp(s)? })
+            Ok(Consent { edit: None, requests: Arc::default(), target: self.clone(), recipe, offer: Some(offer), stamp: self.stamp(s)? })
         })();
         if result.is_err() {
             s.clear_plugin_review();
@@ -203,8 +206,26 @@ enum Recipe {
     Spectrum(Spectrum),
 }
 
+impl Recipe {
+    fn encode(&self, target: &Target, s: &Session, wet_percent: u8) -> Result<(String, Option<Offline>), String> {
+        Ok(match self {
+            Recipe::Chain(chain) => {
+                if target.clip.frame_hold.is_some() {
+                    return Err("Choose audio without a frame hold.".into());
+                }
+                (encode_audio_chain(chain, wet_percent)?, None)
+            }
+            Recipe::Spectrum(settings) => {
+                let effect = target.offline(s, settings, wet_percent)?;
+                (effect.encode()?, Some(effect))
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Consent {
+    edit: Option<instance::Edit>,
     requests: Arc<AtomicUsize>,
     target: Target,
     recipe: Recipe,
@@ -286,18 +307,15 @@ impl Consent {
         if target != self.target || stamp != self.stamp {
             return Err(STALE.into());
         }
-        let (text, offline) = match &self.recipe {
-            Recipe::Chain(chain) => {
-                if target.clip.frame_hold.is_some() {
-                    return Err("Choose audio without a frame hold.".into());
-                }
-                (encode_audio_chain(chain, wet_percent)?, None)
-            }
-            Recipe::Spectrum(settings) => {
-                let effect = target.offline(s, settings, wet_percent)?;
-                (effect.encode()?, Some(effect))
-            }
-        };
+        let (text, offline) = self.recipe.encode(&target, s, wet_percent)?;
+        let mut effect = EffectInstance::new_audio_chain(text.clone());
+        if let Some(offer) = &self.offer {
+            Saved::attach(&mut effect, &offer.status, wet_percent)?;
+        }
+        let edit = self.edit;
+        if let Some(edit) = &edit {
+            edit.check()?;
+        }
         let approval = if let Some(offer) = self.offer {
             let scope = Scope { target: target.clone(), stamp: stamp.clone(), wet_percent };
             let grant = s.plugin_review.enable_tool(&offer, Scope { target: self.target, stamp: self.stamp, wet_percent })?;
@@ -352,7 +370,7 @@ impl Consent {
                 let seconds = (wet.len() / 2) as f32 / rate as f32;
                 let lease = Arc::new(());
                 let audition = Arc::new(Audition { dry, wet, rate, cancellation, requests: requests.clone(), current, lease: Arc::downgrade(&lease) });
-                Ok(Preview { requests, current, target, stamp, identity, text, wet_percent, approval, before, after, seconds, audition, _lease: lease })
+                Ok(Preview { requests, current, target, stamp, identity, effect, edit, wet_percent, approval, before, after, seconds, audition, _lease: lease })
             },
             wake,
         )
@@ -412,7 +430,8 @@ pub struct Preview {
     target: Target,
     stamp: (String, FileStamp),
     identity: MediaIdentity,
-    text: String,
+    effect: EffectInstance,
+    edit: Option<instance::Edit>,
     wet_percent: u8,
     approval: Option<Approval>,
     pub before: Vec<f32>,
@@ -452,6 +471,9 @@ impl Preview {
         if record.stamp != Some(self.stamp.1) || record.identity != Some(self.identity) {
             return Err(STALE.into());
         }
+        if let Some(edit) = &self.edit {
+            edit.check()?;
+        }
         if let Some(approval) = self.approval {
             let scope = Scope { target: current.clone(), stamp: self.stamp.clone(), wet_percent: self.wet_percent };
             approval.grant.finish(&s.plugin_review, &scope, &approval.ticket)?;
@@ -464,7 +486,16 @@ impl Preview {
             if media.last_change() != current.media || services.file_stamp(&self.stamp.0).ok().flatten().as_ref() != Some(&self.stamp.1) {
                 return Err(EngineError::Other(STALE.into()));
             }
-            let effect = EffectInstance::new_audio_chain(self.text);
+            let mut effect = self.effect;
+            if self.edit.is_some() {
+                let existing = clip.effects.iter_mut().find(|e| e.effect == AUDIO_CHAIN).ok_or_else(|| EngineError::Other(STALE.into()))?;
+                effect.enabled = existing.enabled;
+                if *existing == effect {
+                    return Err(EngineError::Other("This chain is already applied.".into()));
+                }
+                *existing = effect;
+                return Ok(());
+            }
             if clip.effects.iter().filter(|e| e.effect == AUDIO_CHAIN).eq([&effect]) {
                 return Err(EngineError::Other("This chain is already applied.".into()));
             }
