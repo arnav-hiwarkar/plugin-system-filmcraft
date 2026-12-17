@@ -22,6 +22,26 @@ drops any private stage without calling the publication step. A file already
 published stays on disk. Delivery forgets its project-specific restore
 record. The render queue retains its own export jobs.
 
+## Which file is approved
+
+The desktop picker binds the selected package to its contents. A library
+selection also binds the entire suite containing that entry. Repacking the
+suite requires a new review even when the chosen entry is identical.
+FilmCraft checks at approval and again before committing an edit, accepting
+a read-only result or publishing a staged snapshot. These checks read the
+local file and can take time on slow storage. They compare contents at those
+boundaries and do not lock the file or continuously watch the folder.
+
+Grade, Dialogue, Fill Template and native tools retain the original import
+until the review ends. Clipboard presets only change draft control values
+for the exact reviewed package. Repaint, scrub and playback can keep using
+frozen inputs without reading the package again. Applied native output
+remains in the project after the package is removed.
+
+Bundled recipes and explicitly supplied bytes, including automation input,
+are snapshots with no permission to reopen a path. Legacy audio-chain JSON
+is a separate native settings import and does not create a package grant.
+
 ## Private preview failures
 
 FilmCraft passes the reviewed member’s digest to the SDK when starting a

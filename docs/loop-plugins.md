@@ -12,7 +12,9 @@
 
 Changing the document, selection or destination during review can invalidate
 the preview. Reopen the dialog and review again if the package changes.
-The editor checks the local package during review and before adding the item.
+The editor checks the local package or enclosing suite when you allow the
+preview and before adding the item. Scrubbing reuses the reviewed tile.
+If the file changes during a scrub, **Add to Bin** refuses the old preview.
 The project saves the native motion settings, so reopening, seeking and
 exporting the item need no package, footage or generated image files.
 

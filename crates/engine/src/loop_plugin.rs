@@ -1,5 +1,5 @@
 pub use crate::plugin_review::Package;
-use crate::{Session, cue_plugin::Target as SequenceTarget, plugin_review::PackageSource};
+use crate::{Session, cue_plugin::Target as SequenceTarget};
 use craft_field::pattern::{Motion, Prepared};
 pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::tool::{Command, Ticket, ToolGrant, ToolOffer};
@@ -58,21 +58,17 @@ impl Target {
     pub fn open(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
         s.clear_plugin_review();
         self.check(s, self.bin)?;
-        let source = match &package {
-            Package::File(path) => PackageSource::File(path.to_path_buf()),
-            Package::Library(entry) => {
-                if entry.target(crate::library::Host::FilmCraft)?.route != crate::library::Route::Generator {
-                    return Err("Choose a loop package.".into());
-                }
-                PackageSource::Library(Box::new((**entry).clone()))
-            }
-        };
+        if let Package::Library(entry) = &package
+            && entry.target(crate::library::Host::FilmCraft)?.route != crate::library::Route::Generator
+        {
+            return Err("Choose a loop package.".into());
+        }
         let offer = s.open_tool(package)?;
         let result = (|| {
             let Command::TileMotion(motion) = &offer.tool.command else { return Err("Choose a loop package.".into()) };
             motion.validate()?;
             loop_duration(self.canvas, self.rate, motion.frames)?;
-            Ok(Consent { target: self.clone(), source, motion: motion.clone(), offer })
+            Ok(Consent { target: self.clone(), motion: motion.clone(), offer })
         })();
         result.inspect_err(|_| s.clear_plugin_review())
     }
@@ -80,7 +76,6 @@ impl Target {
 
 pub struct Consent {
     target: Target,
-    source: PackageSource,
     motion: Motion,
     offer: ToolOffer,
 }
@@ -92,18 +87,9 @@ impl Consent {
     pub fn motion(&self) -> &Motion {
         &self.motion
     }
-    fn verify(&self) -> Result<(), String> {
-        let actual = self.source.current()?;
-        let expected = &self.offer.status;
-        if actual.id != expected.id || actual.version != expected.version || actual.digest != expected.digest {
-            return Err(STALE.into());
-        }
-        Ok(())
-    }
 
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
         self.target.check(s, self.target.bin)?;
-        self.verify()?;
         let grant = s.plugin_review.enable_tool(&self.offer, self.target.clone())?;
         self.render(s, grant, None, 0, wake)
     }
@@ -167,12 +153,12 @@ impl Preview {
     }
     pub fn seek(self, s: &Session, frame: u16, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Self>, String> {
         self.check(s, self.consent.target.bin)?;
-        self.consent.verify()?;
+        // Reuse only the approved prepared tile. The SDK rechecks the file or
+        // enclosing suite at consent and Apply, never on a scrub frame.
         self.consent.render(s, self.grant, Some(self.prepared), frame, wake)
     }
     pub fn apply(self, s: &mut Session, bin: BinId) -> Result<ItemId, String> {
         self.check(s, bin)?;
-        self.consent.verify()?;
         let target = self.consent.target;
         self.grant.finish(&s.plugin_review, &target, &self.ticket)?;
         if s.project.next_id >= Project::MAX_NEXT_ID || s.project.next_id <= s.project.max_id() {

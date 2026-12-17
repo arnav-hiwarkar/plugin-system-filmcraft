@@ -172,6 +172,27 @@ fn anamorphic_loop_keeps_its_aspect_across_pool_eviction_and_reopen() {
 }
 
 #[test]
+fn scrub_uses_frozen_tiles_but_cannot_commit_after_a_suite_repack() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.craftplugin");
+    let (mut s, bin) = scene(&path);
+    let members = [std::fs::read(&path).unwrap(), craft_plugin_review::card::Card::guest().pack().unwrap()];
+    let suite = |title| craft_plugin_review::suite::Suite::build("org.example.loops", title, [1, 0, 0], &members).unwrap();
+    std::fs::write(&path, suite("Loops")).unwrap();
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.into_iter().find(|e| e.descriptor.status.id == "studio.example.loop-test").unwrap();
+    let before = s.project.clone();
+    let history = s.history.undo.len();
+    let consent = Target::capture(&s, bin).unwrap().open(&mut s, Package::Library(&entry)).unwrap();
+    let first = wait(|wake| consent.preview(&s, wake));
+    std::fs::write(&path, suite("Repacked")).unwrap();
+    let next = wait(|wake| first.seek(&s, 3, wake));
+    assert_eq!(next.frame(), 3);
+    assert!(next.apply(&mut s, bin).is_err());
+    assert_eq!(s.project, before);
+    assert_eq!(s.history.undo.len(), history);
+}
+
+#[test]
 fn stale_destination_revocation_changed_package_and_lock_refuse_insertion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.craftplugin");
