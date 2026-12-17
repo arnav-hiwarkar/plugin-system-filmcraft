@@ -1,6 +1,7 @@
-//! One approved source, one immutable proposal and one sequence edit.
+//! One approved source, one reviewed proposal and one sequence edit.
 pub use crate::plugin_review::Package;
 use crate::{EngineError, Session, audio_chain::Target as Audio};
+use craft_field::beats::{Estimate, Grid, Tempo};
 use craft_field::cues::{Captions, MAX_SRT_BYTES, Onsets};
 pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::tool::{Command, Ticket, ToolGrant, ToolOffer};
@@ -73,9 +74,11 @@ impl Target {
         let result = (|| {
             let input = match &offer.tool.command {
                 Command::Captions { .. } => Input::Srt(None),
-                Command::Markers(_) => Input::audio(s)?,
-                Command::Audio(_) => return Err("Open this package with Clip → Audio Chain.".into()),
-                _ => return Err("Choose a caption or transient marker package.".into()),
+                Command::Markers(_) | Command::Beats(_) => Input::audio(s)?,
+                Command::Audio(_) => {
+                    return Err("Open this package with Clip → Audio Chain.".into());
+                }
+                _ => return Err("Choose a caption, beat grid or transient marker package.".into()),
             };
             Ok(Consent { offer, scope: Scope { target: self.clone(), input } })
         })();
@@ -179,6 +182,7 @@ impl Consent {
     pub fn settings(&self) -> String {
         match &self.offer.tool.command {
             Command::Captions { max_lines, offset_ms } => format!("Up to {max_lines} captions · {offset_ms:+} ms from sequence zero"),
+            Command::Beats(b) => format!("Beat grid · {}–{} BPM · threshold {} · spacing {} ms", b.min_bpm, b.max_bpm, b.onset.threshold, b.onset.spacing_ms),
             Command::Markers(c) => format!("Threshold {} · at least {} ms apart", c.threshold, c.spacing_ms),
             _ => String::new(),
         }
@@ -201,12 +205,18 @@ impl Consent {
                 if cancelled() {
                     return Err("Cancelled.".into());
                 }
+                let mut beats = None;
                 let (rows, bytes) = match (&scope.input, self.offer.tool.command) {
                     (Input::Srt(Some(file)), Command::Captions { max_lines, offset_ms }) => {
                         let bytes = file.read()?;
                         (captions(&bytes, max_lines, offset_ms)?, Some(bytes))
                     }
-                    (Input::Audio(audio, _), Command::Markers(controls)) => {
+                    (Input::Audio(audio, _), command) => {
+                        let (controls, search) = match command {
+                            Command::Markers(c) => (c, None),
+                            Command::Beats(b) => (b.onset, Some(b)),
+                            _ => return Err(STALE.into()),
+                        };
                         let rate = audio.format.sample_rate();
                         let sr = i64::from(rate);
                         let clip = &audio.clip;
@@ -226,33 +236,134 @@ impl Consent {
                             scan.push(&mono, cancelled).map_err(|e| format!("Audio analysis · {e:?}"))?;
                         }
                         let markers = scan.finish(cancelled).map_err(|e| format!("Audio analysis · {e:?}"))?;
-                        if markers.samples().is_empty() {
-                            return Err("No attacks found at this threshold.".into());
-                        }
-                        if markers.samples().len() > LIMIT {
-                            return Err("Too many markers. Select a shorter clip.".into());
-                        }
-                        let rows = markers
-                            .samples()
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &sample)| {
-                                let time = Tick::from_units(start + sample as i64, sr).max(clip.start);
-                                Row { start: time, duration: Tick::ZERO, text: format!("Transient {}", i + 1) }
-                            })
-                            .collect();
+                        let samples = if let Some(search) = search {
+                            let estimate = search
+                                .estimate(&markers, frames as u64, cancelled)
+                                .map_err(|e| format!("Beat analysis · {e:?}"))?
+                                .ok_or("No steady beat found. Choose a clip with at least six regular attacks or change the search settings.")?;
+                            let grid = estimate.tempo.grid(rate, frames as u64, cancelled).map_err(|e| format!("Beat grid · {e:?}"))?;
+                            let review = beats.insert(BeatReview { estimate, tempo: estimate.tempo, grid, attacks: markers.samples().len() });
+                            review.samples()
+                        } else {
+                            markers.samples()
+                        };
+                        let rows = marker_rows(audio, samples, search.is_some())?;
                         (rows, None)
                     }
                     _ => return Err(STALE.into()),
                 };
-                conflicts(project.sequence(scope.target.sequence).ok_or(STALE)?, &rows, bytes.is_some())?;
+                let problem = conflicts(project.sequence(scope.target.sequence).ok_or(STALE)?, &rows, bytes.is_some()).err();
+                if beats.is_none()
+                    && let Some(error) = &problem
+                {
+                    return Err(error.clone());
+                }
                 if cancelled() {
                     return Err("Cancelled.".into());
                 }
-                Ok(Preview { grant, ticket, scope, rows, bytes })
+                Ok(Preview { grant, ticket, scope, rows, bytes, beats, problem })
             },
             wake,
         )
+    }
+}
+
+fn marker_rows(audio: &Audio, samples: &[u64], beat: bool) -> Result<Vec<Row>, String> {
+    if samples.is_empty() {
+        return Err("No markers. Keep at least one attack or beat.".into());
+    }
+    if samples.len() > LIMIT {
+        return Err("Too many markers. Select a shorter clip.".into());
+    }
+    let sr = i64::from(audio.format.sample_rate());
+    let clip = &audio.clip;
+    let start = clip.start.to_units_floor(sr);
+    let name = if beat { "Beat" } else { "Transient" };
+    let mut previous = None;
+    samples
+        .iter()
+        .enumerate()
+        .map(|(i, &sample)| {
+            let time = Tick::from_units(start + sample as i64, sr).max(clip.start);
+            if time >= clip.end() || previous.is_some_and(|last| time <= last) {
+                return Err("Markers must be distinct and inside the approved clip.".into());
+            }
+            previous = Some(time);
+            Ok(Row { start: time, duration: Tick::ZERO, text: format!("{name} {}", i + 1) })
+        })
+        .collect()
+}
+
+pub struct BeatReview {
+    estimate: Estimate,
+    tempo: Tempo,
+    grid: Grid,
+    attacks: usize,
+}
+
+impl BeatReview {
+    pub fn samples(&self) -> &[u64] {
+        self.grid.samples()
+    }
+    pub fn frames(&self) -> u64 {
+        self.grid.frames()
+    }
+    pub fn bpm(&self) -> f64 {
+        self.tempo.micro_bpm as f64 / 1_000_000.0
+    }
+    pub fn anchor(&self) -> u64 {
+        self.tempo.anchor
+    }
+    pub fn evidence(&self) -> String {
+        format!(
+            "Detected {:.6} BPM · anchor {} · {} of {} attacks matched · {:.1}% confidence in original fit · {} Hz",
+            self.estimate.tempo.micro_bpm as f64 / 1_000_000.0,
+            self.estimate.tempo.anchor,
+            self.estimate.matched,
+            self.attacks,
+            self.estimate.confidence * 100.0,
+            self.grid.sample_rate()
+        )
+    }
+}
+
+pub enum BeatEdit {
+    Rebuild { bpm: f64, anchor: u64 },
+    Half,
+    Double,
+    Reset,
+    Move(usize, u64),
+    Insert(u64),
+    Remove(usize),
+}
+
+impl BeatReview {
+    fn edited(&self, edit: BeatEdit, cancelled: impl FnMut() -> bool) -> Result<(Tempo, Grid), String> {
+        let samples = self.samples();
+        let mut tempo = self.tempo;
+        let rebuild = match edit {
+            BeatEdit::Rebuild { bpm, anchor } => Some(Tempo { micro_bpm: (bpm * 1_000_000.0).round() as u64, anchor }),
+            BeatEdit::Half => Some(self.estimate.alternatives()[0]),
+            BeatEdit::Double => Some(self.estimate.alternatives()[1]),
+            BeatEdit::Reset => Some(self.estimate.tempo),
+            _ => None,
+        };
+        let grid = if let Some(next) = rebuild {
+            tempo = next;
+            tempo.grid(self.grid.sample_rate(), self.frames(), cancelled)
+        } else {
+            match edit {
+                BeatEdit::Move(i, sample) if i < samples.len() => self.grid.corrected(i..i + 1, &[sample], cancelled),
+                BeatEdit::Insert(sample) => {
+                    let i = samples.partition_point(|&s| s < sample);
+                    self.grid.corrected(i..i, &[sample], cancelled)
+                }
+                BeatEdit::Remove(i) if i < samples.len() => self.grid.corrected(i..i + 1, &[], cancelled),
+                _ => return Err("Choose a beat in the current grid.".into()),
+            }
+        }
+        .map_err(|e| format!("Check beat order, sample range and tempo · {e:?}"))?;
+        Ok((tempo, grid))
     }
 }
 
@@ -309,9 +420,38 @@ pub struct Preview {
     scope: Scope,
     rows: Vec<Row>,
     bytes: Option<Vec<u8>>,
+    beats: Option<BeatReview>,
+    problem: Option<String>,
 }
 
 impl Preview {
+    pub fn beats(&self) -> Option<&BeatReview> {
+        self.beats.as_ref()
+    }
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Only the marker proposal changes. No new media reads are authorized.
+    pub fn edit_beats(&mut self, s: &Session, edit: BeatEdit) -> Result<(), String> {
+        self.check(s)?;
+        let Input::Audio(audio, _) = &self.scope.input else {
+            return Err(STALE.into());
+        };
+        let review = self.beats.as_mut().ok_or(STALE)?;
+        let (tempo, grid) = review.edited(edit, || self.ticket.is_cancelled())?;
+        let rows = marker_rows(audio, grid.samples(), true)?;
+        let problem = conflicts(s.active_sequence().ok_or(STALE)?, &rows, false).err();
+        if self.ticket.is_cancelled() {
+            return Err(STALE.into());
+        }
+        review.tempo = tempo;
+        review.grid = grid;
+        self.rows = rows;
+        self.problem = problem;
+        Ok(())
+    }
+
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -330,7 +470,13 @@ impl Preview {
             return Err(STALE.into());
         }
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
-        let label = if subtitles { "Add SRT Captions" } else { "Add Transient Markers" };
+        let label = if subtitles {
+            "Add SRT Captions"
+        } else if self.beats.is_some() {
+            "Add Beat Markers"
+        } else {
+            "Add Transient Markers"
+        };
         let media = s.media.clone();
         let services = s.services.clone();
 

@@ -22,6 +22,28 @@ Audio processing packages open separately in **Clip → Audio Chain…**.
   estimate. More than 1,024 hits, no hits or a collision with a sequence
   marker or its duration blocks the batch.
 
+* **Beat grid** uses the same selected clip and mix as transient markers.
+  Check the package’s threshold, spacing and BPM search range before allowing
+  analysis. FilmCraft needs at least six matching attacks and a regularity
+  score of at least 72%. If no steady beat fits, choose a steadier passage
+  or a package with different detection settings. No markers are proposed
+  from weak evidence.
+
+  Review the original BPM, matched attacks, phase anchor and confidence.
+  Confidence measures agreement with the original fit and stays unchanged
+  after manual edits. The anchor is a beat measured in samples from the
+  start of the analyzed clip. It need not be the first beat of a bar.
+  Adjust **BPM** (20–480) or **Phase anchor**, try half or double the
+  detected tempo, or **Reset grid** to restore the estimate. These controls
+  regenerate the whole clip, including silence, and discard local edits.
+
+  Then change an individual sample, remove a beat or insert one at a new
+  sample. Keep 1–1,024 distinct beats in increasing order inside the clip.
+  Compare sequence seconds beside each beat. These markers keep audio
+  timing without rounding to video frames. Move or remove conflicts with
+  existing markers before Apply. A rejected edit leaves the previous grid
+  intact. Make a valid edit or reset the grid to continue.
+
 **Allow once and preview** starts local analysis. Read the proposed times
 in sequence seconds and the caption text or marker names. Stop preview
 or cancel to leave the sequence unchanged. Replacing the package discards

@@ -3,7 +3,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::cue_plugin::{Consent, Package, Preview, PreviewTask, Target};
+use filmcraft_engine::cue_plugin::{BeatEdit, BeatReview, Consent, Package, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -20,12 +20,14 @@ enum Action {
     Choose,
     Browse,
     Subtitle,
+    Edit(BeatEdit),
     Allow,
     Stop,
 }
 
 struct CueDialog {
     target: Target,
+    insert: u64,
     step: Step,
     browser: Option<super::plugin_library::Ticket>,
     action: Option<Action>,
@@ -37,15 +39,51 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     let target = Target::capture(&app.session)?;
     super::dialogs::host(ctx).with(|host| {
         if host.get::<CueDialog>().is_none() {
-            host.open(CueDialog { target, browser: None, step: Step::Choose, action: None, error: None });
+            host.open(CueDialog { target, insert: 0, browser: None, step: Step::Choose, action: None, error: None });
         }
     });
     Ok(json!({"dialog":"plugin.cues"}))
 }
 
+fn beat_controls(ui: &mut egui::Ui, grid: &BeatReview, insert: &mut u64) -> Option<BeatEdit> {
+    ui.label(grid.evidence());
+    ui.label(tl!("Changing tempo or phase replaces all local edits. Samples count from clip start."));
+    let mut edit = None;
+    let mut bpm = grid.bpm();
+    let mut anchor = grid.anchor();
+    ui.horizontal(|ui| {
+        let label = ui.label(tl!("BPM"));
+        let tempo = ui.add(egui::DragValue::new(&mut bpm).speed(0.01).range(20.0..=480.0).fixed_decimals(6)).labelled_by(label.id);
+        let label = ui.label(tl!("Phase anchor"));
+        let phase = ui.add(egui::DragValue::new(&mut anchor).range(0..=grid.frames() - 1)).labelled_by(label.id);
+        if tempo.changed() || phase.changed() {
+            edit = Some(BeatEdit::Rebuild { bpm, anchor });
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.button(tl!("Half detected")).clicked() {
+            edit = Some(BeatEdit::Half);
+        }
+        if ui.button(tl!("Double detected")).clicked() {
+            edit = Some(BeatEdit::Double);
+        }
+        if ui.button(tl!("Reset grid")).clicked() {
+            edit = Some(BeatEdit::Reset);
+        }
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label(tl!("New sample"));
+        ui.add(egui::DragValue::new(insert).range(0..=grid.frames() - 1)).labelled_by(label.id);
+        if ui.button(tl!("Insert beat")).clicked() {
+            edit = Some(BeatEdit::Insert(*insert));
+        }
+    });
+    edit
+}
+
 impl CueDialog {
     fn ready(&self) -> bool {
-        matches!(self.step, Step::Ready(..)) && self.action.is_none()
+        matches!(&self.step, Step::Ready(preview) if preview.problem().is_none()) && self.action.is_none() && self.error.is_none()
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -96,10 +134,32 @@ impl CueDialog {
                 } else {
                     ui.strong(tlf!("Add {count} sequence markers", count));
                 }
-                egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
-                    for row in preview.rows() {
+                let beats = preview.beats();
+                if let Some(grid) = beats {
+                    if let Some(edit) = beat_controls(ui, grid, &mut self.insert) {
+                        self.action = Some(Action::Edit(edit));
+                    }
+                }
+                if let Some(problem) = preview.problem() {
+                    ui.label(problem);
+                }
+                egui::ScrollArea::vertical().max_height(if beats.is_some() { 155. } else { 240. }).show(ui, |ui| {
+                    for (i, row) in preview.rows().iter().enumerate() {
                         let start = row.start.seconds();
-                        if preview.captions() {
+                        if let Some(grid) = beats {
+                            ui.push_id(i, |ui| {
+                                ui.horizontal(|ui| {
+                                    let mut sample = grid.samples()[i];
+                                    let label = ui.label(format!("{} · {start:.6} s", row.text));
+                                    if ui.add(egui::DragValue::new(&mut sample).range(0..=grid.frames() - 1)).labelled_by(label.id).changed() {
+                                        self.action = Some(Action::Edit(BeatEdit::Move(i, sample)));
+                                    }
+                                    if ui.button(tl!("Remove")).clicked() {
+                                        self.action = Some(Action::Edit(BeatEdit::Remove(i)));
+                                    }
+                                })
+                            });
+                        } else if preview.captions() {
                             ui.label(format!("{start:.3}–{:.3} s · {}", (row.start + row.duration).seconds(), row.text));
                         } else {
                             ui.label(format!("{start:.6} s · {}", row.text));
@@ -109,7 +169,7 @@ impl CueDialog {
                 ui.label(tl!("Apply adds all listed cues in one undo step."));
             }
             Step::Choose => {
-                ui.label(tl!("Choose a caption package for an SRT file or a transient marker package for one selected audio clip."));
+                ui.label(tl!("Choose a caption package for an SRT file or a beat grid or transient marker package for one selected audio clip."));
             }
         }
         if ui.button(tl!("Choose cue package…")).clicked() {
@@ -142,6 +202,13 @@ impl CueDialog {
             ctx.request_repaint();
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
+                Action::Edit(edit) => {
+                    if let Step::Ready(mut preview) = previous {
+                        preview.check(&app.session)?;
+                        self.error = preview.edit_beats(&app.session, edit).err();
+                        self.step = Step::Ready(preview);
+                    }
+                }
                 Action::Browse => {
                     app.session.clear_plugin_review();
                     self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Cues));
@@ -197,6 +264,7 @@ impl CueDialog {
                     ctx.request_repaint();
                     let preview = result?;
                     preview.check(&app.session)?;
+                    self.insert = 0;
                     self.step = Step::Ready(Box::new(preview));
                 }
             }
