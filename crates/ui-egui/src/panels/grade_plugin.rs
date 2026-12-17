@@ -251,6 +251,7 @@ impl GradeDialog {
                     enabled.controls(),
                     self.values.as_mut_slice()
                 );
+                dirty |= filmcraft_engine::grade_plugin::preference_panel!(ui, &enabled.package().status, enabled.controls(), self.values.as_mut_slice());
                 if enabled.is_optics() && GPU_SDR_SAMPLE_ENABLED {
                     dirty |= ui.checkbox(&mut self.compare_optics, tl!("Compare GPU with CPU on this preview")).changed();
                 }
