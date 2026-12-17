@@ -217,6 +217,88 @@ fn delayed_loop_sources_cannot_repopulate_the_pool_after_undo_or_close() {
 }
 
 #[test]
+fn successful_reopen_retires_the_outgoing_pool_even_when_ids_and_settings_match() {
+    use filmcraft_render::SourceProvider;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.craftplugin");
+    let project = dir.path().join("loop.fcproj");
+    let (mut s, bin) = scene(&path);
+    let review = |s: &mut Session| {
+        let consent = Target::capture(s, bin).unwrap().open(s, Package::File(&path)).unwrap();
+        wait(|wake| consent.preview(s, wake))
+    };
+    let preview = review(&mut s);
+    let expected = preview.sample().1.to_vec();
+    let id = preview.apply(&mut s, bin).unwrap();
+    s.execute("file.saveAs", json!({"path":project})).unwrap();
+    let pool = s.media.clone();
+    let old = Arc::downgrade(&s.source(id).unwrap());
+    let playback = pool.provider(s.project.clone(), s.services.clone());
+    let export = pool.full_res_provider(s.project.clone(), s.services.clone()).own_sources();
+    let pending = review(&mut s);
+    assert!(s.execute("file.open", json!({"path":dir.path().join("missing.fcproj")})).is_err());
+    pending.check(&s, bin).unwrap();
+    assert!(Arc::ptr_eq(&pool, &s.media));
+    assert!(old.upgrade().is_some());
+
+    s.execute("file.open", json!({"path":project})).unwrap();
+    assert!(pending.check(&s, bin).is_err());
+    assert!(!Arc::ptr_eq(&pool, &s.media));
+    assert!(old.upgrade().is_none());
+    assert!(pool.cached(id).is_none());
+    let current = s.source(id).unwrap();
+    let fresh = review(&mut s);
+    drop(pending);
+    for provider in [playback, export] {
+        pool.clear();
+        let src = provider.source(id).unwrap();
+        assert_eq!(src.video_frame(FrameRequest::full(s.sequence_rate().tick_of(0))).unwrap().to_rgba8(), expected);
+        assert!(pool.cached(id).is_none());
+    }
+    assert!(Arc::ptr_eq(&current, &s.media.cached(id).unwrap()));
+    fresh.check(&s, bin).unwrap();
+}
+
+#[test]
+fn shutdown_and_drop_retire_only_the_owning_sessions_loops() {
+    use filmcraft_render::SourceProvider;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.craftplugin");
+    for shutdown in [false, true] {
+        let (mut s, bin) = scene(&path);
+        let consent = Target::capture(&s, bin).unwrap().open(&mut s, Package::File(&path)).unwrap();
+        let preview = wait(|wake| consent.preview(&s, wake));
+        let id = preview.apply(&mut s, bin).unwrap();
+        let pool = s.media.clone();
+        let playback = pool.provider(s.project.clone(), s.services.clone());
+        let export = pool.full_res_provider(s.project.clone(), s.services.clone()).own_sources();
+        let source = Arc::downgrade(&s.source(id).unwrap());
+        // The Help monitor borrows the editor's pool with a private document.
+        let mut monitor = Session::default();
+        monitor.media = pool.clone();
+        monitor.execute("file.newProject", json!({})).unwrap();
+        monitor.shutdown();
+        drop(monitor);
+        assert!(source.upgrade().is_some());
+        if shutdown {
+            s.shutdown();
+            assert!(pool.cached(id).is_none());
+            assert!(playback.source(id).is_some());
+            assert!(pool.cached(id).is_none());
+        }
+        drop(s);
+        assert!(source.upgrade().is_none());
+        assert!(playback.source(id).is_some());
+        assert!(export.source(id).is_some());
+        assert!(pool.cached(id).is_none());
+    }
+}
+
+#[test]
 fn scrub_uses_frozen_tiles_but_cannot_commit_after_a_suite_repack() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.craftplugin");

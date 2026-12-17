@@ -676,6 +676,7 @@ pub struct Session {
     folder: Option<Box<folder_edit::OpenFolder>>,
     pub state: EditorState,
     pub media: Arc<MediaPool>,
+    loop_owner: media_pool::LoopOwner,
     pub services: Arc<dyn Services>,
     pub events: Vec<Event>,
     /// Commands executed (for macros/debugging): (id, params).
@@ -854,8 +855,8 @@ impl Default for Session {
 impl Session {
     /// Replacing a document invalidates all outstanding work and its backing revision.
     fn begin_document(&mut self) {
-        self.retire_plugin_work();
-        self.media.sync_loops(&self.project);
+        self.retire_plugin_review();
+        self.loop_owner.sync(&self.media, &self.project);
         self.project_instance = Arc::new(());
         self.document_epoch = self.document_epoch.wrapping_add(1);
         #[cfg(not(target_arch = "wasm32"))]
@@ -867,12 +868,18 @@ impl Session {
     /// Revoke the import and invalidate even unconsented targets on confirmed exit.
     /// Applied effects, history and independent render jobs belong to the host.
     pub fn retire_plugin_work(&mut self) {
+        self.retire_plugin_review();
+        self.loop_owner.retire();
+    }
+
+    fn retire_plugin_review(&mut self) {
         self.clear_plugin_review();
         self.advance_plugin_selection();
         self.plugin_frame_epoch = self.plugin_frame_epoch.wrapping_add(1);
     }
 
     pub fn new(services: Arc<dyn Services>) -> Self {
+        let (media, loop_owner) = MediaPool::for_editor();
         Self {
             plugin_review: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -899,7 +906,8 @@ impl Session {
                 default_audio_transition: "constant_power".into(),
                 ..Default::default()
             },
-            media: Arc::new(MediaPool::default()),
+            media,
+            loop_owner,
             services,
             events: Vec::new(),
             journal: Vec::new(),
@@ -1392,7 +1400,7 @@ impl Session {
         }
         let old = std::mem::replace(&mut self.project, Arc::new(p));
         if old.items.len() != self.project.items.len() {
-            self.media.sync_loops(&self.project);
+            self.loop_owner.sync(&self.media, &self.project);
         }
         self.note_transcript_changes(&old);
         // in `one_undo_step`, only the project from before its first edit is kept
@@ -1428,7 +1436,7 @@ impl Session {
         self.drop_orphan_transitions(&mut p);
         let before = std::mem::replace(&mut self.project, Arc::new(p));
         if before.items.len() != self.project.items.len() {
-            self.media.sync_loops(&self.project);
+            self.loop_owner.sync(&self.media, &self.project);
         }
         self.note_transcript_changes(&before);
         self.state = st;
@@ -1662,7 +1670,7 @@ impl Session {
             }
             relink::refresh(self);
         }
-        self.media.sync_loops(&self.project);
+        self.loop_owner.sync(&self.media, &self.project);
         // A history change swaps the whole project, offline flags and all, without touching the
         // pool. The watcher stops looking at the file of media made offline, so that file may have
         // changed unseen while the flag said offline: for every media item whose flag the swap

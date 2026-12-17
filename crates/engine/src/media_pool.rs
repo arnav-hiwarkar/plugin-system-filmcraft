@@ -348,6 +348,30 @@ pub struct MediaPool {
     picture_content: Mutex<PictureContent>,
 }
 
+/// Only the session that created this pool controls loop admission. Playback
+/// providers and the Help monitor can keep an Arc after that session leaves.
+pub(crate) struct LoopOwner(Weak<MediaPool>);
+
+impl LoopOwner {
+    pub(crate) fn sync(&self, pool: &Arc<MediaPool>, project: &Project) {
+        if self.0.as_ptr() == Arc::as_ptr(pool) {
+            pool.sync_loops(project);
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        if let Some(pool) = self.0.upgrade() {
+            pool.replace_loops(HashMap::new());
+        }
+    }
+}
+
+impl Drop for LoopOwner {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 impl Default for MediaPool {
     /// A pool with the built-in container/codec openers registered.
     fn default() -> Self {
@@ -503,6 +527,12 @@ fn file_name(path: &str) -> String {
 }
 
 impl MediaPool {
+    pub(crate) fn for_editor() -> (Arc<Self>, LoopOwner) {
+        let pool = Arc::new(Self::default());
+        let owner = LoopOwner(Arc::downgrade(&pool));
+        (pool, owner)
+    }
+
     pub fn register_opener(&self, o: Opener) {
         self.openers.write().unwrap_or_else(PoisonError::into_inner).push(o);
     }
@@ -694,7 +724,7 @@ impl MediaPool {
 
     /// Replace loop admission and evict removed sources in one critical section.
     /// Preparing a tile stays lazy, including when Redo restores an item.
-    pub(crate) fn sync_loops(&self, project: &Project) {
+    fn sync_loops(&self, project: &Project) {
         let live: HashMap<_, _> = project
             .items
             .iter()
@@ -703,6 +733,10 @@ impl MediaPool {
                 matches!(&m.media, MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))).then(|| (id, media_key(m)))
             })
             .collect();
+        self.replace_loops(live);
+    }
+
+    fn replace_loops(&self, live: HashMap<ItemId, String>) {
         let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
         let removed: Vec<_> =
             sources.cached.iter().filter_map(|(&id, cached)| (cached.key.starts_with(LOOP_KEY) && live.get(&id) != Some(&cached.key)).then_some(id)).collect();

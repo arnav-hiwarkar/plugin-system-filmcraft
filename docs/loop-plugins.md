@@ -31,3 +31,6 @@ reference to its prepared tile and frames. Independent exports keep their
 own loop caches until the job ends. A queued frame from an earlier project
 can still render from its snapshot without putting a removed loop back into
 the live cache. Redo rebuilds the source from the saved settings on first use.
+Opening another project or quitting also releases the previous playback
+cache, even if a frame request still holds the old project. A failed open
+leaves the current loop and its review in place.
