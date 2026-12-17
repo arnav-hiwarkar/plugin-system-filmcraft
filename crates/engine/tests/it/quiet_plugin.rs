@@ -414,6 +414,23 @@ fn linked_movie_with_reviewed_trim_is_refused_before_pause_analysis() {
         .unwrap();
     s.execute("timeline.select", json!({"clips":pair})).unwrap();
     assert!(Target::capture_for_review(&s).is_ok());
+    for prefix in ["spectrum.1:", "spectrum.2:"] {
+        for enabled in [true, false] {
+            s.edit_sequence("Attach Spectrum", |q, _, _| {
+                // Even unreadable settings bind the trim. Do not decode or analyze them.
+                let mut effect = filmcraft_project::EffectInstance::new_audio_chain(format!("{prefix}{{}}"));
+                effect.enabled = enabled;
+                q.audio_tracks[0].items[0].effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            let history = s.history.undo.len();
+            assert!(Target::capture_for_review(&s).err().unwrap().contains("Spectrum"));
+            assert!(Target::capture(&s).err().unwrap().contains("Spectrum"));
+            assert_eq!(s.history.undo.len(), history);
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+    }
     for def in [package_flow_def(), package_repair_def()] {
         for enabled in [true, false] {
             s.edit_sequence("Add trim-bound effect", |q, _, _| {
