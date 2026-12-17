@@ -273,9 +273,12 @@ impl PreviewStore {
     }
 
     /// The rendered frames of `seg`, counted from its start: sorted, merged, within the segment.
-    pub fn coverage(&self, seg: &Segment) -> Vec<(i64, i64)> {
+    pub fn coverage(&self, pool: &MediaPool, project: &Project, seg: &Segment) -> Vec<(i64, i64)> {
         let video = self.video.read().unwrap_or_else(|e| e.into_inner());
         let Some(parts) = video.get(&seg.hash) else { return Vec::new() };
+        if !seg.matches_sources(project, &|id| pool.cached_original(project, id)) {
+            return Vec::new();
+        }
         let n = seg.frames.max(0);
         let mut iv: Vec<(i64, i64)> = parts.iter().map(|p| (p.off.clamp(0, n), p.off.saturating_add(p.len).clamp(0, n))).filter(|(a, b)| a < b).collect();
         iv.sort_unstable();
@@ -287,11 +290,6 @@ impl PreviewStore {
             }
         }
         out
-    }
-
-    /// Whether previews cover every frame of `seg`.
-    pub fn is_rendered(&self, seg: &Segment) -> bool {
-        matches!(self.coverage(seg).as_slice(), [(0, b)] if *b == seg.frames)
     }
 
     /// Names of the video preview files of `seg` that hold frames of `a..b` (from the segment start).
@@ -486,21 +484,16 @@ impl PreviewStore {
         segs
     }
 
-    /// Green when previews cover the whole segment, else its colour without a preview.
-    pub fn state_of(&self, seg: &Segment) -> BarState {
-        if self.is_rendered(seg) { BarState::Green } else { need_state(seg) }
-    }
-
     /// The render bar: per segment, green over its rendered frames and its own colour elsewhere;
     /// adjacent spans of the same colour merged.
-    pub fn bar(&self, project: &Arc<Project>, seq: ItemId) -> Vec<BarSpan> {
+    pub fn bar(&self, pool: &MediaPool, project: &Arc<Project>, seq: ItemId) -> Vec<BarSpan> {
         let Some(rate) = project.sequence(seq).map(|q| q.settings.frame_rate) else { return Vec::new() };
         let mut out: Vec<BarSpan> = Vec::new();
         for s in self.segments(project, seq).iter() {
             let need = need_state(s);
             let mut spans = Vec::new();
             let mut pos = 0;
-            for (a, b) in self.coverage(s) {
+            for (a, b) in self.coverage(pool, project, s) {
                 if a > pos {
                     spans.push((pos, a, need));
                 }
@@ -664,7 +657,7 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
             RenderMode::Selection if g.clips.iter().any(|c| selection.contains(c)) => (0, g.frames.max(0)),
             RenderMode::Selection => continue,
         };
-        for (off, end) in gaps(&store.coverage(g), a, b) {
+        for (off, end) in gaps(&store.coverage(&s.media, &s.project, g), a, b) {
             todo.push(Todo { seg: g.clone(), off, len: end - off });
         }
     }
@@ -957,18 +950,21 @@ pub fn bar_json(s: &Session) -> Result<Value> {
     Ok(json!({
         "dir": s.previews.dir().map(|d| d.to_string_lossy().to_string()),
         "files": s.previews.count(),
-        "segments": segs.iter().map(|g| json!({
-            "start": g.start.0,
-            "end": g.end.0,
-            "startFrame": g.first_frame,
-            "frames": g.frames,
-            "startSeconds": g.start.seconds(),
-            "endSeconds": g.end.seconds(),
-            "state": s.previews.state_of(g),
-            "renderedFrames": s.previews.coverage(g).iter().map(|(a, b)| b - a).sum::<i64>(),
-            "costMs": (g.cost_ms * 10.0).round() / 10.0,
-            "budgetMs": (rate.frame_duration().seconds() * 1000.0 * filmcraft_render::preview::REALTIME_BUDGET * 10.0).round() / 10.0,
-            "hash": g.hash,
-        })).collect::<Vec<_>>(),
+        "segments": segs.iter().map(|g| {
+            let rendered: i64 = s.previews.coverage(&s.media, &s.project, g).iter().map(|(a, b)| b - a).sum();
+            json!({
+                "start": g.start.0,
+                "end": g.end.0,
+                "startFrame": g.first_frame,
+                "frames": g.frames,
+                "startSeconds": g.start.seconds(),
+                "endSeconds": g.end.seconds(),
+                "state": if rendered > 0 && rendered == g.frames { BarState::Green } else { need_state(g) },
+                "renderedFrames": rendered,
+                "costMs": (g.cost_ms * 10.0).round() / 10.0,
+                "budgetMs": (rate.frame_duration().seconds() * 1000.0 * filmcraft_render::preview::REALTIME_BUDGET * 10.0).round() / 10.0,
+                "hash": g.hash,
+            })
+        }).collect::<Vec<_>>(),
     }))
 }

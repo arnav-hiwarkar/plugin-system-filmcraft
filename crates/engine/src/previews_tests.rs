@@ -121,7 +121,7 @@ fn render_turns_green_edit_invalidates_and_undo_restores() {
     let v = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
     assert_eq!(v["segments"], 1);
     assert_eq!(states(&s), vec!["green", "green"]);
-    let bar = s.previews.bar(&s.project, s.state.active_sequence.unwrap());
+    let bar = s.previews.bar(&s.media, &s.project, s.state.active_sequence.unwrap());
     assert_eq!(bar.len(), 1, "adjacent green spans merge in the drawn bar");
     assert_eq!(bar[0].state, BarState::Green);
     // Delete Render Files In to Out (In/Out around the second clip only)
@@ -157,7 +157,7 @@ fn set_marks(s: &mut Session, marks: Option<(i64, i64)>) {
 /// Render-bar spans as (first frame, end frame, state).
 fn spans(s: &Session) -> Vec<(i64, i64, BarState)> {
     let r = FrameRate::FPS_24;
-    s.previews.bar(&s.project, s.state.active_sequence.unwrap()).iter().map(|b| (r.frame_at(b.start), r.frame_at(b.end), b.state)).collect()
+    s.previews.bar(&s.media, &s.project, s.state.active_sequence.unwrap()).iter().map(|b| (r.frame_at(b.start), r.frame_at(b.end), b.state)).collect()
 }
 
 /// #424: Render In to Out renders the frames between In and Out, not every segment that In/Out

@@ -141,3 +141,9 @@ For whole-file formats such as animated GIF, import, playback and export
 sample the same byte buffer passed to the decoder. A later read cannot
 supply a different fingerprint for those frames. Streaming movies still
 read their index and samples on demand and use the open reader for identity.
+
+The timeline and sequence.renderBar count cached repair frames only while
+the pool holds a matching original decoder. Clearing the pool temporarily
+removes that coverage until a matching source opens again. Render Selection
+can retry uncovered frames. If the movie still differs, the job reports the
+source error and leaves the previous preview on disk for the original media.

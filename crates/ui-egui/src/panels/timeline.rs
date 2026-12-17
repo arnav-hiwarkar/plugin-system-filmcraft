@@ -44,7 +44,7 @@ pub type PeakKey = (ItemId, usize);
 pub struct TlState {
     /// Retain only the last sequence's render spans, without keeping the project alive.
     bar_project: std::sync::Weak<filmcraft_project::Project>,
-    bar: craft_preview_policy::snapshot::Snapshot<(ItemId, u64), filmcraft_engine::previews::BarSpan>,
+    bar: craft_preview_policy::snapshot::Snapshot<(ItemId, u64, u64), filmcraft_engine::previews::BarSpan>,
     /// The active sequence's clip metadata and lazily sampled volume lines.
     clip_index: std::cell::RefCell<Option<std::sync::Arc<model::ClipIndex>>>,
     /// The cached waveform peaks.
@@ -232,10 +232,11 @@ fn render_bar(app: &mut FilmcraftApp, seq: ItemId) -> Vec<RenderSpan> {
         app.tl.bar_project = owner;
     }
     let previews = &app.session.previews;
+    let media = &app.session.media;
     let revision = previews.generation.load(std::sync::atomic::Ordering::Acquire);
     let bar = match &app.holds.render_bar {
         Some(held) => std::sync::Arc::from(held.as_slice()),
-        None => app.tl.bar.read((seq, revision), || previews.bar(project, seq)),
+        None => app.tl.bar.read((seq, revision, media.source_revision()), || previews.bar(media, project, seq)),
     };
     bar.iter()
         .filter_map(|span| {

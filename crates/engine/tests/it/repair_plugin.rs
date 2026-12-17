@@ -518,6 +518,11 @@ fn reopened_decoder_must_match_even_for_a_rendered_shot_with_an_unchanged_stamp(
         let segments = fresh.previews.segments(&project, seq);
         assert!(segments[0].matches_sources(&project, &original));
         assert!(fresh.previews.frame_with_sources(&fresh.media, &project, seq, 1, 1.0, &original).is_some());
+        let revision = fresh.media.source_revision();
+        let bar = fresh.execute("sequence.renderBar", json!({})).unwrap();
+        assert_eq!(bar["segments"][0]["state"], "green");
+        assert_eq!(bar["segments"][0]["renderedFrames"], segments[0].frames);
+        assert!(fresh.execute("sequence.renderSelection", json!({"wait":true})).unwrap()["job"].is_null());
         let proxy = original.source(item).unwrap();
         assert!(proxy.video_origin().is_none());
         let substitute = |_| Some(proxy.clone());
@@ -539,6 +544,16 @@ fn reopened_decoder_must_match_even_for_a_rendered_shot_with_an_unchanged_stamp(
         assert!(!segments[0].matches_sources(&project, &job));
         assert!(fresh.previews.frame_with_sources(&fresh.media, &project, seq, 1, 1.0, &original).is_none());
         assert!(fresh.previews.frame(&fresh.media, &project, seq, 1, 1.0).is_none());
+        assert_ne!(revision, fresh.media.source_revision());
+        let bar = fresh.execute("sequence.renderBar", json!({})).unwrap();
+        assert_ne!(bar["segments"][0]["state"], "green");
+        assert_eq!(bar["segments"][0]["renderedFrames"], 0);
+        assert!(fresh.previews.bar(&fresh.media, &project, seq).iter().all(|span| span.state != filmcraft_engine::previews::BarState::Green));
+        let retry = fresh.execute("sequence.renderSelection", json!({"wait":true})).unwrap();
+        assert_eq!(retry["frames"], segments[0].frames);
+        let job_id = retry["job"].as_u64().unwrap();
+        let failed = fresh.jobs.iter().find(|j| j.id == job_id).unwrap().to_json();
+        assert!(failed["result"]["error"].as_str().unwrap().contains("opened movie"));
         assert!(checked_shot(&fresh).unwrap_err().contains("opened movie"));
         let time = fresh.sequence_rate().tick_of(1);
         let playback = fresh.try_render_program_at(1.0, time).unwrap();

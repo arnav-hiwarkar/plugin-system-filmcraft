@@ -269,6 +269,7 @@ pub(crate) fn set_seam(seam: &'static Seam, run: impl FnOnce() + 'static) {
 /// must also stop an open under `file:{path}|raw:…` from caching over it.
 #[derive(Default)]
 struct Sources {
+    revision: u64,
     cached: HashMap<ItemId, CachedSource>,
     /// Per item, the generation it last changed at.
     changed: HashMap<ItemId, u64>,
@@ -295,6 +296,7 @@ impl Sources {
     }
 
     fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.cached.clear();
         self.changed.clear();
         self.cleared = self.take();
@@ -643,6 +645,7 @@ impl MediaPool {
                 self.offline.write().unwrap_or_else(PoisonError::into_inner).insert(item, Some(status));
             }
         }
+        sources.revision = sources.revision.wrapping_add(1);
         match entry {
             Some(entry) => sources.cached.insert(item, entry),
             None => sources.cached.remove(&item),
@@ -759,6 +762,11 @@ impl MediaPool {
         self.offline.write().unwrap_or_else(PoisonError::into_inner).clear();
         drop(sources);
         self.proxies.write().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// Changes whenever the set of opened originals used to validate preview coverage changes.
+    pub fn source_revision(&self) -> u64 {
+        self.sources.read().unwrap_or_else(PoisonError::into_inner).revision
     }
 
     pub fn cached(&self, item: ItemId) -> Option<SharedSource> {
