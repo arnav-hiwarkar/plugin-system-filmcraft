@@ -22,9 +22,9 @@ neural-voices = ["filmcraft-tts/kokoro", "filmcraft-tts/download", "speech-downl
 [dependencies]
 # `control`: the agent settings saved in the preferences (`integrations`); no UI and no network, every target.
 craft = { workspace = true, features = ["keymap", "control"] }
-craft-field = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "241a2880c267bfb39d33c5c9ac62f2a535c4809d" }
-craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "241a2880c267bfb39d33c5c9ac62f2a535c4809d", default-features = false, features = ["dialogue", "pulse"] }
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "241a2880c267bfb39d33c5c9ac62f2a535c4809d" }
+craft-field = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "9c94ac36b2b9344e544548badc1ea3c040c175b7" }
+craft-plugin-lab = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "9c94ac36b2b9344e544548badc1ea3c040c175b7", default-features = false, features = ["dialogue", "pulse"] }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "9c94ac36b2b9344e544548badc1ea3c040c175b7" }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }
@@ -59,12 +59,12 @@ web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "241a2880c267bfb39d33c5c9ac62f2a535c4809d", optional = true }
+craft-pixel-gpu = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "9c94ac36b2b9344e544548badc1ea3c040c175b7", optional = true }
 dirs = "7"
 
 [dev-dependencies]
 # Only engine tests exercise the pinned SDK template corpus.
-craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "241a2880c267bfb39d33c5c9ac62f2a535c4809d", features = ["author"] }
+craft-plugin-review = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "9c94ac36b2b9344e544548badc1ea3c040c175b7", features = ["author"] }
 filmcraft-testkit = { workspace = true }
 tempfile = "3"
 filmcraft-audio-dsp = { workspace = true, features = ["test-util"] }
