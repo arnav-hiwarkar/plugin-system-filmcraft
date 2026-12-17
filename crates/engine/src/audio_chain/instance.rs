@@ -1,10 +1,15 @@
 use super::*;
 use crate::{PluginReviewStatus, plugin_review::PackageSource};
+use craft_plugin_review::{
+    library::{Catalog, Host},
+    recovery,
+};
 use filmcraft_project::{Param, ParamValue};
 use serde::{Deserialize, Serialize};
 
 const KEY: &str = "craft_audio_instance";
 const LIMIT: usize = 512;
+const SCHEMA: u8 = 1;
 const UNKNOWN: &str = "Unrecognized audio package record. Keep the native sound or replace the chain.";
 const CHANGED: &str = "The package changed. Choose the original ID, version and digest to edit the saved sound.";
 
@@ -32,8 +37,13 @@ impl Saved {
         self.same_id(status) && self.version == status.version && self.digest == status.digest
     }
 
+    pub fn resolve<'a>(&self, catalog: &'a Catalog) -> Recovery<'a> {
+        let saved = recovery::Saved { id: &self.id, version: Some(self.version), digest: &self.digest, schema: self.schema };
+        recovery::resolve(Some(saved), SCHEMA, Host::FilmCraft, catalog)
+    }
+
     pub(super) fn attach(effect: &mut EffectInstance, status: &PluginReviewStatus, wet: u8) -> Result<(), String> {
-        let saved = Self { schema: 1, id: status.id.clone(), version: status.version, digest: status.digest.clone(), wet };
+        let saved = Self { schema: SCHEMA, id: status.id.clone(), version: status.version, digest: status.digest.clone(), wet };
         let text = serde_json::to_string(&saved).map_err(|_| UNKNOWN)?;
         if text.len() > LIMIT {
             return Err(UNKNOWN.into());
@@ -45,11 +55,19 @@ impl Saved {
     fn read(effect: &EffectInstance) -> Result<Option<Self>, String> {
         let Some(param) = effect.param(KEY) else { return Ok(None) };
         let ParamValue::Text(text) = &param.value else { return Err(UNKNOWN.into()) };
-        if text.len() > LIMIT {
+        if text.len() > LIMIT || param.is_animated() {
             return Err(UNKNOWN.into());
         }
+        #[derive(Deserialize)]
+        struct Header {
+            schema: u64,
+        }
+        let header: Header = serde_json::from_str(text).map_err(|_| UNKNOWN)?;
+        if header.schema > u64::from(SCHEMA) {
+            return Err(format!("Audio record v{} needs a newer FilmCraft. Keep the native sound or review a replacement.", header.schema));
+        }
         let saved: Self = serde_json::from_str(text).map_err(|_| UNKNOWN)?;
-        if saved.schema != 1
+        if saved.schema != SCHEMA
             || saved.wet > 100
             || saved.id.len() > 64
             || !saved.id.contains('.')
@@ -86,7 +104,7 @@ impl Consent {
 }
 
 impl Target {
-    fn existing(&self) -> Result<Option<(usize, &EffectInstance)>, String> {
+    pub(super) fn existing(&self) -> Result<Option<(usize, &EffectInstance)>, String> {
         let mut chains = self.clip.effects.iter().enumerate().filter(|(_, e)| e.effect == AUDIO_CHAIN);
         let first = chains.next();
         if chains.next().is_some() {

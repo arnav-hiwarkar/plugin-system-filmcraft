@@ -32,6 +32,79 @@ fn mix(session: &Session, start: i64, n: usize) -> Vec<f32> {
     filmcraft_render::audio::mix_sequence(&session.project, session.active_sequence().unwrap(), start, n, &provider).channels.remove(0)
 }
 
+fn chain(s: &Session) -> &filmcraft_project::EffectInstance {
+    s.active_sequence().unwrap().audio_tracks[0].items[0].effects.iter().find(|e| e.effect == filmcraft_render::audio_fx::AUDIO_CHAIN).unwrap()
+}
+
+fn saved_audio_remains_native(project: &Path, package: &Path, tool: &craft_plugin_review::tool::Tool, start: i64, wet: u8, samples: &[f32]) {
+    use filmcraft_engine::{
+        audio_chain::{Package, Recovery},
+        library::Catalog,
+    };
+    use filmcraft_project::{ParamValue, effect::AUDIO_CHAIN};
+
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path":project})).unwrap();
+    let clip = s.active_sequence().unwrap().audio_tracks[0].items[0].id.0;
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let target = Target::capture(&s).unwrap();
+    let saved = target.saved().unwrap().unwrap();
+    let history = s.history.undo.len();
+    let scan = || Catalog::scan(package.parent().unwrap(), || false).unwrap();
+    assert!(matches!(saved.resolve(&scan()), Recovery::Missing));
+    assert!(target.edit(&mut s, Package::File(package)).is_err());
+    let mut newer = tool.clone();
+    newer.version[2] += 1;
+    std::fs::write(package, newer.pack().unwrap()).unwrap();
+    assert!(matches!(saved.resolve(&scan()), Recovery::Changed));
+    assert!(target.edit(&mut s, Package::File(package)).is_err());
+    assert!(s.plugin_review_status().is_none());
+    assert_eq!(s.history.undo.len(), history);
+    assert_eq!(mix(&s, start, samples.len()), samples);
+
+    std::fs::write(package, tool.pack().unwrap()).unwrap();
+    let duplicate = package.with_file_name("duplicate.craftplugin");
+    std::fs::copy(package, &duplicate).unwrap();
+    assert!(matches!(saved.resolve(&scan()), Recovery::Conflict));
+    std::fs::remove_file(duplicate).unwrap();
+    let report = scan();
+    let Recovery::Current(entry) = saved.resolve(&report) else { panic!() };
+    let review = target.edit(&mut s, Package::Library(entry)).unwrap();
+    assert_eq!(review.saved_wet(), Some(wet));
+    assert!(!review.package().unwrap().status.enabled);
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert!(s.plugin_review_status().is_none());
+    s.execute("file.open", json!({"path":project})).unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    assert!(review.preview(&s, || {}).is_err());
+    assert_eq!(mix(&s, start, samples.len()), samples);
+
+    s.edit_sequence("Load a future audio record", |q, _, _| {
+        let effect = q.audio_tracks[0].items[0].effects.iter_mut().find(|e| e.effect == AUDIO_CHAIN).unwrap();
+        let ParamValue::Text(text) = &mut effect.params.get_mut("craft_audio_instance").unwrap().value else { panic!() };
+        *text = text.replace(r#""schema":1"#, r#""schema":2, "future":[3, 4]"#);
+        Ok(())
+    })
+    .unwrap();
+    let future = chain(&s).clone();
+    let copy = project.with_file_name("future.fcproj");
+    s.execute("file.saveAs", json!({"path":copy})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    s.execute("file.open", json!({"path":copy})).unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let target = Target::capture(&s).unwrap();
+    let Err(reason) = target.saved() else { panic!() };
+    assert!(reason.contains("newer FilmCraft"));
+    assert!(target.edit(&mut s, Package::File(package)).is_err());
+    assert!(s.plugin_review_status().is_none());
+    std::fs::remove_file(package).unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    s.execute("file.open", json!({"path":copy})).unwrap();
+    assert_eq!(chain(&s), &future);
+    assert_eq!(mix(&s, start, samples.len()), samples);
+}
+
 #[test]
 fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -349,6 +422,96 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
 }
 
 #[test]
+fn voice_lift_reopen_keeps_hand_edits_and_replacement_respects_bypass() {
+    use craft_field::audio::{Chain, Stage};
+    use craft_plugin_review::tool::{Command, Tool};
+    use filmcraft_engine::audio_chain::Package;
+    use filmcraft_project::{ParamValue, effect::AUDIO_CHAIN};
+
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("VoiceLift.craftplugin");
+    let tool = Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.voice-lift".into(),
+        version: [1, 0, 0],
+        title: "Voice Lift".into(),
+        command: Command::Audio(Chain {
+            version: 1,
+            stages: vec![
+                Stage::HighPass { hz: 85.0 },
+                Stage::Compressor { threshold_db: -18.0, ratio: 3.0, attack_ms: 8.0, release_ms: 110.0 },
+                Stage::Gain { db: 3.0 },
+                Stage::Clip { ceiling_db: -1.0 },
+            ],
+        }),
+    };
+    let bytes = tool.pack().unwrap();
+    std::fs::write(&package, &bytes).unwrap();
+    let wav = dir.path().join("voice.wav");
+    std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&vec![0.25; 9600], 48000)).unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Dialogue","audio":1,"video":1})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+    let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":0.0})).unwrap()["clips"][0].as_u64().unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let dry = mix(&s, 0, 4800);
+    let review = Target::capture(&s).unwrap().choose(&mut s, &package).unwrap();
+    approved_mix(&s, review, 50).apply(&mut s).unwrap();
+    let saved = dir.path().join("dialogue.fcproj");
+    s.execute("file.saveAs", json!({"path":saved})).unwrap();
+    let after = mix(&s, 0, 4800);
+    assert_ne!(after, dry);
+    std::fs::remove_file(&package).unwrap();
+    saved_audio_remains_native(&saved, &package, &tool, 0, 50, &after);
+    std::fs::write(&package, &bytes).unwrap();
+
+    let review = Target::capture(&s).unwrap().edit(&mut s, Package::File(&package)).unwrap();
+    let stale = approved_mix(&s, review, 75);
+    s.edit_sequence("Adjust native gain", |q, _, _| {
+        let effect = q.audio_tracks[0].items[0].effects.iter_mut().find(|e| e.effect == AUDIO_CHAIN).unwrap();
+        effect.params.get_mut("chain").unwrap().value = ParamValue::Text(r#"{"version":1,"stages":[{"Gain":{"db":-6}}]}"#.into());
+        Ok(())
+    })
+    .unwrap();
+    let manual = chain(&s).clone();
+    let changed = mix(&s, 0, 4800);
+    assert_ne!(changed, after);
+    assert!(stale.apply(&mut s).is_err());
+    s.execute("file.save", json!({})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    s.execute("file.open", json!({"path":saved})).unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    assert!(Target::capture(&s).unwrap().edit(&mut s, Package::File(&package)).is_err());
+    assert!(s.plugin_review_status().is_none());
+    assert_eq!(chain(&s), &manual);
+    assert_eq!(mix(&s, 0, 4800), changed);
+
+    let rack = |s: &Session| s.active_sequence().unwrap().audio_tracks[0].items[0].effects.clone();
+    let index = rack(&s).iter().position(|e| e.effect == AUDIO_CHAIN).unwrap();
+    s.execute("effects.toggleEnabled", json!({"clip":clip,"index":index})).unwrap();
+    s.execute("effects.apply", json!({"clips":[clip],"effect":"mute"})).unwrap();
+    let before = rack(&s);
+    assert!(before.len() > index + 1);
+    let review = Target::capture(&s).unwrap().choose(&mut s, &package).unwrap();
+    approved_mix(&s, review, 100).apply(&mut s).unwrap();
+    let replaced = rack(&s);
+    assert!(!replaced[index].enabled);
+    assert_ne!(replaced[index], before[index]);
+    assert_eq!(&replaced[..index], &before[..index]);
+    assert_eq!(&replaced[index + 1..], &before[index + 1..]);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(rack(&s), before);
+    s.edit_sequence("Duplicate Audio Chain", |q, _, _| {
+        q.audio_tracks[0].items[0].effects.push(manual);
+        Ok(())
+    })
+    .unwrap();
+    let both = rack(&s);
+    assert!(Target::capture(&s).unwrap().choose(&mut s, &package).is_err());
+    assert_eq!(rack(&s), both);
+}
+
+#[test]
 fn spectrum_private_interval_audition_seek_export_and_reopen() {
     use craft_field::spectrum::Spectrum;
     use craft_plugin_review::tool::{Command, Tool};
@@ -466,6 +629,7 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     assert_eq!(std::fs::read(&wav).unwrap(), bytes);
     let saved = dir.path().join("room.fcproj");
     s.execute("file.saveAs", json!({"path":saved})).unwrap();
+    saved_audio_remains_native(&saved, &path, &tool, 48000, 75, &after);
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(mix(&s, 48000, 48000), before);
     let mut fresh = Session::default();

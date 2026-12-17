@@ -4,6 +4,7 @@ use crate::{EngineError, Session};
 use craft_field::audio::{Chain, Format, Stage};
 use craft_field::spectrum::Spectrum;
 pub use craft_plugin_review::PreviewTask;
+pub use craft_plugin_review::recovery::Recovery;
 use craft_plugin_review::{
     library::Entry,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
@@ -119,6 +120,7 @@ impl Target {
 
     pub fn import(&self, s: &Session, path: &Path) -> Result<Consent, String> {
         self.check(s)?;
+        self.existing()?;
         if !path.is_file() {
             return Err("Choose a regular audio chain JSON file.".into());
         }
@@ -151,6 +153,7 @@ impl Target {
 
     fn review_tool(&self, s: &mut Session, offer: ToolOffer) -> Result<Consent, String> {
         let result = (|| {
+            self.existing()?;
             if matches!(&offer.tool.command, Command::Captions { .. } | Command::Markers(_)) {
                 return Err("Open this package with Clip → Captions and Markers.".into());
             }
@@ -488,20 +491,16 @@ impl Preview {
                 return Err(EngineError::Other(STALE.into()));
             }
             let mut effect = self.effect;
-            if self.edit.is_some() {
-                let existing = clip.effects.iter_mut().find(|e| e.effect == AUDIO_CHAIN).ok_or_else(|| EngineError::Other(STALE.into()))?;
+            if let Some((index, prior)) = current.existing().map_err(EngineError::Other)? {
+                let existing = clip.effects.get_mut(index).filter(|e| **e == *prior).ok_or_else(|| EngineError::Other(STALE.into()))?;
                 effect.enabled = existing.enabled;
                 if *existing == effect {
                     return Err(EngineError::Other("This chain is already applied.".into()));
                 }
                 *existing = effect;
-                return Ok(());
+            } else {
+                clip.effects.push(effect);
             }
-            if clip.effects.iter().filter(|e| e.effect == AUDIO_CHAIN).eq([&effect]) {
-                return Err(EngineError::Other("This chain is already applied.".into()));
-            }
-            clip.effects.retain(|e| e.effect != AUDIO_CHAIN);
-            clip.effects.push(effect);
             Ok(())
         })
         .map_err(|e| e.to_string())?;

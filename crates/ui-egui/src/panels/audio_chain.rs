@@ -157,7 +157,7 @@ impl AudioDialog {
                 let scale = preview.before.iter().chain(&preview.after).copied().fold(1.0f32, f32::max);
                 waveform(ui, tl!("Source"), &preview.before, scale);
                 waveform(ui, tl!("With chain"), &preview.after, scale);
-                ui.label(tl!("Apply replaces any audio chain on this entire clip for playback and export."));
+                ui.label(tl!("Apply replaces the Audio Chain on this entire clip for playback and export. A bypassed chain stays bypassed."));
                 if ui.button(tl!("Adjust mix…")).clicked() {
                     self.action = Some(Action::Adjust);
                 }

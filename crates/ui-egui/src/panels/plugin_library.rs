@@ -6,6 +6,7 @@ use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use filmcraft_engine::{
+    audio_chain::Recovery,
     library::{Action, Entry, Host, Library, Route},
     library_panel,
 };
@@ -142,16 +143,24 @@ impl StackDialog for Browser {
                     && !self.library.busy()
                     && let Some(report) = self.library.report()
                 {
-                    if let Some(entry) = report.entries.iter().find(|e| saved.matches(&e.descriptor.status)) {
-                        if entry.panel_eligibility(Host::FilmCraft, &[Route::Audio]).is_err() {
-                            ui.label(tl!("Original package unavailable here. Locate the file directly."));
-                        } else if ui.button(tl!("Review exact match for saved Audio Chain")).clicked() {
-                            action = Some(Action::Review(entry.clone()));
+                    match saved.resolve(report) {
+                        Recovery::Current(entry) if entry.panel_eligibility(Host::FilmCraft, &[Route::Audio]).is_ok() => {
+                            if ui.button(tl!("Review exact match for saved Audio Chain")).clicked() {
+                                action = Some(Action::Review(entry.clone()));
+                            }
                         }
-                    } else if report.entries.iter().any(|e| saved.same_id(&e.descriptor.status)) {
-                        ui.label(tl!("Package version or digest changed. Locate the original or review a replacement."));
-                    } else {
-                        ui.label(tl!("Original package missing from this scan. Choose another folder or locate the file directly."));
+                        Recovery::Conflict => {
+                            ui.label(tl!("Multiple or conflicting copies found. Locate the original file directly."));
+                        }
+                        Recovery::Changed => {
+                            ui.label(tl!("Package version or digest changed. Locate the original or review a replacement."));
+                        }
+                        Recovery::Missing => {
+                            ui.label(tl!("Original package missing from this scan. Choose another folder or locate the file directly."));
+                        }
+                        _ => {
+                            ui.label(tl!("Original package unavailable here. Locate the file directly."));
+                        }
                     }
                 }
             }
