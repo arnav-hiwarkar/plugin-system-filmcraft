@@ -207,6 +207,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("mode.import", "Import", [], None),
     uic!("mode.edit", "Edit", [], None),
     uic!("mode.export", "Export", ["File", "Export"], Some("Cmd+M")),
+    uic!("plugin.delivery", "Delivery Settings…", ["File", "Export"], None),
     uic!("plugin.pictureDialog", "QOI Snapshot…", ["File", "Export"], None),
     uic!("help.discord", "Join the ArtCraft Discord…", ["Help"], None),
     uic!("help.website", "ArtCraft Website", ["Help"], None),
@@ -540,6 +541,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         | "plugin.gradeDialog"
         | "plugin.cardDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "plugin.pictureDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
+        "plugin.delivery" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "file.clearRecent" => !app.session.prefs.general.recent_projects.is_empty(),
         _ if id.starts_with("view.") => crate::panels::monitor_view::enabled(app, id),
         // The Script panel copies its selected rows as a section and pastes text or a section (`route`); the engine's
@@ -1042,6 +1044,10 @@ fn route_command(
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.cues" {
         return crate::panels::cue_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "plugin.delivery" {
+        return crate::panels::delivery_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
     }
     if id == "plugin.audioChain" {
         #[cfg(not(target_arch = "wasm32"))]

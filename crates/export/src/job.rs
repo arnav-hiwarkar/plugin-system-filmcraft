@@ -369,10 +369,16 @@ impl Exporter {
         timed(Stage::Setup, || Self::set_up(project, seq, settings, progress))
     }
 
-    fn set_up(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, progress: &Progress) -> Result<Self> {
-        if !stepped(settings.format) {
-            return Err(ExportError::Unsupported(format!("{} is not a stepped export", settings.format.label())));
+    pub fn probe_mp4_video(project: &Project, seq: ItemId, settings: &ExportSettings) -> Result<(ColorSignal, Option<&'static str>)> {
+        if !matches!(settings.format, Format::H264 | Format::Hevc) || settings.extension() != "mp4" || !crate::available(settings.format) {
+            return Err(ExportError::Unsupported("Choose an available MP4 encoder.".into()));
         }
+        let (resolved, _, _, r) = Self::video_settings(project, seq, settings)?;
+        let (encoder, _) = make_venc(&resolved, r.width, r.height, r.rate)?;
+        Ok((resolved.signal, encoder.hardware()))
+    }
+
+    fn video_settings(project: &Project, seq: ItemId, settings: &ExportSettings) -> Result<(ExportSettings, bool, bool, crate::Resolved)> {
         settings.validate()?;
         let q = project.sequence(seq).ok_or(ExportError::NoSequence)?;
         let pipe = q.settings.color;
@@ -398,6 +404,14 @@ impl Exporter {
         settings.adaptive_bitrate = None;
         let two_pass = settings.video_format() == Format::H264 && settings.bitrate_mode == BitrateMode::Vbr2Pass;
         settings.h264_pass = if two_pass { H264Pass::First } else { H264Pass::Single };
+        Ok((settings, hdr_out, two_pass, r))
+    }
+
+    fn set_up(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, progress: &Progress) -> Result<Self> {
+        if !stepped(settings.format) {
+            return Err(ExportError::Unsupported(format!("{} is not a stepped export", settings.format.label())));
+        }
+        let (settings, hdr_out, two_pass, ..) = Self::video_settings(&project, seq, settings)?;
         let range = export_range(&project, seq, &settings)?;
         let pipe = Pipeline::new(project.clone(), seq, &settings, hdr_out)?;
         let (f0, f1) = frame_span(pipe.rate, range);
