@@ -1,4 +1,4 @@
-//! A consent grant covers exactly two selected video clips and their six-frame handles.
+//! A consent grant covers exactly two selected video clips and their reviewed source ranges.
 pub use crate::plugin_review::Package;
 use crate::{Session, cue_plugin::Target as SequenceTarget};
 use craft_field::frames::{Grid, Wipe};
@@ -6,9 +6,7 @@ use craft_plugin_review::{
     PreviewTask,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
 };
-use filmcraft_project::{
-    ClipId, FileStamp, ItemId, MediaRef, Param, ParamValue, TrackId, TrackItem, Transition, TransitionAlign, TransitionId, effect::package_wipe_def,
-};
+use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef, Param, ParamValue, TrackId, TrackItem, Transition, TransitionId, effect::package_wipe_def};
 use filmcraft_render::{RenderOptions, package_wipe};
 use filmcraft_time::Tick;
 use std::sync::{
@@ -18,7 +16,7 @@ use std::sync::{
 
 const STALE: &str = "The edit, selection or source changed. Review the wipe again.";
 const PAIR: &str = "Select two adjacent video clips on one visible, unlocked track.";
-const HANDLES: &str = "Leave six frames after the outgoing trim and before the incoming trim.";
+const HANDLES: &str = "Insufficient source handles. Shorten the wipe or change its alignment.";
 
 #[derive(Clone, PartialEq)]
 struct Side {
@@ -27,6 +25,7 @@ struct Side {
     path: String,
     stamp: FileStamp,
     label: String,
+    range: [Tick; 2],
 }
 
 impl Side {
@@ -47,7 +46,9 @@ impl Side {
             return Err("Choose enabled, normal-speed clips with frame sampling and no added effects.".into());
         }
         let media = s.project.item(clip.item).and_then(|i| i.as_media()).ok_or(PAIR)?;
-        let MediaRef::File { path } = &media.media else { return Err(PAIR.into()) };
+        let MediaRef::File { path } = &media.media else {
+            return Err(PAIR.into());
+        };
         use filmcraft_media::MediaKind;
         if !matches!(media.info.kind, MediaKind::Movie | MediaKind::Still)
             || media.offline
@@ -63,19 +64,57 @@ impl Side {
         if media.info.kind == MediaKind::Still && stamp.size > crate::media_pool::PROBE_WHOLE_FILE_MAX {
             return Err("Choose stills of at most 64 MiB.".into());
         }
-        let source = |t: Tick| clip.source_in.0.checked_add((t - clip.start).0).map(Tick).ok_or(HANDLES);
-        let lo = source(start)?;
-        let hi = source(end)?;
-        if lo < Tick::ZERO || hi <= lo || (media.info.kind == MediaKind::Movie && hi > media.info.duration) {
-            return Err(HANDLES.into());
-        }
-        Ok(Self { clip: clip.id, item: clip.item, label: format!("{} · source {:.3}–{:.3} s", clip.name, lo.seconds(), hi.seconds()), path, stamp })
+        let movie_end = (media.info.kind == MediaKind::Movie).then_some(media.info.duration);
+        let range = source_range(clip.source_in, clip.start, [start, end], movie_end)?;
+        Ok(Self { clip: clip.id, item: clip.item, label: clip.name.clone(), range, path, stamp })
     }
+}
+
+fn source_range(source_in: Tick, origin: Tick, [start, end]: [Tick; 2], movie_end: Option<Tick>) -> Result<[Tick; 2], String> {
+    let source = |t: Tick| t.0.checked_sub(origin.0).and_then(|delta| source_in.0.checked_add(delta)).map(Tick).ok_or(HANDLES);
+    let lo = source(start)?;
+    let hi = source(end)?;
+    if lo < Tick::ZERO || hi <= lo || movie_end.is_some_and(|limit| hi > limit) {
+        return Err(HANDLES.into());
+    }
+    Ok([lo, hi])
+}
+
+pub use filmcraft_project::TransitionAlign as Alignment;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub frames: i64,
+    pub align: Alignment,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self { frames: 12, align: Alignment::CenterAtCut }
+    }
+}
+
+impl Timing {
+    fn before(self) -> i64 {
+        match self.align {
+            Alignment::StartAtCut => 0,
+            Alignment::CenterAtCut => self.frames / 2,
+            Alignment::EndAtCut => self.frames,
+        }
+    }
+    pub fn offsets(self) -> [i64; 3] {
+        [1, 2, 3].map(|i| (i128::from(self.frames) * i / 4) as i64)
+    }
+}
+
+fn range([lo, hi]: [Tick; 2]) -> String {
+    format!("[{:.6}, {:.6}) s · [{}, {}) ticks", lo.seconds(), hi.seconds(), lo.0, hi.0)
 }
 
 #[derive(Clone, PartialEq)]
 pub struct Target {
     session: SequenceTarget,
+    timing: Timing,
     sequence: ItemId,
     track: TrackId,
     sides: [Side; 2],
@@ -88,6 +127,13 @@ pub struct Target {
 
 impl Target {
     pub fn capture(s: &Session) -> Result<Self, String> {
+        Self::with_timing(s, Timing::default())
+    }
+
+    pub fn with_timing(s: &Session, timing: Timing) -> Result<Self, String> {
+        if timing.frames < 3 {
+            return Err("Use at least three frames for three distinct review samples.".into());
+        }
         let session = SequenceTarget::capture(s)?;
         let q = s.active_sequence().ok_or(PAIR)?;
         q.check()?;
@@ -102,10 +148,16 @@ impl Target {
         }
         let rate = q.settings.frame_rate;
         let cut = rate.frame_at(b.start);
-        let start = rate.tick_of(cut - 6);
-        let end = rate.tick_of(cut + 6);
+        let before = timing.before();
+        let after = timing.frames - before;
+        if before > cut - rate.frame_at(a.start) || after > rate.frame_at(b.end()) - cut {
+            return Err("Shorten the wipe to fit the visible clips or change its alignment.".into());
+        }
+        let first = cut - before;
+        let start = rate.tick_of(first);
+        let end = rate.tick_of(first + timing.frames);
         if rate.tick_of(cut) != b.start || start < a.start || end > b.end() {
-            return Err("Choose a frame-aligned cut with at least six frames on each side.".into());
+            return Err("Choose a frame-aligned cut with enough visible frames for this alignment.".into());
         }
         if track.transitions.iter().any(|tr| tr.start < end && start < tr.end()) {
             return Err("Remove or shorten the overlapping transition first.".into());
@@ -121,23 +173,36 @@ impl Target {
         let sequence = s.renderable_sequence(scale).map_err(|e| e.to_string())?;
         Ok(Self {
             session,
+            timing,
             sequence,
             track: track.id,
             sides: [Side::capture(s, a, start, end)?, Side::capture(s, b, start, end)?],
             media: s.media.last_change(),
             start,
             end,
-            samples: [rate.tick_of(cut - 3), b.start, rate.tick_of(cut + 3)],
+            samples: timing.offsets().map(|offset| rate.tick_of(first + offset)),
             scale,
         })
     }
 
     pub fn label(&self) -> String {
-        format!("{} · {:.3}–{:.3} s\nA  {}\nB  {}", self.session.name(), self.start.seconds(), self.end.seconds(), self.sides[0].label, self.sides[1].label)
+        let [a, b] = &self.sides;
+        let before = self.timing.before();
+        let after = self.timing.frames - before;
+        format!(
+            "{} · {} frames · {}\nA {} · {after} tail frames · source {}\nB {} · {before} head frames · source {}",
+            self.session.name(),
+            self.timing.frames,
+            range([self.start, self.end]),
+            a.label,
+            range(a.range),
+            b.label,
+            range(b.range)
+        )
     }
 
     pub fn check(&self, s: &Session) -> Result<(), String> {
-        if self != &Self::capture(s)? {
+        if self != &Self::with_timing(s, self.timing)? {
             return Err(STALE.into());
         }
         Ok(())
@@ -192,7 +257,7 @@ impl Consent {
             duration: target.end - target.start,
             from: Some(a.clip),
             to: Some(b.clip),
-            align: TransitionAlign::CenterAtCut,
+            align: target.timing.align,
             reverse: false,
         };
         let progress = Arc::new(AtomicUsize::new(0));
@@ -251,7 +316,7 @@ impl Preview {
         self.grant.check(&s.plugin_review, &self.target)
     }
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
-        let current = Target::capture(s)?;
+        let current = Target::with_timing(s, self.target.timing)?;
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let media = s.media.clone();
         let services = s.services.clone();
@@ -266,5 +331,18 @@ impl Preview {
         s.sync_persistence();
         s.previews.live.publish_project(s.project.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movie_handles_include_the_last_available_tick_but_never_extend_it() {
+        let range = |start, end| source_range(Tick(9), Tick(30), [Tick(start), Tick(end)], Some(Tick(19)));
+        assert_eq!(range(21, 40).unwrap(), [Tick::ZERO, Tick(19)]);
+        assert!(range(20, 40).is_err());
+        assert!(range(21, 41).is_err());
     }
 }

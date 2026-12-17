@@ -3,7 +3,7 @@ use craft_field::frames::Wipe;
 use craft_plugin_review::tool::{Command, Tool};
 use filmcraft_engine::{
     Session,
-    wipe_plugin::{Package, Preview, Target},
+    wipe_plugin::{Alignment, Package, Preview, Target, Timing},
 };
 use filmcraft_time::Tick;
 use serde_json::json;
@@ -42,8 +42,12 @@ fn scene(dir: &Path) -> Session {
 }
 
 fn review(s: &mut Session, dir: &Path) -> Preview {
+    timed_review(s, dir, Timing::default())
+}
+
+fn timed_review(s: &mut Session, dir: &Path, timing: Timing) -> Preview {
     let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let consent = Target::capture(s).unwrap().open(s, Package::File(&dir.join("wipe.craftplugin"))).unwrap();
+    let consent = Target::with_timing(s, timing).unwrap().open(s, Package::File(&dir.join("wipe.craftplugin"))).unwrap();
     assert!(!consent.package().status.enabled);
     let (tx, rx) = mpsc::channel();
     let job = consent
@@ -150,4 +154,38 @@ fn checked_render_reads_each_source_clock_and_refuses_a_missing_handle() {
     assert_eq!(*sources[0].times.lock().unwrap(), vec![Tick::from_units(1, 1)]);
     assert_eq!(*sources[1].times.lock().unwrap(), vec![Tick::from_units(1, 2)]);
     assert!(render(&|id| if id == clips[0].item { provider.source(id) } else { None }).is_err());
+}
+
+#[test]
+fn asymmetric_wipes_use_only_the_required_handle_and_revoke_prior_review() {
+    for (align, before) in [(Alignment::StartAtCut, 0), (Alignment::CenterAtCut, 3), (Alignment::EndAtCut, 7)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = scene(dir.path());
+        let timing = Timing { frames: 7, align };
+        let rate = s.sequence_rate();
+        s.edit_sequence("Leave just the reviewed head", |q, _, _| {
+            q.video_tracks[0].items[1].source_in = rate.tick_of(before);
+            Ok(())
+        })
+        .unwrap();
+        let history = s.history.undo.len();
+        assert!(Target::with_timing(&s, Timing { frames: before + 1, align: Alignment::EndAtCut }).is_err());
+        assert!(Target::with_timing(&s, Timing { frames: 26, align: Alignment::StartAtCut }).is_err());
+        let old = timed_review(&mut s, dir.path(), Timing { frames: 4, align: Alignment::StartAtCut });
+        let preview = timed_review(&mut s, dir.path(), timing);
+        assert!(old.apply(&mut s).is_err());
+        let samples = preview.samples().to_vec();
+        preview.apply(&mut s).unwrap();
+        assert_eq!(s.history.undo.len(), history + 1);
+        let transition = &s.active_sequence().unwrap().video_tracks[0].transitions[0];
+        assert_eq!(transition.align, align);
+        assert_eq!(transition.start, rate.tick_of(25 - before));
+        assert_eq!(transition.duration, rate.tick_of(7));
+        for (offset, (_, pixels)) in [1, 3, 5].into_iter().zip(samples) {
+            let rendered = s.try_render_program_at(1.0, rate.tick_of(25 - before + offset)).unwrap();
+            assert_eq!(rendered.over_black_rgba8(), pixels);
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        assert!(s.active_sequence().unwrap().video_tracks[0].transitions.is_empty());
+    }
 }

@@ -3,7 +3,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::wipe_plugin::{Consent, Job, Package, Preview, Target};
+use filmcraft_engine::wipe_plugin::{Alignment, Consent, Job, Package, Preview, Target, Timing};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -19,12 +19,15 @@ enum Step {
 enum Action {
     Choose,
     Browse,
+    Timing(Timing),
     Allow,
     Stop,
 }
 
 struct WipeDialog {
-    target: Target,
+    sequence: filmcraft_engine::cue_plugin::Target,
+    target: Result<Target, String>,
+    timing: Timing,
     step: Step,
     browser: Option<super::plugin_library::Ticket>,
     action: Option<Action>,
@@ -33,10 +36,11 @@ struct WipeDialog {
 
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
     super::plugin_library::begin(app, ctx);
-    let target = Target::capture(&app.session)?;
+    let sequence = filmcraft_engine::cue_plugin::Target::capture(&app.session)?;
+    let target = Target::capture(&app.session);
     super::dialogs::host(ctx).with(|host| {
         if host.get::<WipeDialog>().is_none() {
-            host.open(WipeDialog { target, browser: None, step: Step::Choose, action: None, error: None });
+            host.open(WipeDialog { sequence, target, timing: Timing::default(), browser: None, step: Step::Choose, action: None, error: None });
         }
     });
     Ok(json!({"dialog":"plugin.wipe"}))
@@ -49,7 +53,34 @@ impl WipeDialog {
 
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(480.);
-        ui.strong(self.target.label());
+        if matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) {
+            let mut timing = self.timing;
+            ui.horizontal(|ui| {
+                let label = ui.label(tl!("Duration in frames"));
+                ui.add(egui::DragValue::new(&mut timing.frames).range(3..=i64::from(i32::MAX))).labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut timing.align, Alignment::StartAtCut, tl!("Start at cut"));
+                ui.selectable_value(&mut timing.align, Alignment::CenterAtCut, tl!("Center at cut"));
+                ui.selectable_value(&mut timing.align, Alignment::EndAtCut, tl!("End at cut"));
+            });
+            if timing != self.timing {
+                self.action = Some(Action::Timing(timing));
+                return;
+            }
+            if !matches!(self.step, Step::Choose) {
+                ui.label(tl!("Changing timing clears the package and approval."));
+            }
+        }
+        match &self.target {
+            Ok(target) => {
+                ui.strong(target.label());
+            }
+            Err(reason) => {
+                ui.label(self.error.as_deref().unwrap_or(reason));
+                return;
+            }
+        }
 
         if let Some(error) = &self.error {
             ui.label(error.as_str());
@@ -76,21 +107,23 @@ impl WipeDialog {
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
                 ui.label(consent.settings());
-                ui.label(tl!("Read both clips including six frames of each handle. Preview three frames of this track over black. Apply adds a centered 12-frame video transition."));
+                ui.label(tl!("Read both clips over the listed ranges. Preview three frames of this track over black."));
                 if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
             Step::Ready(_, textures) => {
                 ui.columns(3, |columns| {
-                    for ((col, texture), percent) in columns.iter_mut().zip(textures.iter()).zip([25, 50, 75]) {
-                        col.label(format!("{percent}%"));
+                    for ((col, texture), offset) in columns.iter_mut().zip(textures.iter()).zip(self.timing.offsets()) {
+                        col.label(tlf!("Frame +{offset}", offset));
                         col.add(
-                            egui::Image::from_texture(texture).max_size(egui::vec2(col.available_width(), 150.0)).alt_text(tlf!("Wipe at {percent}%", percent)),
+                            egui::Image::from_texture(texture)
+                                .max_size(egui::vec2(col.available_width(), 150.0))
+                                .alt_text(tlf!("Wipe at frame +{offset}", offset)),
                         );
                     }
                 });
-                ui.label(tl!("Apply adds this 12-frame wipe in one undo step. Audio stays unchanged."));
+                ui.label(tl!("Apply adds this wipe in one undo step. Audio stays unchanged."));
             }
             Step::Choose => {
                 ui.label(tl!("Choose a Wipe package for this edit."));
@@ -108,13 +141,16 @@ impl WipeDialog {
         if matches!(self.step, Step::Stale) {
             return Ok(());
         }
-        if let Err(e) = self.target.check(&app.session) {
+        if let Err(e) = self.sequence.check(&app.session).and_then(|()| match &self.target {
+            Ok(target) => target.check(&app.session),
+            Err(_) => Ok(()),
+        }) {
             self.step = Step::Stale;
             self.action = None;
             return Err(e);
         }
         if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
-            self.step = Step::Review(Box::new(self.target.open(&mut app.session, Package::Library(&entry))?));
+            self.step = Step::Review(Box::new(self.target.as_ref().map_err(Clone::clone)?.open(&mut app.session, Package::Library(&entry))?));
             ctx.request_repaint();
         }
         if let Some(action) = self.action.take() {
@@ -126,6 +162,11 @@ impl WipeDialog {
             ctx.request_repaint();
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
+                Action::Timing(timing) => {
+                    app.session.clear_plugin_review();
+                    self.timing = timing;
+                    self.target = Target::with_timing(&app.session, timing);
+                }
                 Action::Browse => {
                     app.session.clear_plugin_review();
                     self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Transition));
@@ -159,7 +200,9 @@ impl WipeDialog {
                 };
                 ctx.request_repaint();
                 self.step = match answer {
-                    Picked::Paths(paths) if paths.len() == 1 => Step::Review(Box::new(self.target.open(&mut app.session, Package::File(&paths[0]))?)),
+                    Picked::Paths(paths) if paths.len() == 1 => {
+                        Step::Review(Box::new(self.target.as_ref().map_err(Clone::clone)?.open(&mut app.session, Package::File(&paths[0]))?))
+                    }
                     Picked::Cancelled => Step::Choose,
                     Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
                     _ => return Err(tl!("Choose one local file.").into()),
