@@ -7,8 +7,9 @@
 //! Counting Leader beeps last one source frame at each second mark. Use exact audio sample
 //! positions and the rational source frame rate for the gate, without rounded timestamp boundaries.
 
+use craft_field::pattern::{Motion, Prepared};
 use std::f32::consts::{PI, TAU};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use filmcraft_color::ColorInfo;
 use filmcraft_frame::{AudioBuffer, VideoFrame};
@@ -57,11 +58,40 @@ pub enum Generator {
     TransparentVideo,
     CountingLeader,
     Demo(DemoScene),
+    TileMotion(#[serde(deserialize_with = "read_motion")] Box<Motion>),
     /// Pure audio tone (Hz, dBFS).
     Tone {
         hz: f32,
         db: f32,
     },
+}
+
+fn read_motion<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Box<Motion>, D::Error> {
+    let motion = Motion::deserialize(d)?;
+    motion.validate().map_err(serde::de::Error::custom)?;
+    Ok(Box::new(motion))
+}
+
+pub fn loop_duration([w, h]: [u32; 2], rate: FrameRate, frames: u16) -> std::result::Result<Tick, &'static str> {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 8_847_360 {
+        return Err("Use a loop canvas of 1 to 8,847,360 pixels.");
+    }
+    if !(2..=1800).contains(&frames)
+        || !(1..=i64::from(u32::MAX)).contains(&rate.num)
+        || !(1..=i64::from(u32::MAX)).contains(&rate.den)
+        || rate.as_f64() > 1000.0
+    {
+        return Err("Invalid loop duration or frame rate.");
+    }
+    let duration = rate.tick_of(i64::from(frames));
+    if duration > Tick::MAX || rate.frame_at(duration) != i64::from(frames) {
+        return Err("Loop duration exceeds the project time range.");
+    }
+    Ok(duration)
+}
+
+fn motion_error(message: &'static str) -> MediaError {
+    if crate::cancel::cancelled() { MediaError::Cancelled } else { MediaError::Decode(message.into()) }
 }
 
 impl Generator {
@@ -72,6 +102,7 @@ impl Generator {
             Generator::BlackVideo => "Black Video".into(),
             Generator::TransparentVideo => "Transparent Video".into(),
             Generator::CountingLeader => "Universal Counting Leader".into(),
+            Generator::TileMotion(_) => "Generated Loop".into(),
             Generator::Demo(d) => d.file_name().into(),
             Generator::Tone { hz, .. } => format!("Tone {hz} Hz"),
         }
@@ -88,6 +119,7 @@ impl Generator {
 pub struct GeneratorSource {
     pub generator: Generator,
     info: MediaInfo,
+    prepared: OnceLock<Prepared>,
     cache: FrameCache<(i64, u16)>,
 }
 
@@ -104,7 +136,7 @@ impl GeneratorSource {
             },
             pixel_format: "RGBA 8-bit".into(),
             color: ColorInfo::SRGB_FULL,
-            has_alpha: matches!(generator, Generator::TransparentVideo),
+            has_alpha: matches!(generator, Generator::TransparentVideo | Generator::TileMotion(_)),
             bitrate: None,
             hdr: None,
             color_assumed: None,
@@ -124,7 +156,8 @@ impl GeneratorSource {
             drop_frame_timecode: false,
             file_size: None,
         };
-        Self { generator, info, cache: FrameCache::new(256 << 20) }
+        let budget = if matches!(generator, Generator::TileMotion(_)) { 36 } else { 256 };
+        Self { generator, info, prepared: OnceLock::new(), cache: FrameCache::new(budget << 20) }
     }
 
     pub fn with_name(mut self, name: &str) -> Self {
@@ -159,6 +192,27 @@ impl MediaSource for GeneratorSource {
         let bucket = (scale * 64.0).round() as u16;
         let s = bucket as f32 / 64.0;
         let (w, h) = (((v.width as f32 * s).round() as u32).max(2), ((v.height as f32 * s).round() as u32).max(2));
+        if let Generator::TileMotion(motion) = &self.generator {
+            let canvas = [v.width, v.height];
+            if loop_duration(canvas, rate, motion.frames).map_err(motion_error)? != self.info.duration {
+                return Err(MediaError::Decode("Inconsistent loop duration.".into()));
+            }
+            let size = [w.min(v.width), h.min(v.height)];
+            let draw = || {
+                if self.prepared.get().is_none() {
+                    let prepared = motion.prepare(crate::cancel::cancelled).map_err(motion_error)?;
+                    let _ = self.prepared.set(prepared);
+                }
+                let prepared = self.prepared.get().ok_or_else(|| motion_error("Loop preparation failed."))?;
+                let mut pixels = vec![0; size[0] as usize * size[1] as usize * 4];
+                prepared.render_rgba8(frame as u64, canvas, size, &mut pixels, crate::cancel::cancelled).map_err(motion_error)?;
+                Ok(Arc::new(VideoFrame::rgba8(size[0], size[1], pixels).with_pts(rate.tick_of(frame))))
+            };
+            if size[0] * size[1] < 65536 {
+                return draw();
+            }
+            return self.cache.get_or_insert_with((frame, bucket), draw);
+        }
         let t = rate.tick_of(frame).seconds() as f32;
         self.cache.get_or_insert_with((frame, bucket), || {
             let px = render(&self.generator, w, h, t, frame, rate)?;
@@ -322,12 +376,20 @@ pub fn render(g: &Generator, w: u32, h: u32, t: f32, frame: i64, rate: FrameRate
     if pixels > MAX_GENERATOR_PIXELS {
         return Err(MediaError::Decode(format!("generator frame has {pixels} pixels; limit is {MAX_GENERATOR_PIXELS}")));
     }
+    if let Generator::TileMotion(motion) = g {
+        loop_duration([w, h], rate, motion.frames).map_err(motion_error)?;
+    }
     let (wu, hu) = (w as usize, h as usize);
     let len = wu.checked_mul(hu).and_then(|n| n.checked_mul(4)).ok_or_else(|| MediaError::Decode("generator frame byte count overflows".into()))?;
     let mut px = Vec::new();
     px.try_reserve_exact(len).map_err(|_| MediaError::Decode("cannot allocate generator frame".into()))?;
     px.resize(len, 0);
     match g {
+        Generator::TileMotion(motion) => motion
+            .prepare(crate::cancel::cancelled)
+            .map_err(motion_error)?
+            .render_rgba8(frame.max(0) as u64, [w, h], [w, h], &mut px, crate::cancel::cancelled)
+            .map_err(motion_error)?,
         Generator::BarsAndTone => bars(&mut px, wu, hu),
         Generator::ColorMatte { color } => {
             let c = [(color[0] * 255.0) as u8, (color[1] * 255.0) as u8, (color[2] * 255.0) as u8, (color[3] * 255.0) as u8];

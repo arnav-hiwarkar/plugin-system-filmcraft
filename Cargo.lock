@@ -4448,6 +4448,7 @@ dependencies = [
  "craft-doc",
  "craft-dpx",
  "craft-exr",
+ "craft-field",
  "craft-hdr",
  "craft-image-codecs",
  "craft-media",

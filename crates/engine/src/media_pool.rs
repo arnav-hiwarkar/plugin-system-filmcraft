@@ -379,6 +379,9 @@ pub fn media_key(m: &MediaClip) -> String {
             Some(r) => format!("file:{path}|raw:{r:?}"),
             None => format!("file:{path}"),
         },
+        MediaRef::Generator(g @ filmcraft_media::Generator::TileMotion(_)) => {
+            format!("generator:{g:?}:{:?}", m.info.video.as_ref().map(|v| (v.width, v.height, v.frame_rate)))
+        }
         MediaRef::Generator(g) => format!("generator:{g:?}"),
     }
 }
@@ -388,6 +391,9 @@ pub fn media_key(m: &MediaClip) -> String {
 /// Settings of the day it was made baked in, and for a stale proxy ([`MediaClip::proxy_is_stale`]),
 /// made from another file than the one export reads.
 fn proxy_in_use(m: &MediaClip, on: bool) -> Option<&str> {
+    if matches!(&m.media, MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))) {
+        return None;
+    }
     match &m.proxy {
         Some(MediaRef::File { path }) if on && !m.offline && !filmcraft_media::still::dng::is_camera_raw(&m.info) && !m.proxy_is_stale() => Some(path),
         _ => None,

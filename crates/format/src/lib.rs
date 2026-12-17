@@ -123,6 +123,21 @@ pub fn decode(bytes: &[u8]) -> Result<Loaded, FormatError> {
 /// Refuse an item that can't be opened.
 fn check_item(item: &filmcraft_project::ProjectItem) -> Result<(), FormatError> {
     let name = &item.name;
+    if let Some(media) = item.as_media()
+        && let filmcraft_project::MediaRef::Generator(filmcraft_media::Generator::TileMotion(motion)) = &media.media
+    {
+        let invalid = || FormatError::Corrupt(format!("Invalid generated loop in `{name}`."));
+        let video = media.info.video.as_ref().ok_or_else(invalid)?;
+        let duration = filmcraft_media::generators::loop_duration([video.width, video.height], video.frame_rate, motion.frames).map_err(|_| invalid())?;
+        if duration != media.info.duration
+            || media.info.kind != filmcraft_media::MediaKind::Synthetic
+            || media.info.has_audio()
+            || !video.has_alpha
+            || media.proxy.is_some()
+        {
+            return Err(invalid());
+        }
+    }
     match &item.kind {
         filmcraft_project::ItemKind::Media(media) => match &media.info.video {
             Some(video) if (video.width, video.height) != (0, 0) => {

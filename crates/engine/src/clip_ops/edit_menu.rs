@@ -105,7 +105,12 @@ pub(super) fn consolidate_duplicates(s: &mut Session, _: &Value) -> Result<Value
             } else {
                 None
             };
-            let shape = (m.info.video.is_some(), m.info.has_audio(), m.info.duration, generator_rate);
+            let canvas = if matches!(&m.media, MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))) {
+                m.info.video.as_ref().map(|v| (v.width, v.height, v.frame_rate, v.par))
+            } else {
+                None
+            };
+            let shape = (m.info.video.is_some(), m.info.has_audio(), m.info.duration, generator_rate, canvas);
             let key = serde_json::to_string(&(&m.media, &m.interpret, m.offline, shape)).unwrap_or_default();
             groups.entry(key).or_default().push(it.id);
         }
