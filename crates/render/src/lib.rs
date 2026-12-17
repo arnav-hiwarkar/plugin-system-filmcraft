@@ -60,6 +60,10 @@ pub trait SourceProvider: Sync {
         self.source(item)
     }
 
+    /// Interactive rendering tolerates missing layers. Checked renders must
+    /// reject the entire composite, even when another track covers the gap.
+    fn frame_failure(&self, _reason: &'static str) {}
+
     fn repair_failure(&self, clip: ClipId, error: &str) {
         log::warn!("Temporal Repair on clip {}: {error}", clip.0);
     }
@@ -150,7 +154,10 @@ fn monitor_bytes(canvas: Canvas) -> (usize, usize, Vec<u8>) {
 
 /// Render sequence `seq_id` at timeline time `t`.
 pub fn render_sequence(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider) -> Image {
-    let Some(seq) = project.sequence(seq_id) else { return Image::new(1, 1) };
+    let Some(seq) = project.sequence(seq_id) else {
+        sources.frame_failure("The sequence is unavailable.");
+        return Image::new(1, 1);
+    };
     render_seq(project, seq, t, opts, sources)
 }
 
@@ -269,6 +276,7 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
     let (w, h) = output_size(seq, opts.scale);
     let mut canvas = Canvas::new(w, h);
     if opts.depth > MAX_NEST_DEPTH {
+        sources.frame_failure("The sequence nesting limit was exceeded.");
         return canvas;
     }
     let tc = format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
@@ -672,7 +680,11 @@ fn item_layer_with_review(
     let repair_effect = repair::enabled(item).filter(|_| opts.effects);
     let optical = repair_effect.is_some() || require_online || review.is_some() || (opts.effects && optics::enabled_on(item));
     let Some(src_size) = source_size(project, item.item) else {
-        return if optical { Err("The optical clip's source size is unavailable.".into()) } else { Ok(None) };
+        if optical {
+            return Err("The optical clip's source size is unavailable.".into());
+        }
+        sources.frame_failure("The clip's source size is unavailable.");
+        return Ok(None);
     };
     let motion = motion_matrix(seq, item, src_size, source_par(project, item.item), mt);
     let motion = if opts.effects { reframe_cover(seq, item, src_size, motion) } else { motion };
@@ -680,7 +692,11 @@ fn item_layer_with_review(
     let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
     let want = (lin * opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
     let Some(pi) = project.item(item.item) else {
-        return if optical { Err("The optical clip's media item is missing.".into()) } else { Ok(None) };
+        if optical {
+            return Err("The optical clip's media item is missing.".into());
+        }
+        sources.frame_failure("The clip's media item is missing.");
+        return Ok(None);
     };
     let media_clip = matches!(pi.kind, ItemKind::Media(_) | ItemKind::Subclip { .. });
     if optical {
@@ -702,7 +718,10 @@ fn item_layer_with_review(
     let plain_media = media_clip && !(opts.effects && item.has_standard_effects()) && !item.effect("opacity").is_some_and(|e| e.enabled && !e.masks.is_empty());
     let mut fetched = None;
     if allow_region && plain_media && !optical {
-        let Ok((src, frame, n)) = media_frame(item, t, sources, MediaDecode { want, src_size, optical }) else { return Ok(None) };
+        let Ok((src, frame, n)) = media_frame(item, t, sources, MediaDecode { want, src_size, optical }) else {
+            sources.frame_failure("A clip frame could not be decoded.");
+            return Ok(None);
+        };
         let (lw, lh) = frame.decimated_size(n);
         let px_scale = lw as f32 / src_size.0.max(1) as f32;
         let m =
@@ -723,7 +742,7 @@ fn item_layer_with_review(
         media_layer(project, seq, item, t, sources, MediaDecode { want, src_size, optical }).map_err(|error| error.to_string())?
     } else {
         let layer = match fetched {
-            Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want, false).ok(),
+            Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { sources, src: &src, frame: &frame, n }, want, false).ok(),
             None => base_layer(project, seq, item, t, opts, sources, want),
         };
         let Some(layer) = layer else { return Ok(None) };
@@ -850,6 +869,7 @@ pub(crate) fn video_source_time(item: &TrackItem, t: Tick, media_rate: filmcraft
 /// A decoded media frame with the source it came from and its decode index.
 #[derive(Clone, Copy)]
 struct MediaFrame<'a> {
+    sources: &'a dyn SourceProvider,
     src: &'a SharedSource,
     frame: &'a VideoFrame,
     n: usize,
@@ -858,7 +878,7 @@ struct MediaFrame<'a> {
 /// The linear image of a media clip's `frame`, colour managed, and blended (or, with Optical Flow,
 /// motion interpolated) with the next frame when the clip's speed asks for it.
 fn media_image(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, mf: MediaFrame<'_>, want: f32, optical: bool) -> filmcraft_media::Result<Image> {
-    let MediaFrame { src, frame, n } = mf;
+    let MediaFrame { sources, src, frame, n } = mf;
     if optical {
         optics::admit(frame.width, frame.height).map_err(|error| MediaError::Unsupported(error.into()))?;
     }
@@ -871,7 +891,10 @@ fn media_image(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, mf:
             }
             Ok(_) if optical => return Err(MediaError::Decode("The interpolation frames have different dimensions.".into())),
             Err(error) if optical => return Err(error),
-            _ => img,
+            _ => {
+                sources.frame_failure("A clip frame could not be interpolated.");
+                img
+            }
         },
         None => img,
     })
@@ -886,7 +909,7 @@ fn media_layer(
     decode: MediaDecode,
 ) -> filmcraft_media::Result<Image> {
     let (src, frame, n) = media_frame(item, t, sources, decode)?;
-    media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, decode.want, decode.optical)
+    media_image(project, seq, item, t, MediaFrame { sources, src: &src, frame: &frame, n }, decode.want, decode.optical)
 }
 
 /// A track item's picture at timeline `t` before any effect (decoded, colour managed, frame
@@ -913,6 +936,8 @@ pub(crate) fn base_layer(
                 Err(error) => {
                     if optical {
                         optics::report_failure(sources, item.id, &error.to_string());
+                    } else {
+                        sources.frame_failure("A clip frame could not be decoded.");
                     }
                     return None;
                 }

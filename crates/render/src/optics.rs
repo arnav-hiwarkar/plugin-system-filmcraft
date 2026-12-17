@@ -157,6 +157,10 @@ pub fn checked_frame<T>(sources: &dyn SourceProvider, render: impl FnOnce(&dyn S
             self.original.repair_source(item)
         }
 
+        fn frame_failure(&self, reason: &'static str) {
+            self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| reason.into());
+        }
+
         fn repair_failure(&self, clip: ClipId, error: &str) {
             self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Temporal Repair on clip {}: {error}", clip.0));
         }

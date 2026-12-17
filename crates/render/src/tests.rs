@@ -50,6 +50,36 @@ fn place(p: &mut Project, seq: ItemId, track: usize, item: ItemId, start_f: i64,
 }
 
 #[test]
+fn checked_frame_rejects_a_failed_nested_layer_even_when_the_background_renders() {
+    struct Broken(SharedSource);
+    impl MediaSource for Broken {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            self.0.info()
+        }
+        fn video_frame(&self, _: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+            Err(MediaError::Decode("private decoder detail".into()))
+        }
+        fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            self.0.audio(start, frames, rate)
+        }
+    }
+
+    let (mut p, red, ocean, outer, mut map) = setup();
+    let inner = p.new_sequence("inner", SequenceSettings { width: 320, height: 180, frame_rate: FrameRate::FPS_24, ..Default::default() }, 1, 1, None);
+    place(&mut p, inner, 0, ocean, 0, 48);
+    place(&mut p, outer, 0, red, 0, 48);
+    place(&mut p, outer, 1, inner, 0, 48);
+    let render = |sources: &dyn SourceProvider| render_sequence(&p, outer, Tick::ZERO, RenderOptions::default(), sources);
+    assert!(optics::checked_frame(&map, render).is_ok());
+    let source = map.0.remove(&ocean).unwrap();
+    assert!(optics::checked_frame(&map, render).is_err());
+    map.0.insert(ocean, Arc::new(Broken(source)));
+    assert!(render(&map).get(160, 90)[0] > 0.99);
+    let error = optics::checked_frame(&map, render).unwrap_err();
+    assert!(!error.contains("private decoder detail"));
+}
+
+#[test]
 fn composites_tracks_and_opacity() {
     let (mut p, red, ocean, seq, map) = setup();
     place(&mut p, seq, 0, ocean, 0, 48);
