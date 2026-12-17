@@ -1,0 +1,24 @@
+# Generate Loop
+
+1. Open a sequence with an unlocked video track. Show the destination bin in the Project panel.
+2. Choose **Clip → Generate Loop…** (`plugin.generateLoop`). Choose a local
+   `.craftplugin` file or **Browse local plug-ins…** and select a loop.
+3. Check the sequence size and frame rate, bin, package ID, version, digest,
+   permission, duration and tile travel. **Allow once and preview** renders a
+   private sample. Drag **Loop frame** to seek from frame zero through the last
+   frame. Stop or close the dialog to discard the preview.
+4. **Add to Bin** creates one silent media item. Undo removes it in one step.
+   Place it on the timeline yourself. Put copies end to end for more cycles.
+
+Changing the document, selection or destination during review can invalidate
+the preview. Reopen the dialog and review again if the package changes.
+The editor checks the local package during review and before adding the item.
+The project saves the native motion settings, so reopening, seeking and
+exporting the item need no package, footage or generated image files.
+
+A cycle spans 2–1,800 frames at the original sequence rate. The source uses
+the sequence canvas up to 8,847,360 pixels, a tile of 8–512 pixels on each
+axis and up to eight whole tiles of travel per axis in either direction.
+Review keeps one frame at up to 384 pixels on its longest side. Playback
+reuses a prepared tile per open source and caches at most 36 MiB of frames
+per source. Smaller frames below 65,536 pixels bypass that cache.
