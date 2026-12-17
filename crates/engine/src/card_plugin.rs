@@ -1,7 +1,7 @@
 //! One desktop review for one existing template instance. Only the host sees the graphic.
 use crate::plugin_review::PackageSource;
 use crate::{EngineError, Session};
-use craft_plugin_review::card::CardGrant;
+use craft_plugin_review::card::{CardGrant, CardRequest};
 pub use craft_plugin_review::card::{CardOffer, Values};
 use filmcraft_project::{
     ClipId, ItemId, ItemKind, ParamValue, Project, TrackId, TrackItem, TrackKind, graphic,
@@ -232,7 +232,7 @@ pub struct Enabled {
     binding: Binding,
     grant: CardGrant<Binding>,
     original: Values,
-    preview: Option<(Values, u64)>,
+    preview: Option<(CardRequest, u64)>,
 }
 
 pub struct Frame {
@@ -262,13 +262,14 @@ impl Enabled {
 
     pub fn preview(&mut self, s: &Session, values: &Values) -> Result<Frame, String> {
         self.preview = None;
+        self.grant.invalidate_preview();
         let live = self.current(s)?;
-        let proposal = self.grant.propose(&s.plugin_review, &live, values)?;
-        if proposal == self.original {
+        let proposal = self.grant.begin_preview(&s.plugin_review, &live, values)?;
+        if proposal.values() == &self.original {
             return Err("No properties would change.".into());
         }
         let mut item = live.target.item(s)?.clone();
-        live.write(&mut item, &proposal)?;
+        live.write(&mut item, proposal.values())?;
         let canvas = live.target.canvas;
         let mt = item.effect_time_at(live.target.time);
         for (_, spec) in graphic_clip::item_layer_specs(&item, mt, canvas) {
@@ -301,14 +302,14 @@ impl Enabled {
 
     pub fn apply(mut self, s: &mut Session, values: &Values) -> Result<(), String> {
         let (proposal, fonts) = self.preview.take().ok_or("Preview first.")?;
-        if &proposal != values || fonts != filmcraft_text::fonts::generation() {
+        if proposal.values() != values || fonts != filmcraft_text::fonts::generation() {
             return Err("Values or fonts changed. Preview again.".into());
         }
         let live = self.current(s)?;
-        self.grant.finish_preview(&s.plugin_review, &live, &proposal)?;
+        self.grant.finish_request(&s.plugin_review, &live, &proposal)?;
         s.edit_sequence("Fill Template", move |q, _, _| {
             let (_, item) = q.find_item_mut(live.target.clip).ok_or_else(|| EngineError::Other(STALE.into()))?;
-            live.write(item, &proposal).map_err(EngineError::Other)?;
+            live.write(item, proposal.values()).map_err(EngineError::Other)?;
             // Session::edit cleans orphan transitions on every touched sequence.
             // Refuse any such incidental deletion before publishing the copy.
             for track in q.all_tracks_mut().filter(|t| !t.transitions.is_empty()) {
