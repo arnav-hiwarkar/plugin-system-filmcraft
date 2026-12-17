@@ -193,16 +193,19 @@ struct Binding {
 
 pub struct Package {
     path: PathBuf,
-    review: Review,
     offer: CardOffer,
 }
 
 impl Package {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let mut review = Review::default();
-        review.import_file(path)?;
-        let offer = review.card_offer()?;
-        Ok(Self { path: path.to_owned(), review, offer })
+    pub fn load(s: &mut Session, path: &Path) -> Result<Self, String> {
+        s.clear_plugin_review();
+        s.plugin_review.import_file(path)?;
+        Ok(Self { path: path.to_owned(), offer: s.plugin_review.card_offer()? })
+    }
+
+    pub fn from_entry(s: &mut Session, entry: &crate::library::Entry) -> Result<Self, String> {
+        s.import_library_entry(entry, crate::library::Route::Card)?;
+        Ok(Self { path: entry.path.clone(), offer: s.plugin_review.card_offer()? })
     }
     pub fn offer(&self) -> &CardOffer {
         &self.offer
@@ -213,7 +216,7 @@ impl Package {
         if Review::default().import_file(&self.path)?.digest != self.offer.status.digest {
             return Err("Package changed. Choose it again and review the new digest.".into());
         }
-        let grant = self.review.enable_card(&self.offer, binding.clone())?;
+        let grant = s.plugin_review.enable_card(&self.offer, binding.clone())?;
         let item = target.item(s)?;
         let Some(ParamValue::Text(headline)) = item.effects.get(binding.text.index).and_then(|e| e.params.get("text")).map(|p| &p.value) else {
             return Err(STALE.into());
@@ -243,17 +246,23 @@ impl Enabled {
     pub fn offer(&self) -> &CardOffer {
         self.package.offer()
     }
+    pub fn check(&self, s: &Session) -> Result<(), String> {
+        self.binding.target.check(s)?;
+        self.grant.check(&s.plugin_review, &self.binding)?;
+        Ok(())
+    }
+
     fn current(&self, s: &Session) -> Result<Binding, String> {
         let b = &self.binding;
         let live = Target::capture(s)?.bind(s, &b.text.id, &b.badge.id)?;
-        self.grant.check(&self.package.review, &live)?;
+        self.grant.check(&s.plugin_review, &live)?;
         Ok(live)
     }
 
     pub fn preview(&mut self, s: &Session, values: &Values) -> Result<Frame, String> {
         self.preview = None;
         let live = self.current(s)?;
-        let proposal = self.grant.propose(&self.package.review, &live, values)?;
+        let proposal = self.grant.propose(&s.plugin_review, &live, values)?;
         if proposal == self.original {
             return Err("No properties would change.".into());
         }
@@ -295,7 +304,7 @@ impl Enabled {
             return Err("Values or fonts changed. Preview again.".into());
         }
         let live = self.current(s)?;
-        self.grant.finish_preview(&self.package.review, &live, &proposal)?;
+        self.grant.finish_preview(&s.plugin_review, &live, &proposal)?;
         s.edit_sequence("Fill Template", move |q, _, _| {
             let (_, item) = q.find_item_mut(live.target.clip).ok_or_else(|| EngineError::Other(STALE.into()))?;
             live.write(item, &proposal).map_err(EngineError::Other)?;

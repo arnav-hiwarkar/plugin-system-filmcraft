@@ -100,6 +100,8 @@ use serde_json::Value;
 
 pub use commands::{CommandSpec, command_specs, find as find_command};
 pub use craft_plugin_review::Status as PluginReviewStatus;
+#[cfg(not(target_arch = "wasm32"))]
+pub use craft_plugin_review::{library, library_panel};
 pub use filmcraft_export as export;
 pub use filmcraft_project as project;
 pub use filmcraft_render as render;

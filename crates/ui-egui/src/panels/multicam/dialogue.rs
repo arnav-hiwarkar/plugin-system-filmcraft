@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::FilmcraftApp;
 use crate::panels::command_forms::{self, Accepted, ActionDone, FormOwner};
+use crate::panels::plugin_library::{self, Ticket};
 
 const PAGE: usize = 8;
 
@@ -47,6 +48,7 @@ struct Owner {
     target: Target,
     stage: Arc<Mutex<Stage>>,
     pick: Option<Receiver<Picked>>,
+    browser: Option<Ticket>,
     task: Option<PreviewTask<Preview>>,
     retune: Option<PreviewTask<Retuned>>,
     cancel: Option<Cancellation>,
@@ -55,6 +57,7 @@ struct Owner {
 }
 
 pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    plugin_library::begin(app, ctx);
     let target = Target::capture(&app.session).map_err(|e| e.to_string())?;
     let sequence = app.session.active_sequence().ok_or(tl!("No active sequence"))?;
     let (rate, drop, origin) = (sequence.settings.frame_rate, sequence.settings.drop_frame, sequence.start_timecode);
@@ -75,6 +78,7 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
         if view.can_import() {
             rows.push(Param::read_only_text("state", tl!("Plug-in"), tl!("Off")).action("bundled", tl!("Import bundled Dialogue")));
             if can_pick {
+                rows.push(Param::read_only_text("library", "", "").hide_caption().action("browse", tl!("Browse local plug-ins…")));
                 rows.push(Param::read_only_text("file", "", "").hide_caption().action("import", tl!("Import .craftplugin…")));
             }
         }
@@ -141,8 +145,18 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
             .shaped(command_forms::width(command_forms::MENU_DIALOG))
     });
     form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
-    let owner =
-        Owner { ctx: ctx.clone(), target, stage, pick: None, task: None, retune: None, cancel: None, progress: Arc::new(AtomicUsize::new(0)), shown: 0 };
+    let owner = Owner {
+        ctx: ctx.clone(),
+        target,
+        stage,
+        pick: None,
+        browser: None,
+        task: None,
+        retune: None,
+        cancel: None,
+        progress: Arc::new(AtomicUsize::new(0)),
+        shown: 0,
+    };
     command_forms::open(app, ctx, form, Box::new(owner))
 }
 
@@ -475,6 +489,7 @@ impl Owner {
         if let Some(token) = self.cancel.take() {
             token.cancel();
         }
+        self.browser = None;
         self.pick = None;
         self.task = None;
         self.retune = None;
@@ -531,6 +546,7 @@ impl FormOwner for Owner {
         }
         if id == "analysis.stop" && self.task.is_some() {
             self.stop();
+            app.session.clear_plugin_review();
             *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Off;
             let note = tl!("Analysis stopped. Import again to review permissions. No edits were applied.");
             form.set_notes(vec![note.into()]);
@@ -548,7 +564,11 @@ impl FormOwner for Owner {
             _ => None,
         };
         if let Some(result) = review {
-            let note = result.unwrap_or_else(|e| e);
+            let note = result.unwrap_or_else(|e| {
+                self.stop();
+                app.session.clear_plugin_review();
+                e
+            });
             announce(&self.ctx, note.clone(), Politeness::Polite);
             form.set_notes(vec![note.into()]);
             self.ctx.request_repaint();
@@ -559,10 +579,21 @@ impl FormOwner for Owner {
         }
         if let Err(e) = self.target.check(&app.session) {
             self.stop();
+            app.session.clear_plugin_review();
             form.set_notes(vec![e.to_string().into()]);
             return ActionDone::Stay;
         }
+        if matches!(id, "bundled" | "import" | "browse") {
+            self.browser = None;
+            app.session.clear_plugin_review();
+            *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Off;
+            form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
+        }
         match id {
+            "browse" => {
+                self.browser = Some(Ticket::open(app, filmcraft_engine::library::Route::Dialogue));
+                self.ctx.request_repaint();
+            }
             "bundled" => {
                 let result = dialogue::import_bundled(&mut app.session);
                 self.imported(app, form, result);
@@ -582,6 +613,8 @@ impl FormOwner for Owner {
             }
             "enable" => {
                 if let Err(e) = self.start(app, form) {
+                    app.session.clear_plugin_review();
+                    *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Off;
                     form.set_notes(vec![e.into()]);
                 }
             }
@@ -624,20 +657,24 @@ impl FormOwner for Owner {
         };
         if let Err(e) = current {
             self.stop();
+            app.session.clear_plugin_review();
             announce(ctx, e.to_string(), Politeness::Polite);
             form.set_notes(vec![e.to_string().into()]);
             return ActionDone::Stay;
+        }
+        if let Some(entry) = Ticket::take(&mut self.browser) {
+            let result = app.session.import_library_entry(&entry, filmcraft_engine::library::Route::Dialogue);
+            self.imported(app, form, result);
+            ctx.request_repaint();
         }
         if let Some(pick) = &self.pick {
             match pick.try_recv() {
                 Ok(picked) => {
                     self.pick = None;
                     match picked {
-                        Picked::Paths(paths) => {
-                            if let Some(path) = paths.first() {
-                                let result = dialogue::import_file(&mut app.session, path);
-                                self.imported(app, form, result);
-                            }
+                        Picked::Paths(paths) if paths.len() == 1 => {
+                            let result = dialogue::import_file(&mut app.session, &paths[0]);
+                            self.imported(app, form, result);
                         }
                         Picked::Cancelled => {}
                         Picked::Failed(e) | Picked::Unavailable(e) => form.set_notes(vec![e.into()]),
@@ -665,7 +702,8 @@ impl FormOwner for Owner {
                         ready_note(preview)
                     }
                     Err(e) => {
-                        *review = Review::Detection;
+                        *stage = Stage::Ended;
+                        app.session.clear_plugin_review();
                         e
                     }
                 };
@@ -702,7 +740,10 @@ impl FormOwner for Owner {
                 let note = ready_note(&preview);
                 (Stage::Ready { preview: Box::new(preview), review: Review::Shots }, note)
             }
-            Err(reason) => (Stage::Ended, reason),
+            Err(reason) => {
+                app.session.clear_plugin_review();
+                (Stage::Ended, reason)
+            }
         };
         *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
         announce(ctx, note.clone(), Politeness::Polite);
@@ -740,15 +781,15 @@ impl FormOwner for Owner {
                 Accepted::Close
             }
             Err(e) => {
-                if preview.check(&app.session).is_err() {
-                    *stage = Stage::Ended;
-                }
+                app.session.clear_plugin_review();
+                *stage = Stage::Ended;
                 Accepted::Refused(e.to_string())
             }
         }
     }
 
-    fn closed(&mut self, _: &mut FilmcraftApp, _: bool) {
+    fn closed(&mut self, app: &mut FilmcraftApp, _: bool) {
+        app.session.clear_plugin_review();
         self.stop();
     }
 }

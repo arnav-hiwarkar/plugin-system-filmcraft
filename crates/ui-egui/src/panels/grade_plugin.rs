@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::FilmcraftApp;
 
 enum Action {
+    Browse,
     File,
     Bundled,
     Pulse,
@@ -29,6 +30,7 @@ enum Action {
 struct GradeDialog {
     target: Target,
     pick: Option<Receiver<Picked>>,
+    browser: Option<super::plugin_library::Ticket>,
     consent: Option<Consent>,
     enabled: Option<Enabled>,
     values: Vec<f32>,
@@ -131,10 +133,12 @@ fn show_comparison(ui: &mut egui::Ui, comparison: &[ComparisonTextures]) {
 }
 
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    super::plugin_library::begin(app, ctx);
     let target = Target::capture(&app.session)?;
     let dialog = GradeDialog {
         target,
         pick: None,
+        browser: None,
         consent: None,
         enabled: None,
         values: Vec::new(),
@@ -318,6 +322,9 @@ impl GradeDialog {
                 if ui.button(tl!("Import .craftplugin…")).clicked() {
                     self.action = Some(Action::File);
                 }
+                if ui.button(tl!("Browse local plug-ins…")).clicked() {
+                    self.action = Some(Action::Browse);
+                }
                 if ui.button(tl!("Import bundled Pulse")).clicked() {
                     self.action = Some(Action::Pulse);
                 }
@@ -382,6 +389,10 @@ impl GradeDialog {
         if let Some(enabled) = &self.enabled {
             enabled.check(&app.session)?;
         }
+        if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
+            self.consent = Some(self.target.import_entry(&mut app.session, &entry)?);
+            ctx.request_repaint();
+        }
         if let Some(pick) = &self.pick {
             let answer = match pick.try_recv() {
                 Ok(answer) => answer,
@@ -411,10 +422,17 @@ impl GradeDialog {
         }
         self.error = None;
         ctx.request_repaint();
+        if matches!(action, Action::File | Action::Pulse | Action::Bundled | Action::Browse) {
+            self.browser = None;
+            self.consent = None;
+            self.pulse_access = PulseAccess::default();
+            app.session.clear_plugin_review();
+        }
         match action {
+            Action::Browse => {
+                self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Clip));
+            }
             Action::File => {
-                self.consent = None;
-                self.pulse_access = PulseAccess::default();
                 let (tx, rx) = channel();
                 let request = PickRequest::open("plugin.grade").title(tl!("Import Color Package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
                 let wake = ctx.clone();
@@ -425,13 +443,9 @@ impl GradeDialog {
                 self.pick = Some(rx);
             }
             Action::Pulse => {
-                self.consent = None;
-                self.pulse_access = PulseAccess::default();
                 self.consent = Some(self.target.import_pulse(&mut app.session)?);
             }
             Action::Bundled => {
-                self.consent = None;
-                self.pulse_access = PulseAccess::default();
                 self.consent = Some(self.target.import(&mut app.session, None)?);
             }
             Action::Enable => {
@@ -653,26 +667,35 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 }
             };
         }
+        app.session.clear_plugin_review();
         ctx.request_repaint();
         return;
     }
     host.with(|h| {
         let Some(dialog) = h.get_mut::<GradeDialog>() else { return };
         if let Err(error) = dialog.update(app, ctx) {
-            if dialog.target.check(&app.session).is_err() || dialog.enabled.as_ref().is_some_and(|enabled| enabled.check(&app.session).is_err()) {
-                dialog.enabled = None;
-                dialog.consent = None;
-                dialog.pick = None;
-                dialog.preview = None;
-                dialog.clear_images();
-                dialog.task = None;
-                dialog.discard_preview = false;
-                dialog.action = None;
-            }
+            app.session.clear_plugin_review();
+            dialog.browser = None;
+            dialog.pulse_access = PulseAccess::default();
+            dialog.enabled = None;
+            dialog.consent = None;
+            dialog.pick = None;
+            dialog.preview = None;
+            dialog.clear_images();
+            dialog.task = None;
+            dialog.discard_preview = false;
+            dialog.action = None;
             if dialog.error.as_ref() != Some(&error) {
                 dialog.error = Some(error);
                 ctx.request_repaint();
             }
         }
+    });
+}
+
+pub(super) fn dismiss(ctx: &egui::Context) {
+    super::dialogs::host(ctx).with(|host| {
+        host.close_by_id(dialog_id("plugin.grade"));
+        let _ = host.take::<GradeDialog>();
     });
 }

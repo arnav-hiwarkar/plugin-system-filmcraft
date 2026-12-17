@@ -77,6 +77,8 @@ impl FilmcraftApp {
             save_prompt: None,
             history_prompt: None,
             forms: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_browser: None,
             mask_pen: None,
             eyedropper: Default::default(),
             graphics_tools: Default::default(),

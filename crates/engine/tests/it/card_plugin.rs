@@ -33,11 +33,11 @@ fn change(s: &mut Session, f: impl FnOnce(&mut TrackItem)) {
     .unwrap();
 }
 
-fn enable(s: &Session) -> Enabled {
+fn enable(s: &mut Session) -> Enabled {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guest.craftplugin");
     std::fs::write(&path, Card::guest().pack().unwrap()).unwrap();
-    Package::load(&path).unwrap().enable(s, &Target::capture(s).unwrap(), "text", "show_dot").unwrap()
+    Package::load(s, &path).unwrap().enable(s, &Target::capture(s).unwrap(), "text", "show_dot").unwrap()
 }
 
 fn values() -> Values {
@@ -60,7 +60,7 @@ fn fills_only_the_selected_copy_and_survives_without_the_package() {
     });
     let before = s.project.clone();
     let history = s.history.undo.len();
-    let mut e = enable(&s);
+    let mut e = enable(&mut s);
     let v = values();
     let frame = e.preview(&s, &v).unwrap();
     assert!(frame.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
@@ -116,7 +116,7 @@ fn invalid_template_bindings_are_ineligible() {
 fn edits_after_preview_never_partially_commit() {
     for case in 0..5 {
         let mut s = scene();
-        let mut e = enable(&s);
+        let mut e = enable(&mut s);
         let mut v = values();
         e.preview(&s, &v).unwrap();
         match case {
@@ -152,7 +152,7 @@ fn edits_after_preview_never_partially_commit() {
 fn cancellation_noop_and_incidental_transition_cleanup_leave_history_alone() {
     let mut s = scene();
     let history = s.history.undo.len();
-    let mut e = enable(&s);
+    let mut e = enable(&mut s);
     assert!(e.preview(&s, &e.original().clone()).is_err());
     e.preview(&s, &values()).unwrap();
     drop(e);
@@ -170,7 +170,7 @@ fn cancellation_noop_and_incidental_transition_cleanup_leave_history_alone() {
         reverse: false,
     });
     let before = s.project.clone();
-    let mut e = enable(&s);
+    let mut e = enable(&mut s);
     e.preview(&s, &values()).unwrap();
     assert!(e.apply(&mut s, &values()).unwrap_err().contains("orphan"));
     assert!(Arc::ptr_eq(&before, &s.project));
@@ -179,12 +179,12 @@ fn cancellation_noop_and_incidental_transition_cleanup_leave_history_alone() {
 
 #[test]
 fn replacement_at_the_same_path_requires_new_review() {
-    let s = scene();
+    let mut s = scene();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guest.craftplugin");
     let mut card = Card::guest();
     std::fs::write(&path, card.pack().unwrap()).unwrap();
-    let package = Package::load(&path).unwrap();
+    let package = Package::load(&mut s, &path).unwrap();
     card.headline.default = "Another guest".into();
     std::fs::write(&path, card.pack().unwrap()).unwrap();
     assert!(package.enable(&s, &Target::capture(&s).unwrap(), "text", "show_dot").is_err());
@@ -193,7 +193,7 @@ fn replacement_at_the_same_path_requires_new_review() {
 #[test]
 fn refuses_shared_masters_and_does_not_reuse_a_failed_preview() {
     let mut s = scene();
-    let mut e = enable(&s);
+    let mut e = enable(&mut s);
     let before = s.project.clone();
     let v = values();
     e.preview(&s, &v).unwrap();
@@ -203,4 +203,44 @@ fn refuses_shared_masters_and_does_not_reuse_a_failed_preview() {
     assert!(Arc::ptr_eq(&before, &s.project));
     s.execute("graphics.upgradeToSourceGraphic", json!({})).unwrap();
     assert!(Target::capture(&s).is_err());
+}
+
+#[test]
+fn library_replacement_revokes_the_private_card_even_when_open_fails() {
+    use filmcraft_engine::{
+        library::{Catalog, Route},
+        multicam::dialogue,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guest.craftplugin");
+    let bytes = Card::guest().pack().unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let mut s = scene();
+    let before = s.project.clone();
+    let history = s.history.undo.len();
+    for case in 0..6 {
+        let package = Package::from_entry(&mut s, &entry).unwrap();
+        assert!(!package.offer().status.enabled);
+        let mut enabled = package.enable(&s, &Target::capture(&s).unwrap(), "text", "show_dot").unwrap();
+        enabled.preview(&s, &values()).unwrap();
+        match case {
+            0 => s.clear_plugin_review(),
+            1 => assert!(!dialogue::import_bundled(&mut s).unwrap().enabled),
+            2 => assert!(s.import_library_entry(&entry, Route::Dialogue).is_err()),
+            3 => assert!(Package::load(&mut s, &dir.path().join("missing.craftplugin")).is_err()),
+            4 => {
+                let mut replacement = Card::guest();
+                replacement.headline.default = "Another guest".into();
+                std::fs::write(&path, replacement.pack().unwrap()).unwrap();
+                assert!(Package::from_entry(&mut s, &entry).is_err());
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            _ => assert!(!Package::from_entry(&mut s, &entry).unwrap().offer().status.enabled),
+        }
+        assert!(enabled.check(&s).is_err());
+        assert!(enabled.apply(&mut s, &values()).is_err());
+        assert!(Arc::ptr_eq(&before, &s.project));
+        assert_eq!(history, s.history.undo.len());
+    }
 }

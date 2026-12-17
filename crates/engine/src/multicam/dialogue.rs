@@ -227,6 +227,7 @@ pub fn import_bundled(s: &mut Session) -> std::result::Result<Status, String> {
 }
 
 pub fn import_file(s: &mut Session, path: &Path) -> std::result::Result<Status, String> {
+    s.clear_plugin_review();
     s.plugin_review.import_file(path)
 }
 

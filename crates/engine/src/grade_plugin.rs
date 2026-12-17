@@ -106,17 +106,27 @@ impl Target {
     }
 
     pub fn import_pulse(&self, s: &mut Session) -> Result<Consent, String> {
+        s.clear_plugin_review();
         self.check(s)?;
         s.plugin_review.import(Reference::Pulse.bundled())?;
         self.offer(s)
     }
 
     pub fn import(&self, s: &mut Session, path: Option<&Path>) -> Result<Consent, String> {
+        s.clear_plugin_review();
         self.check(s)?;
         match path {
             Some(path) => s.plugin_review.import_file(path)?,
             None => s.plugin_review.import(Reference::Grade.bundled())?,
         };
+        self.offer(s)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_entry(&self, s: &mut Session, entry: &crate::library::Entry) -> Result<Consent, String> {
+        s.clear_plugin_review();
+        self.check(s)?;
+        s.import_library_entry(entry, crate::library::Route::Clip)?;
         self.offer(s)
     }
 

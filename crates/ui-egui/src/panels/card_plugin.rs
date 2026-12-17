@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 enum Action {
+    Browse,
     File,
     Enable,
     Preview,
@@ -17,6 +18,7 @@ enum Action {
 struct CardDialog {
     target: Target,
     pick: Option<Receiver<Picked>>,
+    browser: Option<super::plugin_library::Ticket>,
     package: Option<Package>,
     text: String,
     badge: String,
@@ -28,12 +30,14 @@ struct CardDialog {
 }
 
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    super::plugin_library::begin(app, ctx);
     let target = Target::capture(&app.session)?;
     super::dialogs::host(ctx).with(|host| {
         if host.get::<CardDialog>().is_none() {
             host.open(CardDialog {
                 target,
                 pick: None,
+                browser: None,
                 package: None,
                 text: String::new(),
                 badge: String::new(),
@@ -50,6 +54,7 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
 
 impl CardDialog {
     fn clear(&mut self) {
+        self.browser = None;
         self.package = None;
         self.enabled = None;
         self.image = None;
@@ -65,6 +70,9 @@ impl CardDialog {
         ui.label(self.target.label());
         if ui.add_enabled(self.pick.is_none(), egui::Button::new(tl!("Choose card package…"))).clicked() {
             self.action = Some(Action::File);
+        }
+        if ui.add_enabled(self.pick.is_none(), egui::Button::new(tl!("Browse local plug-ins…"))).clicked() {
+            self.action = Some(Action::Browse);
         }
         if let Some(e) = &self.error {
             ui.label(e.as_str());
@@ -117,9 +125,15 @@ impl CardDialog {
     }
 
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
-        if let Err(e) = self.target.check(&app.session) {
+        if let Some(enabled) = &self.enabled {
+            enabled.check(&app.session)?;
+        } else {
+            self.target.check(&app.session)?;
+        }
+        if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
             self.clear();
-            return Err(e);
+            self.package = Some(Package::from_entry(&mut app.session, &entry)?);
+            ctx.request_repaint();
         }
         if let Some(rx) = &self.pick {
             let result = match rx.try_recv() {
@@ -130,7 +144,7 @@ impl CardDialog {
             self.pick = None;
             ctx.request_repaint();
             match result {
-                Picked::Paths(paths) if paths.len() == 1 => self.package = Some(Package::load(&paths[0])?),
+                Picked::Paths(paths) if paths.len() == 1 => self.package = Some(Package::load(&mut app.session, &paths[0])?),
                 Picked::Cancelled => {}
                 Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
                 _ => return Err(tl!("Choose one local card package.").into()),
@@ -143,8 +157,14 @@ impl CardDialog {
         self.error = None;
         ctx.request_repaint();
         match action {
+            Action::Browse => {
+                self.clear();
+                app.session.clear_plugin_review();
+                self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Card));
+            }
             Action::File => {
                 self.clear();
+                app.session.clear_plugin_review();
                 let (tx, rx) = channel();
                 let request = PickRequest::open("plugin.card").title(tl!("Choose card package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
                 let wake = ctx.clone();
@@ -227,16 +247,27 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 }
             };
         }
+        app.session.clear_plugin_review();
         ctx.request_repaint();
         return;
     }
     host.with(|h| {
         if let Some(dialog) = h.get_mut::<CardDialog>()
             && let Err(error) = dialog.update(app, ctx)
-            && dialog.error.as_ref() != Some(&error)
         {
-            dialog.error = Some(error);
-            ctx.request_repaint();
+            dialog.clear();
+            app.session.clear_plugin_review();
+            if dialog.error.as_ref() != Some(&error) {
+                dialog.error = Some(error);
+                ctx.request_repaint();
+            }
         }
+    });
+}
+
+pub(super) fn dismiss(ctx: &egui::Context) {
+    super::dialogs::host(ctx).with(|host| {
+        host.close_by_id(dialog_id("plugin.card"));
+        let _ = host.take::<CardDialog>();
     });
 }

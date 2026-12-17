@@ -1569,3 +1569,36 @@ fn plugin_review_runs_every_dialogue_template_with_two_microphones() {
     eprintln!("FilmCraft completed {count} Dialogue fixtures");
     assert!(count >= 10);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dialogue_library_requires_fresh_permissions_after_a_card_attempt() {
+    use crate::{
+        card_plugin::Package,
+        library::{Catalog, Route},
+        multicam::dialogue::{self, Target},
+    };
+    use craft_plugin_review::reference::Reference;
+    let (mut s, _, src, _) = mc_session("camera1");
+    s.execute("multicam.editCameras", json!({"sequence":src.0,"cameras":[{"angle":2,"enabled":false}]})).unwrap();
+    let id = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+    s.execute("timeline.select", json!({"clips":[id.0],"linked":false})).unwrap();
+    let target = Target::capture(&s).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dialogue.craftplugin");
+    std::fs::write(&path, Reference::Dialogue.bundled()).unwrap();
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    assert!(!s.import_library_entry(&entry, Route::Dialogue).unwrap().enabled);
+    let mut consent = dialogue::offer(&s, &target).unwrap();
+    assert!(!consent.can_enable());
+    consent.toggle_microphone(0);
+    consent.toggle_microphone(1);
+    let before = s.project.clone();
+    let preview = consent.enable_with(&s, &[]).unwrap().run(|_| true).unwrap();
+    preview.check(&s).unwrap();
+    assert!(Package::load(&mut s, &path).is_err());
+    assert!(preview.check(&s).is_err());
+    s.import_library_entry(&entry, Route::Dialogue).unwrap();
+    assert!(!dialogue::offer(&s, &target).unwrap().can_enable());
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+}

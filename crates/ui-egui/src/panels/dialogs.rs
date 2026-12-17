@@ -136,6 +136,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::grade_plugin::pump(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
     super::card_plugin::pump(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    super::plugin_library::pump(app, ctx);
     super::save_prompts::pump(app, ctx);
     command_forms::colors(app, ctx);
     super::marker_properties::poll(app, ctx);

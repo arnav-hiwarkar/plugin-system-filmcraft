@@ -128,3 +128,34 @@ fn check_keyed_optics(version: u8) {
     assert_eq!(effects(&fresh), applied);
     assert!(fresh.plugin_review_status().is_none());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_card_open_retires_a_library_grade() {
+    use craft_plugin_review::reference::Reference;
+    use filmcraft_engine::{
+        card_plugin::Package as CardPackage,
+        grade_plugin::{PulseAccess, Target},
+        library::Catalog,
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grade.craftplugin");
+    std::fs::write(&path, Reference::Grade.bundled()).unwrap();
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let file = dir.path().join("patch.png");
+    image::RgbaImage::from_pixel(96, 64, image::Rgba([202, 111, 42, 255])).save(&file).unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Screen","width":320,"height":180})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[file]})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item":item,"track":"V1","seconds":0.0})).unwrap();
+    let id = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+    s.execute("timeline.select", json!({"clips":[id.0]})).unwrap();
+    let target = Target::capture(&s).unwrap();
+    let consent = target.import_entry(&mut s, &entry).unwrap();
+    assert!(!consent.package().status.enabled);
+    let enabled = consent.enable(&s, PulseAccess::default()).unwrap();
+    enabled.check(&s).unwrap();
+    assert!(CardPackage::from_entry(&mut s, &entry).is_err());
+    assert!(enabled.check(&s).is_err());
+}

@@ -112,6 +112,18 @@ pub(crate) fn open(app: &mut FilmcraftApp, ctx: &egui::Context, form: HostedPara
     Ok(json!({"dialog": key}))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn close_dialogue(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some(index) = app.forms.forms.iter().position(|entry| entry.key == "dialogue") {
+        let mut entry = app.forms.forms.remove(index);
+        super::dialogs::host(ctx).with(|host| {
+            host.close_by_id(entry.id);
+            let _ = host.take_by_id::<HostedParamDialog>(entry.id);
+        });
+        entry.owner.closed(app, false);
+    }
+}
+
 /// Every frame: route the open forms' edits, actions, OKs and closes to their owners.
 pub(crate) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut forms = std::mem::take(&mut app.forms);
