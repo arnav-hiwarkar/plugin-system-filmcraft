@@ -204,7 +204,14 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
     assert!(s.plugin_review_status().is_none());
     let consent = target.choose(&mut s, &path).unwrap();
     assert!(!consent.package().unwrap().status.enabled);
+    let earlier = approved_mix(&s, consent.clone(), 25);
+    let latest = approved_mix(&s, consent.clone(), 75);
+    assert!(earlier.check(&s).is_err());
+    assert!(earlier.apply(&mut s).is_err());
+    latest.check(&s).unwrap();
     assert!(consent.clone().preview_mix(&s, 101, || {}).is_err());
+    assert!(latest.apply(&mut s).is_err());
+    assert_eq!(before, mix(&s, 0, 4800));
     let dry = approved_mix(&s, consent, 0);
     assert_eq!(dry.before, dry.after);
     let consent = target.from_entry(&mut s, &entry).unwrap();

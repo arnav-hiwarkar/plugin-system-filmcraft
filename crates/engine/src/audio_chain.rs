@@ -13,7 +13,10 @@ use filmcraft_render::{
 use std::{
     io::Read,
     path::Path,
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const STALE: &str = "The selection, clip, project or media changed. Reopen Audio Chain.";
@@ -121,7 +124,7 @@ impl Target {
         }
         let chain: Chain = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         chain.prepare(self.format)?;
-        Ok(Consent { target: self.clone(), chain, offer: None, stamp: self.stamp(s)? })
+        Ok(Consent { requests: Arc::default(), target: self.clone(), chain, offer: None, stamp: self.stamp(s)? })
     }
 
     pub fn choose(&self, s: &mut Session, path: &Path) -> Result<Consent, String> {
@@ -150,7 +153,7 @@ impl Target {
                 return Err("Audio Chain accepts only audio processing packages.".into());
             };
             chain.prepare(self.format)?;
-            Ok(Consent { target: self.clone(), chain: chain.clone(), offer: Some(offer), stamp: self.stamp(s)? })
+            Ok(Consent { requests: Arc::default(), target: self.clone(), chain: chain.clone(), offer: Some(offer), stamp: self.stamp(s)? })
         })();
         if result.is_err() {
             s.clear_plugin_review();
@@ -169,6 +172,7 @@ impl Target {
 
 #[derive(Clone)]
 pub struct Consent {
+    requests: Arc<AtomicUsize>,
     target: Target,
     chain: Chain,
     offer: Option<ToolOffer>,
@@ -211,6 +215,9 @@ impl Consent {
 
     /// Call only for the wet level and chain approved in the desktop dialog.
     pub fn preview_mix(self, s: &Session, wet_percent: u8, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
+        // Even an invalid retry retires the mix previously shown for this consent.
+        let requests = self.requests;
+        let current = requests.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1)).map_err(|_| "Reopen Audio Chain to continue.")? + 1;
         let target = Target::capture(s)?;
         let stamp = target.stamp(s)?;
         if target != self.target || stamp != self.stamp {
@@ -229,7 +236,8 @@ impl Consent {
         PreviewTask::start_interruptible(
             move |stop| {
                 let cancellation = approval.as_ref().map(|a| a.grant.cancellation());
-                let cancelled = || stop.load(Ordering::Acquire) || cancellation.as_ref().is_some_and(|c| c.is_cancelled());
+                let cancelled =
+                    || requests.load(Ordering::Acquire) != current || stop.load(Ordering::Acquire) || cancellation.as_ref().is_some_and(|c| c.is_cancelled());
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
@@ -258,7 +266,7 @@ impl Consent {
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
-                Ok(Preview { target, stamp, text, wet_percent, approval, before, after: peaks(&pcm), seconds: frames as f32 / rate as f32 })
+                Ok(Preview { requests, current, target, stamp, text, wet_percent, approval, before, after: peaks(&pcm), seconds: frames as f32 / rate as f32 })
             },
             wake,
         )
@@ -270,6 +278,8 @@ fn peaks(samples: &[f32]) -> Vec<f32> {
 }
 
 pub struct Preview {
+    requests: Arc<AtomicUsize>,
+    current: usize,
     target: Target,
     stamp: (String, FileStamp),
     text: String,
@@ -282,6 +292,9 @@ pub struct Preview {
 
 impl Preview {
     pub fn check(&self, s: &Session) -> Result<(), String> {
+        if self.requests.load(Ordering::Acquire) != self.current {
+            return Err("Preview the latest mix before applying.".into());
+        }
         self.target.check(s)?;
         if self.target.stamp(s)? != self.stamp {
             return Err(STALE.into());
