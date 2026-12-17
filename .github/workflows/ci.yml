@@ -19,7 +19,7 @@ concurrency:
 jobs:
   plugin-validation:
     if: github.event_name == 'push' && github.ref != 'refs/heads/main'
-    uses: arnav-hiwarkar/plugin-system/.github/workflows/ci.yml@3be4acf035b6d476cd6f125d39ede71c95e341f1
+    uses: arnav-hiwarkar/plugin-system/.github/workflows/ci.yml@4b6d1127fe2e7d0ea04b0c319b29800d5035c59c
 
   gate:
     if: (github.event_name != 'push' || github.ref == 'refs/heads/main')
