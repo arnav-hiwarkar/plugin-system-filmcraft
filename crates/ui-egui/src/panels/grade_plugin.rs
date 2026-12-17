@@ -243,14 +243,7 @@ impl GradeDialog {
                         });
                     });
                 }
-                dirty |= enabled.package().edit_srgb(&mut self.values, |label, rgb| {
-                    ui.horizontal(|ui| {
-                        let changed = ui.color_edit_button_srgb(rgb).changed();
-                        ui.label(label);
-                        changed
-                    })
-                    .inner
-                });
+                dirty |= filmcraft_engine::grade_plugin::color_panel!(ui, enabled.package(), &mut self.values);
                 let status = &enabled.package().status;
                 dirty |= filmcraft_engine::grade_plugin::control_panel!(
                     ui,
