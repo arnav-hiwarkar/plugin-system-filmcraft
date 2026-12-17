@@ -39,6 +39,8 @@ pub mod home;
 pub mod import_mode;
 pub mod info;
 pub(crate) mod info_dialogs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod inspection_plugin;
 pub mod interchange_export;
 pub mod keyboard;
 pub(crate) mod labels;

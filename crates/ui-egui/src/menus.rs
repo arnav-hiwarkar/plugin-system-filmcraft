@@ -154,6 +154,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("plugin.wipe", "Package Wipe…", ["Clip"], None),
     uic!("plugin.cues", "Captions and Markers…", ["Clip"], None),
     uic!("plugin.audioChain", "Audio Chain…", ["Clip"], None),
+    uic!("plugin.inspection", "Inspect Sequence…", ["Clip"], None),
     uic!("plugin.cardDialog", "Fill Template…", ["Clip"], None),
     uic!("plugin.gradeDialog", "Color Grade Plugin…", ["Clip"], None),
     uic!("multicam.dialogueDialog", "Dialogue…", ["Clip", "Multi-Camera"], None),
@@ -541,6 +542,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         | "plugin.repair"
         | "plugin.wipe"
         | "plugin.gradeDialog"
+        | "plugin.inspection"
         | "plugin.cardDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "plugin.pictureDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "plugin.delivery" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
@@ -1060,6 +1062,12 @@ fn route_command(
         return crate::panels::audio_chain::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
         #[cfg(target_arch = "wasm32")]
         return Err(tl!("Audio Chain is available in the desktop app.").into());
+    }
+    if id == "plugin.inspection" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::panels::inspection_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
+        #[cfg(target_arch = "wasm32")]
+        return Err(tl!("Inspect Sequence is available in the desktop app.").into());
     }
     if id == "plugin.cardDialog" {
         #[cfg(not(target_arch = "wasm32"))]

@@ -61,6 +61,7 @@ fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::wipe_plugin::dismiss(ctx);
     super::quiet_plugin::dismiss(app, ctx);
     super::card_plugin::dismiss(ctx);
+    super::inspection_plugin::dismiss(ctx);
     super::grade_plugin::dismiss(ctx);
     super::picture_plugin::dismiss(ctx);
 }

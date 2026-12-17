@@ -147,6 +147,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
             super::quiet_plugin::pump(app, ctx);
             super::grade_plugin::pump(app, ctx);
             super::card_plugin::pump(app, ctx);
+            super::inspection_plugin::pump(app, ctx);
             super::picture_plugin::pump(app, ctx);
             super::plugin_library::pump(app, ctx);
         }

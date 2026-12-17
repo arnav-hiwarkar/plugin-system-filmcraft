@@ -1,5 +1,8 @@
 # Closing a FilmCraft plug-in review
 
+[Inspect Sequence](inspection-plugins.md) keeps findings in its dialog only.
+Closing the review drops them without adding a history entry.
+
 Save Changes holds the review while you decide. Cancel returns to the same
 project and review. A refused close, failed open or failed save leaves the
 current document in place. Save and Save As keep applied native edits in
