@@ -129,20 +129,13 @@ impl Dialog {
             };
             c.picker = None;
             ctx.request_repaint();
-            match answer {
-                Picked::Cancelled => return Ok(()),
-                Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
-                Picked::Paths(mut paths) if paths.len() == 1 => {
-                    let path = paths.remove(0);
-                    if dest {
-                        c.path = Some(path)
-                    } else {
-                        let offer = Offer::open(&mut app.session, &self.target, &path)?;
-                        c.description = offer.description();
-                        c.offer = Some(offer);
-                    }
-                }
-                _ => return Err(tl!("Choose one local file.").into()),
+            let Some(path) = super::plugin_library::local_file(answer, dest)? else { return Ok(()) };
+            if dest {
+                c.path = Some(path);
+            } else {
+                let offer = Offer::open(&mut app.session, &self.target, &path)?;
+                c.description = offer.description();
+                c.offer = Some(offer);
             }
         }
         if let Some(result) = c.task.as_ref().and_then(PreviewTask::poll) {

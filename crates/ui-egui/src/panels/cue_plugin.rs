@@ -289,19 +289,18 @@ impl CueDialog {
                     Err(TryRecvError::Disconnected) => Picked::Cancelled,
                 };
                 ctx.request_repaint();
-                self.step = match (answer, prior.take()) {
-                    (Picked::Paths(paths), Some(mut consent)) if paths.len() == 1 => {
+                let saving = prior.as_ref().is_some_and(|consent| consent.notes_export() == Some(true));
+                self.step = match (super::plugin_library::local_file(answer, saving)?, prior.take()) {
+                    (Some(path), Some(mut consent)) => {
                         if consent.notes_export().is_some() {
-                            consent.choose_notes(&paths[0])?;
+                            consent.choose_notes(&path)?;
                         } else {
-                            consent.choose_srt(&paths[0])?;
+                            consent.choose_srt(&path)?;
                         }
                         Step::Review(consent)
                     }
-                    (Picked::Paths(paths), None) if paths.len() == 1 => Step::Review(Box::new(self.target.open(&mut app.session, Package::File(&paths[0]))?)),
-                    (Picked::Cancelled, previous) => previous.map_or(Step::Choose, Step::Review),
-                    (Picked::Failed(e) | Picked::Unavailable(e), _) => return Err(e),
-                    _ => return Err(tl!("Choose one local file.").into()),
+                    (Some(path), None) => Step::Review(Box::new(self.target.open(&mut app.session, Package::File(&path))?)),
+                    (None, previous) => previous.map_or(Step::Choose, Step::Review),
                 };
             }
             Step::Rendering(task) => {

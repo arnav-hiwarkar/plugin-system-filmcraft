@@ -16,6 +16,18 @@ use std::sync::{
 
 const KEY: &str = "plugin.library";
 
+/// A native Save dialog can return either a settled filename or a single
+/// path. Only a Save request can accept the former. This grants no write.
+pub(super) fn local_file(answer: Picked, saving: bool) -> Result<Option<std::path::PathBuf>, String> {
+    match answer {
+        Picked::Saved { path, .. } if saving => Ok(Some(path)),
+        Picked::Paths(mut paths) if paths.len() == 1 => Ok(paths.pop()),
+        Picked::Cancelled => Ok(None),
+        Picked::Failed(error) | Picked::Unavailable(error) => Err(error),
+        _ => Err(tl!("Choose one local file.").into()),
+    }
+}
+
 pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
     sync_document(app);
     app.session.clear_plugin_review();
@@ -218,6 +230,22 @@ pub(super) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use filmcraft_engine::{Session, multicam::dialogue};
+
+    #[test]
+    fn accept_native_save_answers_only_for_output_choices() {
+        for name in ["Frame.qoi", "Review.craftnotes", "preset.json"] {
+            let path = std::path::PathBuf::from(name);
+            let saved = Picked::Saved { path: path.clone(), file_type: Some(0) };
+            assert!(local_file(saved.clone(), false).is_err());
+            assert_eq!(local_file(saved, true).unwrap(), Some(path.clone()));
+            for saving in [true, false] {
+                assert_eq!(local_file(Picked::Paths(vec![path.clone()]), saving).unwrap(), Some(path.clone()));
+                assert_eq!(local_file(Picked::Cancelled, saving).unwrap(), None);
+                assert!(local_file(Picked::Paths(vec![path.clone(), path.clone()]), saving).is_err());
+                assert!(local_file(Picked::Failed("Picker failed".into()), saving).is_err());
+            }
+        }
+    }
 
     #[test]
     fn retiring_old_windows_preserves_import_in_replacement_document() {

@@ -85,12 +85,10 @@ impl Review {
         if !picker.live() {
             return;
         }
-        let result = match answer {
-            Picked::Saved { path, .. } if picker.saving() => self.files.selected(picker, &path),
-            Picked::Paths(paths) if !picker.saving() && paths.len() == 1 => self.files.selected(picker, &paths[0]),
-            Picked::Cancelled => return self.files.reset(),
-            Picked::Failed(error) | Picked::Unavailable(error) => Err(error),
-            _ => Err(tl!("Choose one local JSON preset.").into()),
+        let result = match crate::panels::plugin_library::local_file(answer, picker.saving()) {
+            Ok(Some(path)) => self.files.selected(picker, &path),
+            Ok(None) => return self.files.reset(),
+            Err(error) => Err(error),
         };
         if let Err(error) = result {
             self.files.reset();
