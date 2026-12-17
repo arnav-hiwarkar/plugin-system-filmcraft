@@ -8,22 +8,39 @@ use std::{
 const LOCAL: &str = "Choose a new .qoi file in a private local folder under your home directory.";
 
 pub(super) fn chosen(path: &Path) -> Result<PathBuf, String> {
-    let name = path.file_name().and_then(|s| s.to_str()).ok_or(LOCAL)?;
+    vacant(&local(path, "qoi", LOCAL)?)
+}
+
+pub(crate) fn notes(path: &Path, export: bool) -> Result<(PathBuf, (u64, u64)), String> {
+    let extension = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { "json" } else { "craftnotes" };
+    let path = local(path, extension, "Choose a .craftnotes or .json file in a private local folder under your home directory.")?;
+    let id = folder(&path)?;
+    if export {
+        vacant(&path)?;
+    }
+    Ok((path, id))
+}
+
+fn local(path: &Path, extension: &str, error: &str) -> Result<PathBuf, String> {
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or(error)?;
     if !path.is_absolute()
-        || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("qoi"))
+        || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension))
         || path.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
         || path.to_str().is_none_or(|s| s.chars().any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))
     {
-        return Err(LOCAL.into());
+        return Err(error.into());
     }
-    let home = dirs::home_dir().ok_or(LOCAL)?;
-    let parent = path.parent().ok_or(LOCAL)?;
+    let home = dirs::home_dir().ok_or(error)?;
+    let parent = path.parent().ok_or(error)?;
     if !trusted(&home, parent) {
-        return Err(LOCAL.into());
+        return Err(error.into());
     }
-    let target = parent.join(name);
-    match fs::symlink_metadata(&target) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(target),
+    Ok(parent.join(name))
+}
+
+fn vacant(target: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(target.to_owned()),
         _ => Err("Choose a new file. Existing entries cannot be replaced.".into()),
     }
 }

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Weak, atomic::Ordering},
 };
-mod destination;
+pub(crate) mod destination;
 #[cfg(test)]
 mod tests;
 

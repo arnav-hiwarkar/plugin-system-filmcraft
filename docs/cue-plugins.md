@@ -52,3 +52,30 @@ review. Apply inserts the displayed batch once. Undo removes it together.
 Save and reopen the project to edit the native captions or markers without
 the package or SRT. Automation can open the dialog. Consent and Apply
 require interaction in the desktop window.
+
+## Exchange review comments
+
+Set sequence In and Out before opening **Captions and Markers**. Missing
+marks default to the sequence start and end. The Out frame is included,
+up to the sequence end. Choose an import or export package directly or
+from **Browse local plug-ins**. The package selects the direction only.
+Choose a separate `craft.notes.1` JSON file (`.craftnotes` or `.json`) under your home directory on a verified
+local volume in a folder only you can write to. The same folder checks as
+QOI Snapshot apply on macOS and Linux. Other platforms refuse the operation.
+
+Check the displayed range and file, then choose **Allow once and preview**.
+Times are absolute sequence ticks at 254,016,000,000 ticks per second.
+Each batch must fit in 1 MiB with 1–1,024 distinct, ordered, nonoverlapping
+comments. Check each title, body, position, duration and the file digest.
+Cancel leaves both the sequence and destination unchanged.
+
+* Export reads sequence comment markers starting in the range. A duration
+  crossing the end blocks export. URLs, authors, colors, clip markers and
+  other marker kinds stay in the project. **Apply** creates one new file.
+  Existing entries are never replaced. Export adds no undo step.
+* Import requires the same timebase. A comment outside the range or
+  overlapping any existing sequence marker blocks the batch. **Apply**
+  checks the source again and adds editable comment markers in one undo
+  step. Save and reopen to keep them independently of the file and package.
+
+The status line reports the file, count, size and digest after success.

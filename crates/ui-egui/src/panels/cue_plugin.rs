@@ -19,7 +19,7 @@ enum Step {
 enum Action {
     Choose,
     Browse,
-    Subtitle,
+    Source,
     Edit(BeatEdit),
     Allow,
     Stop,
@@ -112,10 +112,22 @@ impl CueDialog {
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
                 ui.label(consent.settings());
-                if consent.captions() {
+                if let Some(export) = consent.notes_export() {
+                    let label = if export {
+                        ui.label(tl!("Read sequence comments in this range. Apply creates a new file with their times, titles and bodies."));
+                        tl!("Choose new review file…")
+                    } else {
+                        ui.label(tl!("Read one review file up to 1 MiB. Apply adds editable comments inside this range."));
+                        tl!("Choose review file…")
+                    };
+                    ui.label(tl!("Choose a private local folder under your home directory."));
+                    if ui.button(label).clicked() {
+                        self.action = Some(Action::Source);
+                    }
+                } else if consent.captions() {
                     ui.label(tl!("Read one numbered UTF-8 SRT file up to 2 MiB. Apply adds a new subtitle track."));
                     if ui.button(tl!("Choose SRT file…")).clicked() {
-                        self.action = Some(Action::Subtitle);
+                        self.action = Some(Action::Source);
                     }
                 } else {
                     ui.label(tl!("Analyze the selected audio before effects and gain, up to ten minutes. Apply adds up to 1,024 sequence markers."));
@@ -129,10 +141,18 @@ impl CueDialog {
             }
             Step::Ready(preview) => {
                 let count = preview.rows().len();
-                if preview.captions() {
+                let receipt = preview.receipt();
+                let export = receipt.is_some_and(|r| r.export);
+                if export {
+                    ui.strong(tlf!("Export {count} sequence comments", count));
+                } else if preview.captions() {
                     ui.strong(tlf!("Add {count} captions on a new track", count));
                 } else {
                     ui.strong(tlf!("Add {count} sequence markers", count));
+                }
+                if let Some(r) = receipt {
+                    ui.label(&r.path);
+                    ui.label(format!("{} B · SHA-256 {}", r.bytes, r.digest));
                 }
                 let beats = preview.beats();
                 if let Some(grid) = beats {
@@ -159,6 +179,9 @@ impl CueDialog {
                                     }
                                 })
                             });
+                        } else if receipt.is_some() {
+                            ui.label(format!("{start:.6} s · [{}..{}) · {}", row.start.0, (row.start + row.duration).0, row.text));
+                            ui.label(&row.comment);
                         } else if preview.captions() {
                             ui.label(format!("{start:.3}–{:.3} s · {}", (row.start + row.duration).seconds(), row.text));
                         } else {
@@ -166,10 +189,16 @@ impl CueDialog {
                         }
                     }
                 });
-                ui.label(tl!("Apply adds all listed cues in one undo step."));
+                if export {
+                    ui.label(tl!("Apply creates the listed file once. Export cannot be undone."));
+                } else {
+                    ui.label(tl!("Apply adds all listed cues in one undo step."));
+                }
             }
             Step::Choose => {
-                ui.label(tl!("Choose a caption package for an SRT file or a beat grid or transient marker package for one selected audio clip."));
+                ui.label(tl!(
+                    "Choose a review notes package for sequence comments, a caption package for SRT or a beat or transient package for selected audio."
+                ));
             }
         }
         if ui.button(tl!("Choose cue package…")).clicked() {
@@ -213,12 +242,24 @@ impl CueDialog {
                     app.session.clear_plugin_review();
                     self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Cues));
                 }
-                Action::Choose | Action::Subtitle => {
-                    let (request, consent) = if matches!(action, Action::Subtitle) {
+                Action::Choose | Action::Source => {
+                    let (request, consent) = if matches!(action, Action::Source) {
                         let Step::Review(consent) = previous else {
                             return Ok(());
                         };
-                        (PickRequest::open("plugin.cues.srt").title(tl!("Choose subtitles")).filter(tl!("Subtitles"), &["srt"]), Some(consent))
+                        let request = match consent.notes_export() {
+                            Some(true) => PickRequest::save("plugin.cues.export")
+                                .title(tl!("Choose new review file"))
+                                .filter(tl!("Review notes"), &["craftnotes", "json"])
+                                .file_name("Review.craftnotes".to_owned())
+                                .suggested_extension("craftnotes")
+                                .save_as(true),
+                            Some(false) => {
+                                PickRequest::open("plugin.cues.import").title(tl!("Choose review file")).filter(tl!("Review notes"), &["craftnotes", "json"])
+                            }
+                            None => PickRequest::open("plugin.cues.srt").title(tl!("Choose subtitles")).filter(tl!("Subtitles"), &["srt"]),
+                        };
+                        (request, Some(consent))
                     } else {
                         app.session.clear_plugin_review();
                         (PickRequest::open("plugin.cues").title(tl!("Choose cue package")).filter(tl!("Plug-in"), &["craftplugin"]), None)
@@ -250,7 +291,11 @@ impl CueDialog {
                 ctx.request_repaint();
                 self.step = match (answer, prior.take()) {
                     (Picked::Paths(paths), Some(mut consent)) if paths.len() == 1 => {
-                        consent.choose_srt(&paths[0])?;
+                        if consent.notes_export().is_some() {
+                            consent.choose_notes(&paths[0])?;
+                        } else {
+                            consent.choose_srt(&paths[0])?;
+                        }
                         Step::Review(consent)
                     }
                     (Picked::Paths(paths), None) if paths.len() == 1 => Step::Review(Box::new(self.target.open(&mut app.session, Package::File(&paths[0]))?)),
@@ -320,8 +365,13 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
             app.ui.status = if app.synthetic_pass {
                 tl!("Apply these cues in the editor window.").to_owned()
             } else {
+                let receipt = preview.receipt().map(|r| {
+                    let count = r.count;
+                    let action = if r.export { tlf!("Exported {count} comments", count) } else { tlf!("Imported {count} comments", count) };
+                    format!("{action} · {} · {} B · SHA-256 {}", r.path, r.bytes, r.digest)
+                });
                 match preview.apply(&mut app.session) {
-                    Ok(()) => tl!("Added timeline cues. Undo removes the batch.").to_owned(),
+                    Ok(()) => receipt.unwrap_or_else(|| tl!("Added timeline cues. Undo removes the batch.").to_owned()),
                     Err(e) => e,
                 }
             };

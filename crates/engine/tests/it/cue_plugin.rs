@@ -212,3 +212,93 @@ fn five_attacks_cannot_authorize_an_invented_grid() {
     assert!(s.active_sequence().unwrap().markers.is_empty());
     assert_eq!(s.history.undo.len(), history);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn review_comments_are_bound_to_the_file_range_and_single_undo() {
+    use craft_plugin_review::notes::{self, Note, Sheet};
+    use filmcraft_engine::library::{Host, Route};
+    use std::fs;
+
+    let dir = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
+    let mut s = sequence();
+    let wav = dir.path().join("bed.wav");
+    fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&vec![0.0; 96000], 48000)).unwrap();
+    let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+    s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":0.0})).unwrap();
+    let rate = filmcraft_time::TICKS_PER_SECOND as u64;
+    let note = |at, duration, body: &str| Note { at, duration, title: "Cut".into(), body: body.into() };
+    let bytes = |body: &str| Sheet::new(rate, vec![note(rate / 4, rate / 8, body), note(rate / 2, 0, "Hold")]).unwrap().write().unwrap();
+    let input = dir.path().join("input.craftnotes");
+    let output = dir.path().join("output.craftnotes");
+    package(dir.path(), Command::ReviewNotes { export: false });
+    let entry =
+        Catalog::scan(dir.path(), || false).unwrap().entries.into_iter().find(|e| e.target(Host::FilmCraft).is_ok_and(|t| t.route == Route::Cues)).unwrap();
+    let import = |s: &mut Session| {
+        let mut consent = Target::capture(s)?.open(s, Package::Library(&entry))?;
+        consent.choose_notes(&input)?;
+        review(s, consent)
+    };
+    for invalid in [Sheet::new(1000, vec![note(10, 0, "Early")]), Sheet::new(rate, vec![note(rate - 1, 2, "Late")])] {
+        fs::write(&input, invalid.unwrap().write().unwrap()).unwrap();
+        assert!(import(&mut s).is_err());
+    }
+    fs::write(&input, bytes("Trim")).unwrap();
+    let changed = import(&mut s).unwrap();
+    let stamp = input.metadata().unwrap().modified().unwrap();
+    fs::write(&input, bytes("Soft")).unwrap();
+    fs::File::options().write(true).open(&input).unwrap().set_modified(stamp).unwrap();
+    assert!(changed.apply(&mut s).is_err());
+    let cancelled = import(&mut s).unwrap();
+    s.clear_plugin_review();
+    assert!(cancelled.apply(&mut s).is_err());
+    let before = s.history.undo.len();
+    let ready = import(&mut s).unwrap();
+    assert_eq!(ready.rows()[0].comment, "Soft");
+    assert_eq!(ready.receipt().unwrap().digest, notes::digest(&bytes("Soft")));
+    assert!(s.active_sequence().unwrap().markers.is_empty());
+    ready.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), before + 1);
+    assert!(import(&mut s).is_err());
+    fs::write(&input, Sheet::new(rate, vec![note(1, rate / 3, "Crosses existing marker")]).unwrap().write().unwrap()).unwrap();
+    assert!(import(&mut s).is_err());
+    fs::remove_file(&input).unwrap();
+    let mut fresh = reopen_and_undo(&mut s, dir.path());
+    assert!(s.active_sequence().unwrap().markers.is_empty());
+    let markers = &fresh.active_sequence().unwrap().markers;
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[0].duration.0 as u64, rate / 8);
+    assert_eq!(markers[0].comment, "Soft");
+    let path = package(dir.path(), Command::ReviewNotes { export: true });
+    let export = |s: &mut Session| {
+        let mut consent = Target::capture(s)?.open(s, Package::File(&path))?;
+        consent.choose_notes(&output)?;
+        review(s, consent)
+    };
+    let stale = export(&mut fresh).unwrap();
+    fresh
+        .edit_sequence("Set In", |q, _, _| {
+            q.mark_in = Some(Tick((rate / 2) as i64));
+            Ok(())
+        })
+        .unwrap();
+    assert!(stale.apply(&mut fresh).is_err());
+    let before = fresh.history.undo.len();
+    let collision = export(&mut fresh).unwrap();
+    assert!(!output.exists());
+    fs::write(&output, b"keep").unwrap();
+    assert!(collision.apply(&mut fresh).is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+    fs::remove_file(&output).unwrap();
+    let ready = export(&mut fresh).unwrap();
+    let digest = ready.receipt().unwrap().digest.clone();
+    ready.apply(&mut fresh).unwrap();
+    let written = fs::read(&output).unwrap();
+    assert_eq!(notes::digest(&written), digest);
+    let sheet = Sheet::read(&written).unwrap();
+    assert_eq!(sheet.notes.len(), 1);
+    assert_eq!(sheet.notes[0].at, rate / 2);
+    assert_eq!(sheet.notes[0].body, "Hold");
+    assert_eq!(fresh.history.undo.len(), before);
+    assert!(export(&mut fresh).is_err());
+}

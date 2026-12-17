@@ -1,10 +1,12 @@
 //! One approved source, one reviewed proposal and one sequence edit.
+mod exchange;
 pub use crate::plugin_review::Package;
 use crate::{EngineError, Session, audio_chain::Target as Audio};
 use craft_field::beats::{Estimate, Grid, Tempo};
 use craft_field::cues::{Captions, MAX_SRT_BYTES, Onsets};
 pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::tool::{Command, Ticket, ToolGrant, ToolOffer};
+use exchange::Exchange;
 use filmcraft_project::{
     Caption, CaptionTrack, ClipId, FileStamp, ItemId, Label, Marker, MarkerId, MarkerKind, Project, Sequence, TrackId, bounded_time_range,
 };
@@ -70,15 +72,21 @@ impl Target {
     pub fn open(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
         s.clear_plugin_review();
         self.check(s)?;
+        if let Package::Library(entry) = &package
+            && entry.target(crate::library::Host::FilmCraft)?.route != crate::library::Route::Cues
+        {
+            return Err("Choose a Captions and Markers package.".into());
+        }
         let offer = s.open_tool(package)?;
         let result = (|| {
             let input = match &offer.tool.command {
+                Command::ReviewNotes { export } => Input::Notes(Exchange::new(s.active_sequence().ok_or(STALE)?, *export)?),
                 Command::Captions { .. } => Input::Srt(None),
                 Command::Markers(_) | Command::Beats(_) => Input::audio(s)?,
                 Command::Audio(_) => {
                     return Err("Open this package with Clip → Audio Chain.".into());
                 }
-                _ => return Err("Choose a caption, beat grid or transient marker package.".into()),
+                _ => return Err("Choose a caption, review notes, beat grid or transient marker package.".into()),
             };
             Ok(Consent { offer, scope: Scope { target: self.clone(), input } })
         })();
@@ -117,6 +125,7 @@ impl Subtitle {
 
 #[derive(Clone, PartialEq)]
 enum Input {
+    Notes(Exchange),
     Srt(Option<Subtitle>),
     Audio(Box<Audio>, (String, FileStamp)),
 }
@@ -142,6 +151,7 @@ impl Scope {
             return Err(STALE.into());
         }
         let input = match &self.input {
+            Input::Notes(exchange) => Input::Notes(exchange.current(s.active_sequence().ok_or(STALE)?)?),
             Input::Srt(Some(file)) => Input::Srt(Some(Subtitle::capture(&file.path)?)),
             Input::Audio(..) => Input::audio(s)?,
             Input::Srt(None) => return Err("Choose an SRT file first.".into()),
@@ -165,6 +175,18 @@ impl Consent {
     pub fn captions(&self) -> bool {
         matches!(self.scope.input, Input::Srt(_))
     }
+    pub fn notes_export(&self) -> Option<bool> {
+        match &self.scope.input {
+            Input::Notes(exchange) => Some(exchange.export),
+            _ => None,
+        }
+    }
+    pub fn choose_notes(&mut self, path: &Path) -> Result<(), String> {
+        let Input::Notes(exchange) = &mut self.scope.input else {
+            return Err(STALE.into());
+        };
+        exchange.choose(path)
+    }
     pub fn choose_srt(&mut self, path: &Path) -> Result<(), String> {
         let Input::Srt(file) = &mut self.scope.input else {
             return Err("Select an audio clip instead.".into());
@@ -175,11 +197,15 @@ impl Consent {
     }
     pub fn source(&self) -> Option<String> {
         match &self.scope.input {
+            Input::Notes(exchange) => exchange.path(),
             Input::Srt(file) => file.as_ref().map(|f| f.path.display().to_string()),
             Input::Audio(audio, _) => Some(format!("{} · {:.3}–{:.3} s", audio.label(), audio.clip.start.seconds(), audio.clip.end().seconds())),
         }
     }
     pub fn settings(&self) -> String {
+        if let Input::Notes(exchange) = &self.scope.input {
+            return exchange.settings();
+        }
         match &self.offer.tool.command {
             Command::Captions { max_lines, offset_ms } => format!("Up to {max_lines} captions · {offset_ms:+} ms from sequence zero"),
             Command::Beats(b) => format!("Beat grid · {}–{} BPM · threshold {} · spacing {} ms", b.min_bpm, b.max_bpm, b.onset.threshold, b.onset.spacing_ms),
@@ -205,8 +231,21 @@ impl Consent {
                 if cancelled() {
                     return Err("Cancelled.".into());
                 }
+                let q = project.sequence(scope.target.sequence).ok_or(STALE)?;
                 let mut beats = None;
+                let mut receipt = None;
                 let (rows, bytes) = match (&scope.input, self.offer.tool.command) {
+                    (Input::Notes(exchange), Command::ReviewNotes { export }) if exchange.export == export => {
+                        let (rows, bytes) = exchange.preview(q, cancelled)?;
+                        receipt = Some(Receipt {
+                            export,
+                            path: exchange.path().ok_or(STALE)?,
+                            digest: craft_plugin_review::notes::digest(&bytes),
+                            count: rows.len(),
+                            bytes: bytes.len(),
+                        });
+                        (rows, Some(bytes))
+                    }
                     (Input::Srt(Some(file)), Command::Captions { max_lines, offset_ms }) => {
                         let bytes = file.read()?;
                         (captions(&bytes, max_lines, offset_ms)?, Some(bytes))
@@ -252,7 +291,7 @@ impl Consent {
                     }
                     _ => return Err(STALE.into()),
                 };
-                let problem = conflicts(project.sequence(scope.target.sequence).ok_or(STALE)?, &rows, bytes.is_some()).err();
+                let problem = if receipt.as_ref().is_some_and(|r| r.export) { None } else { conflicts(q, &rows, matches!(scope.input, Input::Srt(_))).err() };
                 if beats.is_none()
                     && let Some(error) = &problem
                 {
@@ -261,7 +300,7 @@ impl Consent {
                 if cancelled() {
                     return Err("Cancelled.".into());
                 }
-                Ok(Preview { grant, ticket, scope, rows, bytes, beats, problem })
+                Ok(Preview { grant, ticket, scope, rows, bytes, beats, problem, receipt })
             },
             wake,
         )
@@ -289,7 +328,7 @@ fn marker_rows(audio: &Audio, samples: &[u64], beat: bool) -> Result<Vec<Row>, S
                 return Err("Markers must be distinct and inside the approved clip.".into());
             }
             previous = Some(time);
-            Ok(Row { start: time, duration: Tick::ZERO, text: format!("{name} {}", i + 1) })
+            Ok(Row { comment: String::new(), start: time, duration: Tick::ZERO, text: format!("{name} {}", i + 1) })
         })
         .collect()
 }
@@ -371,6 +410,7 @@ pub struct Row {
     pub start: Tick,
     pub duration: Tick,
     pub text: String,
+    pub comment: String,
 }
 
 fn captions(bytes: &[u8], limit: u16, shift: i32) -> Result<Vec<Row>, String> {
@@ -389,7 +429,7 @@ fn captions(bytes: &[u8], limit: u16, shift: i32) -> Result<Vec<Row>, String> {
             if cue.text().contains("{\\") {
                 return Err("Remove caption override codes before importing.".into());
             }
-            Ok(Row { start, duration, text: cue.text().into() })
+            Ok(Row { comment: String::new(), start, duration, text: cue.text().into() })
         })
         .collect()
 }
@@ -405,8 +445,8 @@ fn conflicts(q: &Sequence, rows: &[Row], subtitles: bool) -> Result<(), String> 
         }
     } else {
         for marker in &q.markers {
-            let index = rows.partition_point(|r| r.start < marker.start);
-            if rows.get(index).is_some_and(|r| r.start == marker.start || r.start < marker.start + marker.duration) {
+            let index = rows.partition_point(|r| r.start + r.duration.max(Tick(1)) <= marker.start);
+            if rows.get(index).is_some_and(|r| r.start < marker.start + marker.duration.max(Tick(1))) {
                 return Err(format!("Marker conflict at {:.3} s. Existing markers are kept.", marker.start.seconds()));
             }
         }
@@ -414,7 +454,16 @@ fn conflicts(q: &Sequence, rows: &[Row], subtitles: bool) -> Result<(), String> 
     Ok(())
 }
 
+pub struct Receipt {
+    pub export: bool,
+    pub path: String,
+    pub digest: String,
+    pub count: usize,
+    pub bytes: usize,
+}
+
 pub struct Preview {
+    receipt: Option<Receipt>,
     grant: ToolGrant<Scope>,
     ticket: Ticket,
     scope: Scope,
@@ -456,13 +505,27 @@ impl Preview {
         &self.rows
     }
     pub fn captions(&self) -> bool {
-        self.bytes.is_some()
+        matches!(self.scope.input, Input::Srt(_))
+    }
+    pub fn receipt(&self) -> Option<&Receipt> {
+        self.receipt.as_ref()
     }
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.grant.check(&s.plugin_review, &self.scope.current(s)?)
     }
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
         let current = self.scope.current(s)?;
+        self.grant.check(&s.plugin_review, &current)?;
+        if self.ticket.is_cancelled() {
+            return Err(STALE.into());
+        }
+        if let Input::Notes(exchange) = &current.input {
+            let bytes = self.bytes.as_deref().ok_or(STALE)?;
+            exchange.verify(bytes, &self.receipt.as_ref().ok_or(STALE)?.digest)?;
+            if exchange.export {
+                return exchange.publish(bytes, || self.grant.finish(&s.plugin_review, &current, &self.ticket));
+            }
+        }
         let subtitles = self.captions();
         if let Input::Srt(Some(file)) = &self.scope.input
             && file.read()?.as_slice() != self.bytes.as_deref().ok_or(STALE)?
@@ -472,6 +535,8 @@ impl Preview {
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let label = if subtitles {
             "Add SRT Captions"
+        } else if self.receipt.is_some() {
+            "Import Review Comments"
         } else if self.beats.is_some() {
             "Add Beat Markers"
         } else {
@@ -508,9 +573,9 @@ impl Preview {
                 q.markers.extend(self.rows.into_iter().map(|r| Marker {
                     id: MarkerId(ctx.alloc()),
                     start: r.start,
-                    duration: Tick::ZERO,
+                    duration: r.duration,
                     name: r.text,
-                    comment: String::new(),
+                    comment: r.comment,
                     kind: MarkerKind::Comment,
                     color: Label::Green,
                     url: String::new(),
