@@ -323,7 +323,7 @@ enum History {
 }
 const SHORT_HISTORY_SECONDS: i64 = 10;
 const MAX_AUDIO_STATES: usize = 8;
-const ECHO_WINDOW: usize = 262_144;
+const REPLAY_WINDOW: usize = 262_144;
 const MAX_STATE_KEY_BYTES: usize = 64 * 1024;
 
 fn chain_text(item: &TrackItem) -> Option<&str> {
@@ -386,8 +386,8 @@ struct Chain {
 impl Chain {
     fn remember(&mut self, block: &[Vec<f32>]) {
         let [left, right] = block else { return };
-        let take = left.len().min(ECHO_WINDOW);
-        let discard = (self.recent.len() + take).saturating_sub(ECHO_WINDOW);
+        let take = left.len().min(REPLAY_WINDOW);
+        let discard = (self.recent.len() + take).saturating_sub(REPLAY_WINDOW);
         self.recent.drain(..discard);
         let offset = left.len() - take;
         self.recent.extend(left[offset..].iter().zip(&right[offset..]).map(|(&l, &r)| [l, r]));
@@ -484,6 +484,40 @@ fn structure_hash(item: &TrackItem) -> u64 {
 
 const BLOCK: usize = 256;
 
+fn block_frames(pos: i64, remaining: usize) -> usize {
+    (BLOCK - pos.rem_euclid(BLOCK as i64) as usize).min(remaining)
+}
+
+/// Process a private stereo excerpt on the same absolute sample grid as the
+/// clip rack. Keep a single processor across blocks, including the first
+/// partial block when a clip starts between grid points.
+pub fn preview_audio_chain(text: &str, sr: u32, start: i64, dry: &[f32], cancelled: impl Fn() -> bool) -> Result<Vec<f32>, String> {
+    if !dry.len().is_multiple_of(2) || text.len() > MAX_CHAIN_BYTES {
+        return Err("Invalid stereo audio chain input.".into());
+    }
+    let MixedChain { chain, wet_percent } = decode_audio_chain(text).ok_or("Invalid audio chain.")?;
+    let format = Format::new(sr, 2)?;
+    let mut processor = chain.prepare(format)?;
+    let mut wet = dry.to_vec();
+    if wet_percent == 0 {
+        return Ok(wet);
+    }
+    let mut i = 0;
+    while i < dry.len() {
+        if cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        let frames = block_frames(start.saturating_add((i / 2) as i64), (dry.len() - i) / 2);
+        let end = i + 2 * frames;
+        processor.process_block(&mut Pcm::new(format, &mut wet[i..end])?)?;
+        for (sample, &original) in wet[i..end].iter_mut().zip(&dry[i..end]) {
+            *sample = blend_audio_sample(original, *sample, wet_percent);
+        }
+        i = end;
+    }
+    Ok(wet)
+}
+
 /// Run `input` (planar, `input[c].len()` samples starting at timeline sample `in0`) through the
 /// chain, setting keyframed parameters per block.
 fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr: u32) {
@@ -493,7 +527,7 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
     while i < n {
         // absolute block grid: parameters update at the same samples however requests are cut
         let pos = in0 + i as i64;
-        let end = (((pos.div_euclid(BLOCK as i64) + 1) * BLOCK as i64 - in0) as usize).min(n);
+        let end = i + block_frames(pos, n - i);
         if !act.is_empty() {
             let mt = item.source_time_at(Tick::from_units(pos.div_euclid(BLOCK as i64) * BLOCK as i64, sr as i64));
             for ((e, m), d) in act.iter().zip(chain.fx.iter_mut()) {
@@ -616,7 +650,13 @@ pub(crate) fn process_reviewed(
             let audio = text.filter(|_| width == 2).and_then(|text| {
                 let format = Format::new(sr, width).ok()?;
                 let MixedChain { chain: recipe, wet_percent } = decode_audio_chain(text)?;
-                if recipe.stages.iter().any(|stage| matches!(stage, Stage::Echo { .. })) {
+                // Dry playback needs neither processor state nor a replay from the clip start.
+                if wet_percent == 0 {
+                    return None;
+                }
+                // A compressor's release envelope can still depend on a loud passage
+                // preceding the short filter preroll. Reuse the same history as Echo.
+                if recipe.stages.iter().any(|stage| matches!(stage, Stage::Echo { .. } | Stage::Compressor { .. })) {
                     history = History::FromStart;
                 } else if recipe.stages.iter().all(|stage| matches!(stage, Stage::Gain { .. } | Stage::Clip { .. })) {
                     history = History::None;
@@ -658,7 +698,7 @@ pub(crate) fn process_reviewed(
         let mut block = read(start, count);
         run(&mut chain, item, start, &mut block, sr);
         chain.next_out += count as i64;
-        if remember && a0.saturating_sub(chain.next_out) < ECHO_WINDOW as i64 {
+        if remember && a0.saturating_sub(chain.next_out) < REPLAY_WINDOW as i64 {
             chain.remember(&block);
         } else {
             chain.recent.clear();
@@ -695,7 +735,8 @@ pub(crate) fn process_reviewed(
             && (chain.audio.is_some() || !chain.fx.is_empty())
         {
             let mut states = audio_states().lock().unwrap_or_else(|e| e.into_inner());
-            states.retain(|(k, old)| k.source.0.strong_count() > 0 && (k != &key || (remember && old.next_out.abs_diff(chain.next_out) > ECHO_WINDOW as u64)));
+            states
+                .retain(|(k, old)| k.source.0.strong_count() > 0 && (k != &key || (remember && old.next_out.abs_diff(chain.next_out) > REPLAY_WINDOW as u64)));
             if states.len() >= MAX_AUDIO_STATES {
                 states.pop_front();
             }

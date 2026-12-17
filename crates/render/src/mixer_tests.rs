@@ -1167,3 +1167,50 @@ fn audio_chain_reuses_long_echo_windows_and_only_decodes_the_unseen_tail() {
     assert!(output.iter().flatten().all(|&x| x == 0.0));
     check(8600, 100, 8700, other);
 }
+
+#[test]
+fn voice_chain_cold_seek_replays_compressor_once_and_dry_seek_skips_history() {
+    use crate::audio_fx::{encode_audio_chain, preview_audio_chain, process_for_source};
+    use std::cell::Cell;
+
+    let mut rig = Rig::new(&[noise]);
+    let mut item = rig.track(0).items[0].clone();
+    item.start = Tick::from_units(37, 8000);
+    item.duration = Tick(20 * TICKS_PER_SECOND);
+    let source = rig.map.0.get(&item.item).unwrap();
+    let recipe = serde_json::from_str(
+        r#"{"version":1,"stages":[
+        {"HighPass":{"hz":85}},
+        {"Compressor":{"threshold_db":-18,"ratio":3,"attack_ms":10,"release_ms":250}},
+        {"Gain":{"db":-3}}
+    ]}"#,
+    )
+    .unwrap();
+    let decoded = Cell::new(0);
+    let read = |at: i64, frames: usize| {
+        decoded.set(decoded.get() + frames);
+        (0..2).map(|ch| (0..frames).map(|i| noise(at + i as i64, ch)).collect()).collect::<Vec<Vec<f32>>>()
+    };
+    let offset = 12 * 8000 + 113;
+    let raw = read(37, offset + 512);
+    let stereo: Vec<_> = raw[0].iter().zip(&raw[1]).flat_map(|(&l, &r)| [l, r]).collect();
+    let text = encode_audio_chain(&recipe, 65).unwrap();
+    let reference = preview_audio_chain(&text, 8000, 37, &stereo, || false).unwrap();
+    assert_ne!(reference, stereo);
+    item.effects.push(filmcraft_project::EffectInstance::new_audio_chain(text));
+    decoded.set(0);
+    let pull = |clip: &filmcraft_project::TrackItem, start: usize| process_for_source(clip, 37 + start as i64, 512, 8000, &read, Some(source), &|| true);
+    let seek = pull(&item, offset);
+    assert_eq!(decoded.replace(0), offset + 512);
+    for (i, pair) in reference[2 * offset..].chunks_exact(2).enumerate() {
+        assert_eq!([seek[0][i], seek[1][i]], [pair[0], pair[1]]);
+    }
+    assert_eq!(pull(&item, offset), seek);
+    assert_eq!(decoded.replace(0), 0);
+    item.effects.pop();
+    item.effects.push(filmcraft_project::EffectInstance::new_audio_chain(encode_audio_chain(&recipe, 0).unwrap()));
+    let dry = pull(&item, offset);
+    assert_eq!(decoded.get(), 512);
+    assert_eq!(dry[0], raw[0][offset..]);
+    assert_eq!(dry[1], raw[1][offset..]);
+}
