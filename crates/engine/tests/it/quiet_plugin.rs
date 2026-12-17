@@ -385,3 +385,49 @@ fn one_cue_across_both_cuts_joins_once_and_a_new_lock_invalidates_approval() {
     assert!(p.apply(&mut s).is_err());
     assert!(Arc::ptr_eq(&s.project, &locked));
 }
+
+#[test]
+fn linked_movie_with_reviewed_trim_is_refused_before_pause_analysis() {
+    use filmcraft_project::{
+        ItemId,
+        effect::{package_flow_def, package_repair_def},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    let path = dir.path().join("picture.gif");
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+        encoder
+            .encode_frames((0..50).map(|i| {
+                let frame = image::RgbaImage::from_pixel(16, 16, image::Rgba([i, 20, 30, 255]));
+                image::Frame::from_parts(frame, 0, 0, image::Delay::from_numer_denom_ms(40, 1))
+            }))
+            .unwrap();
+    }
+    let item = ItemId(s.execute("file.import", json!({"paths":[path]})).unwrap()["items"][0].as_u64().unwrap());
+    let pair = s
+        .edit_sequence("Use linked movie", |q, _, _| {
+            let picture = &mut q.video_tracks[0].items[0];
+            picture.item = item;
+            Ok([picture.id.0, q.audio_tracks[0].items[0].id.0])
+        })
+        .unwrap();
+    s.execute("timeline.select", json!({"clips":pair})).unwrap();
+    assert!(Target::capture_for_review(&s).is_ok());
+    for def in [package_flow_def(), package_repair_def()] {
+        for enabled in [true, false] {
+            s.edit_sequence("Add trim-bound effect", |q, _, _| {
+                let mut effect = def.instance();
+                effect.enabled = enabled;
+                q.video_tracks[0].items[0].effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            let history = s.history.undo.len();
+            assert!(Target::capture_for_review(&s).err().unwrap().contains("reviewed trim"));
+            assert!(Target::capture(&s).err().unwrap().contains("Flow"));
+            assert_eq!(s.history.undo.len(), history);
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+    }
+}

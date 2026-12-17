@@ -737,7 +737,7 @@ fn item_layer_with_review(
         fetched = Some((src, frame, n));
     }
     let mut layer = if let Some(e) = repair_effect {
-        repair::frame(project, seq, item, t, repair::settings(item, e)?, sources, &filmcraft_media::cancel::cancelled)?.1
+        repair::frame(project, seq, item, t, repair::settings(project, item, e)?, sources, &filmcraft_media::cancel::cancelled)?.1
     } else if optical {
         media_layer(project, seq, item, t, sources, MediaDecode { want, src_size, optical }).map_err(|error| error.to_string())?
     } else {

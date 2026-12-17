@@ -7,6 +7,10 @@ package such as SilenceLift from disk or the local plug-in library. The SDK
 must list FilmCraft as an available target for that package. A pending target
 refusal stops the review before audio access.
 
+Remove Flow or Temporal Repair from the linked picture before analysis,
+even if the effect is disabled. Cutting pauses changes the trim those
+effects were approved for. Review each retained shot after the cuts.
+
 1. Check the package ID, version, digest, settings, source and track list.
    **Allow once and preview** reads the first audio stream before effects and
    gain. The detector measures absolute peaks on separate channels. Low voices

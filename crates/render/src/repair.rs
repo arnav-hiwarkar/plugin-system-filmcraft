@@ -23,16 +23,16 @@ impl From<Restore> for Settings {
 }
 
 impl Settings {
-    pub fn effect(self, clip: &TrackItem) -> EffectInstance {
+    pub fn effect(self, shot: Shot) -> EffectInstance {
         let (mut effect, values) = match self {
             Self::Restore(r) => (effect::package_repair_def().instance(), [("threshold", r.threshold), ("tolerance", r.tolerance), ("strength", r.strength)]),
             Self::Flow(f) => {
                 let mut effect = effect::package_flow_def().instance();
                 effect.params.insert("radius".into(), Param::new(ParamValue::Choice(u32::from(f.radius).wrapping_sub(1))));
-                effect.params.insert("shot".into(), Param::new(ParamValue::Text(shot(clip))));
                 (effect, [("time", f.time), ("shutter", f.shutter), ("min_speed", f.min_speed)])
             }
         };
+        effect.params.insert("shot".into(), Param::new(ParamValue::Text(shot.0)));
         for (key, value) in values {
             effect.params.insert(key.into(), Param::new(ParamValue::Float(value.into())));
         }
@@ -40,9 +40,17 @@ impl Settings {
     }
 }
 
-// An edit cannot silently extend a reviewed pair into another source range.
-fn shot(clip: &TrackItem) -> String {
-    format!("{}:{}:{}", clip.item.0, clip.source_in.0, clip.duration.0)
+#[derive(Clone, PartialEq)]
+pub struct Shot(String);
+
+impl Shot {
+    pub fn capture(project: &Project, clip: &TrackItem) -> Result<Self, String> {
+        let record = project.item(clip.item).and_then(|item| item.as_media()).and_then(|m| m.last_read.as_ref());
+        let Some((identity, stamp)) = record.and_then(|r| r.identity.zip(r.stamp)) else {
+            return Err("Refresh or relink the movie to verify its identity before Temporal Repair.".into());
+        };
+        Ok(Self(format!("v2:{}:{}:{}:{}:{:016x}:{}", clip.item.0, clip.source_in.0, clip.duration.0, identity.size, identity.fingerprint, stamp.modified)))
+    }
 }
 
 pub enum Window {
@@ -218,7 +226,7 @@ pub(crate) fn enabled(clip: &TrackItem) -> Option<&EffectInstance> {
     clip.effects.iter().find(|e| e.enabled && effect::is_repair(&e.effect))
 }
 
-pub(crate) fn settings(clip: &TrackItem, e: &EffectInstance) -> Result<Settings, String> {
+pub(crate) fn settings(project: &Project, clip: &TrackItem, e: &EffectInstance) -> Result<Settings, String> {
     if clip.effects.iter().filter(|fx| fx.enabled && fx.def().is_some_and(|d| !d.intrinsic)).count() != 1 || !e.masks.is_empty() {
         return Err("Use Repair alone, without effect masks or other effects.".into());
     }
@@ -229,11 +237,15 @@ pub(crate) fn settings(clip: &TrackItem, e: &EffectInstance) -> Result<Settings,
         },
         _ => Err("Repair needs constant settings."),
     };
+    let constant = |key: &str| e.params.get(key).filter(|p| !p.is_animated()).map(|p| &p.value);
+    let shot = Shot::capture(project, clip)?;
+    if !matches!(constant("shot"), Some(ParamValue::Text(binding)) if *binding == shot.0) {
+        let label = if e.effect == PACKAGE_FLOW { "flow" } else { "repair" };
+        return Err(format!(
+            "The approved {label} shot changed or cannot be verified. Undo the change or remove the effect and review the movie and trim again."
+        ));
+    }
     if e.effect == PACKAGE_FLOW {
-        let constant = |key: &str| e.params.get(key).filter(|p| !p.is_animated()).map(|p| &p.value);
-        if !matches!(constant("shot"), Some(ParamValue::Text(binding)) if *binding == shot(clip)) {
-            return Err("The approved flow shot changed. Remove the effect and review the new trim.".into());
-        }
         let radius = match constant("radius") {
             Some(ParamValue::Choice(index)) if *index < 8 => *index as u8 + 1,
             _ => return Err("Invalid flow search radius.".into()),

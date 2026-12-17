@@ -42,11 +42,6 @@ set time to 0 and increase shutter. Fast movement outside the search
 radius may remain sharp. Reduce radius if the search exceeds the SDK
 budget of 320 million comparisons.
 
-The project records the reviewed media item, source in-point and duration.
-After a slip, trim, split or media item change, remove Flow and review
-the new shot. Transitions attached to the clip or overlapping it prevent
-repair even if added later.
-
 ## Restore
 
 Restore needs at least three frames. It reads current, previous and next
@@ -65,6 +60,19 @@ different neighbors stays intact. Rapid motion or a deliberate flash can
 still look like a defect. Split around intentional flashes or undo the edit.
 
 ## Limits and recovery
+
+Both Flow and Restore save the reviewed item, source in-point, duration,
+file size, content fingerprint and modification time. Moving the clip on
+the timeline preserves approval. Slipping, splitting, trimming or relinking
+to different footage can invalidate it. Undo the change or remove the
+effect and review the new shot. Attached or overlapping transitions also
+prevent repair.
+
+Older projects still open. If the effect has no saved movie identity,
+disable it to continue editing or remove it and review the shot again.
+Refresh or relink the movie first if FilmCraft lacks a file record.
+The fingerprint samples the first and last MiB. An edit in the middle
+that preserves file size and modification time can go undetected.
 
 Use a local online movie with frame-aligned trims at normal speed. Match
 the sequence to the movie rate and use standard Rec. 709 and frame sampling.

@@ -22,6 +22,7 @@ pub struct Target {
     item: ItemId,
     path: String,
     stamp: FileStamp,
+    shot: repair::Shot,
     media: u64,
     frame_epoch: u64,
     time: Tick,
@@ -60,6 +61,7 @@ impl Target {
         if movie.last_read.as_ref().and_then(|r| r.stamp).is_some_and(|old| old != stamp) {
             return Err("The movie changed since import. Refresh or relink it before repair.".into());
         }
+        let shot = repair::Shot::capture(&s.project, clip)?;
         let step = rate.frame_duration().0;
         let first = clip.source_in.0 / step;
         let last = first + clip.duration.0 / step - 1;
@@ -76,6 +78,7 @@ impl Target {
             item: clip.item,
             path,
             stamp,
+            shot,
             media: s.media.last_change(),
             time,
             label,
@@ -235,7 +238,7 @@ impl Preview {
                 return Err(crate::EngineError::Other(STALE.into()));
             }
             let (_, clip) = q.find_item_mut(current.clip).ok_or_else(|| crate::EngineError::Other(STALE.into()))?;
-            let effect = settings.effect(clip);
+            let effect = settings.effect(current.shot);
             clip.effects.push(effect);
             Ok(())
         })

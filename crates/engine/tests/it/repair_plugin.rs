@@ -363,3 +363,60 @@ fn flow_holds_current_across_detected_cut_and_refuses_extended_shot() {
         filmcraft_render::optics::checked_frame(&provider, |p| filmcraft_render::render_sequence(&s.project, seq, s.playhead(), Default::default(), p));
     assert!(result.unwrap_err().contains("approved flow shot"));
 }
+
+fn checked_shot(s: &Session) -> Result<filmcraft_render::Image, String> {
+    let provider = s.media.full_res_provider(s.project.clone(), s.services.clone());
+    let seq = s.state.active_sequence.unwrap();
+    checked_frame(&provider, |p| render_sequence(&s.project, seq, Tick::ZERO, Default::default(), p))
+}
+
+#[test]
+fn force_relink_invalidates_review_even_with_identical_geometry_and_timing() {
+    for flow in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut s = if flow { moving(dir.path()) } else { scene(dir.path()) };
+        drop(fixture(other.path(), Command::Flow(Flow::default()), |i, _, _| (i * 40) as u8));
+        review(&mut s, dir.path()).apply(&mut s).unwrap();
+        let before = checked_shot(&s).unwrap();
+        let item = s.active_sequence().unwrap().video_tracks[0].items[0].item;
+        s.execute("media.relink", json!({"item":item.0,"path":other.path().join("flash.gif"),"force":true,"relinkOthers":false})).unwrap();
+        assert!(checked_shot(&s).unwrap_err().contains("remove the effect"));
+        let path = dir.path().join("relinked.fcproj");
+        s.execute("file.saveAs", json!({"path":path})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(checked_shot(&s).unwrap(), before);
+        let mut reopened = Session::default();
+        reopened.execute("file.open", json!({"path":path})).unwrap();
+        assert!(checked_shot(&reopened).unwrap_err().contains("remove the effect"));
+    }
+}
+
+#[test]
+fn legacy_effects_open_without_granting_a_new_movie_approval() {
+    use filmcraft_project::{
+        ParamValue,
+        effect::{PACKAGE_FLOW, PACKAGE_REPAIR},
+    };
+    for flow in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = if flow { moving(dir.path()) } else { scene(dir.path()) };
+        review(&mut s, dir.path()).apply(&mut s).unwrap();
+        s.edit_sequence("Earlier project format", |q, _, _| {
+            let clip = &mut q.video_tracks[0].items[0];
+            if flow {
+                let trim = format!("{}:{}:{}", clip.item.0, clip.source_in.0, clip.duration.0);
+                clip.effect_mut(PACKAGE_FLOW).unwrap().params.get_mut("shot").unwrap().value = ParamValue::Text(trim);
+            } else {
+                clip.effect_mut(PACKAGE_REPAIR).unwrap().params.remove("shot");
+            }
+            Ok(())
+        })
+        .unwrap();
+        let path = dir.path().join("legacy.fcproj");
+        s.execute("file.saveAs", json!({"path":path})).unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("file.open", json!({"path":path})).unwrap();
+        assert!(checked_shot(&reopened).unwrap_err().contains("cannot be verified"));
+    }
+}

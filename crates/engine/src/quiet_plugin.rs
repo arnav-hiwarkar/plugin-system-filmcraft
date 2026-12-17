@@ -82,6 +82,11 @@ impl Target {
         {
             return Err(PAIR.into());
         }
+        if p.effects.iter().any(|e| filmcraft_project::effect::is_repair(&e.effect)) {
+            return Err(
+                "Shortening pauses changes the reviewed trim. Remove Flow or Temporal Repair from the picture first, then review each retained shot.".into()
+            );
+        }
         let rate = q.settings.frame_rate;
         if [p.start, p.end()].into_iter().any(|time| rate.tick_of(rate.frame_at(time)) != time) {
             return Err("Align both ends of the linked pair to sequence frames before shortening pauses.".into());
