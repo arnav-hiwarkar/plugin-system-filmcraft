@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-craft-encode = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b" }
+craft-encode = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "8ed7ea73dffc1610ffed6134acb5b453d72593d4" }
 craft-audio = { workspace = true }
 craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "9ed0b22e4e4187e1327f2c9a7180e8b2f7967e8d" }
 craft-exr = { workspace = true }
@@ -40,7 +40,7 @@ web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "bmp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b", features = ["metal"] }
+craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "8ed7ea73dffc1610ffed6134acb5b453d72593d4", features = ["metal"] }
 
 [dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

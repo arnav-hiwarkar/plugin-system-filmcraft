@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "craft-brush-pack"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1855,7 +1855,7 @@ dependencies = [
 [[package]]
 name = "craft-encode"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 
 [[package]]
 name = "craft-exr"
@@ -1873,7 +1873,7 @@ dependencies = [
 [[package]]
 name = "craft-ext-core"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1892,7 +1892,7 @@ dependencies = [
 [[package]]
 name = "craft-field"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "rayon",
  "serde",
@@ -2322,7 +2322,7 @@ dependencies = [
 [[package]]
 name = "craft-pixel-gpu"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "craft-field",
  "craft-plugin-lab",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin-lab"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "craft-brush-pack",
  "craft-field",
@@ -2399,7 +2399,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin-review"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "craft-brush-pack",
  "craft-ext-core",
@@ -2919,12 +2919,14 @@ dependencies = [
 [[package]]
 name = "craft-videotoolbox"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b#43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b"
+source = "git+https://github.com/arnav-hiwarkar/plugins-craft-extensions?rev=8ed7ea73dffc1610ffed6134acb5b453d72593d4#8ed7ea73dffc1610ffed6134acb5b453d72593d4"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
+ "objc2-metal 0.3.2",
  "objc2-video-toolbox",
+ "wgpu",
 ]
 
 [[package]]
@@ -4299,6 +4301,7 @@ dependencies = [
  "craft-tga",
  "craft-tiff",
  "craft-video",
+ "craft-videotoolbox",
  "filmcraft-audio-dsp",
  "filmcraft-codecs",
  "filmcraft-color",
@@ -4379,6 +4382,7 @@ version = "0.21.1"
 dependencies = [
  "bytemuck",
  "craft-color-transform",
+ "craft-videotoolbox",
  "filmcraft-color",
  "filmcraft-export",
  "filmcraft-frame",
