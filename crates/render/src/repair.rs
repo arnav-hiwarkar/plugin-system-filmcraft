@@ -1,10 +1,103 @@
 //! A native, source-space pass before Motion. No recursive evaluation or frame history.
 use crate::{Image, SourceProvider};
-use craft_field::frames::{Frame, Grid, Plan, Restore};
-use filmcraft_project::{EffectInstance, MediaRef, ParamValue, Project, Sequence, TimeInterpolation, TrackItem, effect::PACKAGE_REPAIR};
+use craft_field::{
+    flow::{self, Flow},
+    frames::{self, Frame, Grid, Read, Restore, Slot},
+};
+use filmcraft_project::{
+    EffectInstance, MediaRef, Param, ParamValue, Project, Sequence, TimeInterpolation, TrackItem,
+    effect::{self, PACKAGE_FLOW},
+};
 use filmcraft_time::Tick;
 
-pub fn plan(project: &Project, seq: &Sequence, clip: &TrackItem, time: Tick, repair: Restore) -> Result<Plan, String> {
+#[derive(Clone, Copy)]
+pub enum Settings {
+    Restore(Restore),
+    Flow(Flow),
+}
+
+impl From<Restore> for Settings {
+    fn from(value: Restore) -> Self {
+        Self::Restore(value)
+    }
+}
+
+impl Settings {
+    pub fn effect(self, clip: &TrackItem) -> EffectInstance {
+        let (mut effect, values) = match self {
+            Self::Restore(r) => (effect::package_repair_def().instance(), [("threshold", r.threshold), ("tolerance", r.tolerance), ("strength", r.strength)]),
+            Self::Flow(f) => {
+                let mut effect = effect::package_flow_def().instance();
+                effect.params.insert("radius".into(), Param::new(ParamValue::Choice(u32::from(f.radius).wrapping_sub(1))));
+                effect.params.insert("shot".into(), Param::new(ParamValue::Text(shot(clip))));
+                (effect, [("time", f.time), ("shutter", f.shutter), ("min_speed", f.min_speed)])
+            }
+        };
+        for (key, value) in values {
+            effect.params.insert(key.into(), Param::new(ParamValue::Float(value.into())));
+        }
+        effect
+    }
+}
+
+// An edit cannot silently extend a reviewed pair into another source range.
+fn shot(clip: &TrackItem) -> String {
+    format!("{}:{}:{}", clip.item.0, clip.source_in.0, clip.duration.0)
+}
+
+pub enum Window {
+    Restore(frames::Plan),
+    Flow(flow::Plan, Vec<Read>),
+}
+
+impl Window {
+    pub fn reads(&self) -> &[Read] {
+        match self {
+            Self::Restore(plan) => plan.reads(),
+            Self::Flow(_, reads) => reads,
+        }
+    }
+
+    fn live_bytes(&self) -> usize {
+        match self {
+            Self::Restore(plan) => plan.live_bytes(),
+            Self::Flow(plan, _) => plan.output_bytes() * 3 + plan.scratch_bytes(),
+        }
+    }
+
+    fn render(&self, inputs: &[Frame<'_>], stop: &dyn Fn() -> bool) -> Result<Vec<flow::Pixel>, String> {
+        match (self, inputs) {
+            (Self::Restore(plan), _) => plan.render(inputs, None, stop).map_err(|e| format!("Repair failed · {e:?}")),
+            (Self::Flow(plan, ..), [a, b]) => {
+                let pair = plan.estimate(a.pixels, b.pixels, stop)?;
+                if !pair.is_cut() {
+                    return Ok(pair.render(stop)?);
+                }
+                hold(a.pixels, stop)
+            }
+            (Self::Flow(..), [a]) => hold(a.pixels, stop),
+            _ => Err("Missing flow frames.".into()),
+        }
+    }
+}
+
+fn hold(current: &[flow::Pixel], stop: &dyn Fn() -> bool) -> Result<Vec<flow::Pixel>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(current.len()).map_err(|_| "Cannot allocate held frame.")?;
+    for chunk in current.chunks(1024) {
+        if stop() {
+            return Err("Repair cancelled.".into());
+        }
+        out.extend_from_slice(chunk);
+    }
+    Ok(out)
+}
+
+pub fn plan(project: &Project, seq: &Sequence, clip: &TrackItem, time: Tick, repair: impl Into<Settings>) -> Result<Window, String> {
+    let track = seq.video_tracks.iter().find(|t| t.item(clip.id).is_some()).ok_or("Missing repair track.")?;
+    if track.transitions.iter().any(|tr| tr.from == Some(clip.id) || tr.to == Some(clip.id) || (tr.start < clip.end() && clip.start < tr.end())) {
+        return Err("Remove attached or overlapping transitions before repair.".into());
+    }
     let media = project.item(clip.item).and_then(|i| i.as_media()).ok_or("Select a movie, not a nest or subclip.")?;
     if !matches!(media.media, MediaRef::File { .. })
         || media.info.kind != filmcraft_media::MediaKind::Movie
@@ -32,6 +125,7 @@ pub fn plan(project: &Project, seq: &Sequence, clip: &TrackItem, time: Tick, rep
     if !seq.settings.color.is_plain()
         || rate != video.frame_rate
         || step <= 0
+        || rate.tick_of(1).0 != step
         || clip.source_in.0 < 0
         || [clip.start, clip.duration, clip.source_in].iter().any(|t| t.0 % step != 0)
     {
@@ -44,7 +138,24 @@ pub fn plan(project: &Project, seq: &Sequence, clip: &TrackItem, time: Tick, rep
     let first = clip.source_in.0 / step;
     let current = first + (time - clip.start).0 / step;
     let grid = Grid { width: video.width as usize, height: video.height as usize, masked: false };
-    repair.plan(grid, current, first, end / step - 1).map_err(|e| format!("Repair needs valid settings and at most 4096 × 2160 pixels · {e:?}"))
+    let last = end / step - 1;
+    match repair.into() {
+        Settings::Restore(r) => {
+            r.plan(grid, current, first, last).map(Window::Restore).map_err(|e| format!("Repair needs valid settings and at most 4096 × 2160 pixels · {e:?}"))
+        }
+        Settings::Flow(f) => {
+            if project.source_par(clip.item) != Some((1, 1)) || grid.width.saturating_mul(grid.height) > 4096 * 2160 {
+                return Err("Flow needs square pixels and at most 8,847,360 source pixels.".into());
+            }
+            let plan = f.plan(grid.width, grid.height)?;
+            let read = |index| Read { slot: Slot::Shot, index };
+            let mut reads = vec![read(current)];
+            if current < last {
+                reads.push(read(current + 1));
+            }
+            Ok(Window::Flow(plan, reads))
+        }
+    }
 }
 
 pub fn frame(
@@ -52,7 +163,7 @@ pub fn frame(
     seq: &Sequence,
     clip: &TrackItem,
     time: Tick,
-    repair: Restore,
+    repair: impl Into<Settings>,
     sources: &dyn SourceProvider,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Image, Image), String> {
@@ -95,16 +206,19 @@ pub fn frame(
         images.push(image);
     }
     let frames: Vec<_> = plan.reads().iter().zip(&images).map(|(&read, image)| Frame { read, pixels: image.px.as_chunks::<4>().0 }).collect();
-    let pixels = plan.render(&frames, None, stop).map_err(|e| format!("Repair failed · {e:?}"))?;
+    let pixels = plan.render(&frames, stop)?;
+    if stop() {
+        return Err("Repair cancelled.".into());
+    }
     let before = images.into_iter().next().ok_or("Missing current frame.")?;
     Ok((before, Image { w: w as usize, h: h as usize, px: pixels.into_flattened() }))
 }
 
 pub(crate) fn enabled(clip: &TrackItem) -> Option<&EffectInstance> {
-    clip.effects.iter().find(|e| e.enabled && e.effect == PACKAGE_REPAIR)
+    clip.effects.iter().find(|e| e.enabled && effect::is_repair(&e.effect))
 }
 
-pub(crate) fn settings(clip: &TrackItem, e: &EffectInstance) -> Result<Restore, String> {
+pub(crate) fn settings(clip: &TrackItem, e: &EffectInstance) -> Result<Settings, String> {
     if clip.effects.iter().filter(|fx| fx.enabled && fx.def().is_some_and(|d| !d.intrinsic)).count() != 1 || !e.masks.is_empty() {
         return Err("Use Repair alone, without effect masks or other effects.".into());
     }
@@ -113,7 +227,18 @@ pub(crate) fn settings(clip: &TrackItem, e: &EffectInstance) -> Result<Restore, 
             ParamValue::Float(v) => Ok(*v as f32),
             _ => Err("Invalid repair setting."),
         },
-        _ => Err("Repair needs three constant settings."),
+        _ => Err("Repair needs constant settings."),
     };
-    Ok(Restore { threshold: value("threshold")?, tolerance: value("tolerance")?, strength: value("strength")? })
+    if e.effect == PACKAGE_FLOW {
+        let constant = |key: &str| e.params.get(key).filter(|p| !p.is_animated()).map(|p| &p.value);
+        if !matches!(constant("shot"), Some(ParamValue::Text(binding)) if *binding == shot(clip)) {
+            return Err("The approved flow shot changed. Remove the effect and review the new trim.".into());
+        }
+        let radius = match constant("radius") {
+            Some(ParamValue::Choice(index)) if *index < 8 => *index as u8 + 1,
+            _ => return Err("Invalid flow search radius.".into()),
+        };
+        return Ok(Settings::Flow(Flow { radius, time: value("time")?, shutter: value("shutter")?, min_speed: value("min_speed")? }));
+    }
+    Ok(Settings::Restore(Restore { threshold: value("threshold")?, tolerance: value("tolerance")?, strength: value("strength")? }))
 }

@@ -1,23 +1,44 @@
-//! A generated five-frame GIF. Trim to the middle three so both sides have
-//! real handles that would change the edge pixels if a read escaped the shot.
-use craft_field::frames::Restore;
+//! Generated five-frame GIFs trimmed to leave real handles on both sides.
+use craft_field::{flow::Flow, frames::Restore};
 use craft_plugin_review::tool::{Command, Tool};
 use filmcraft_engine::{
     Session,
     repair_plugin::{Package, Preview, Target},
 };
+use filmcraft_frame::{AudioBuffer, VideoFrame};
+use filmcraft_media::{FrameRequest, MediaInfo, MediaSource, SharedSource};
+use filmcraft_render::{SourceProvider, optics::checked_frame, render_sequence};
 use filmcraft_time::Tick;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use std::{path::Path, sync::mpsc};
 
 fn scene(dir: &Path) -> Session {
+    fixture(
+        dir,
+        Command::Restore(Restore { threshold: 0.5, tolerance: 0.05, strength: 0.75 }),
+        |i, x, _| {
+            if i % 2 == 1 && (x < 160 || i == 1) { 255 } else { 0 }
+        },
+    )
+}
+
+fn moving(dir: &Path) -> Session {
+    fixture(dir, Command::Flow(Flow { shutter: 0.8, ..Flow::default() }), |i, x, y| {
+        // A reproducible textured card moves two pixels per frame.
+        let u = x + 10 - i * 2;
+        if (u * 37 + y * 71 + u * y * 13) % 101 < 50 { 255 } else { 0 }
+    })
+}
+
+fn fixture(dir: &Path, command: Command, pixel: impl Fn(u32, u32, u32) -> u8) -> Session {
     let path = dir.join("flash.gif");
     {
         let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
         encoder
             .encode_frames((0..5).map(|i| {
-                let frame = image::RgbaImage::from_fn(320, 180, |x, _| {
-                    let v = if i % 2 == 1 && (x < 160 || i == 1) { 255 } else { 0 };
+                let frame = image::RgbaImage::from_fn(320, 180, |x, y| {
+                    let v = pixel(i, x, y);
                     image::Rgba([v, v, v, 255])
                 });
                 image::Frame::from_parts(frame, 0, 0, image::Delay::from_numer_denom_ms(40, 1))
@@ -39,20 +60,18 @@ fn scene(dir: &Path) -> Session {
         .unwrap();
     s.set_playhead(rate.tick_of(1));
     s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
-    let tool = Tool {
-        schema: "craft.tool.1".into(),
-        id: "studio.example.repair-test".into(),
-        version: [1, 0, 0],
-        title: "Repair Test".into(),
-        command: Command::Restore(Restore { threshold: 0.5, tolerance: 0.05, strength: 0.75 }),
-    };
+    let tool = Tool { schema: "craft.tool.1".into(), id: "studio.example.repair-test".into(), version: [1, 0, 0], title: "Repair Test".into(), command };
     std::fs::write(dir.join("repair.craftplugin"), tool.pack().unwrap()).unwrap();
     s
 }
 
 fn review(s: &mut Session, dir: &Path) -> Preview {
-    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let consent = Target::capture(s).unwrap().open(s, Package::File(&dir.join("repair.craftplugin"))).unwrap();
+    preview_at(s, consent)
+}
+
+fn preview_at(s: &Session, consent: filmcraft_engine::repair_plugin::Consent) -> Preview {
+    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(!consent.package().status.enabled);
     let (tx, rx) = mpsc::channel();
     let job = consent
@@ -105,32 +124,55 @@ fn bilateral_repair_survives_without_package_and_exports_the_reviewed_pixels() {
     assert_eq!(image::open(dir.path().join("shot001.png")).unwrap().into_rgba8().into_raw(), after);
 }
 
+struct Recorded {
+    source: SharedSource,
+    times: Mutex<Vec<Tick>>,
+    missing: Option<Tick>,
+}
+impl MediaSource for Recorded {
+    fn info(&self) -> &MediaInfo {
+        self.source.info()
+    }
+    fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        self.times.lock().unwrap().push(req.time);
+        if Some(req.time) == self.missing {
+            return Err(filmcraft_media::MediaError::NoStream("video"));
+        }
+        self.source.video_frame_online(req)
+    }
+    fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+        self.source.audio(start, frames, rate)
+    }
+}
+
+#[test]
+fn flow_reads_only_forward_and_stops_during_estimation() {
+    use filmcraft_render::repair::{Settings, frame};
+    let dir = tempfile::tempdir().unwrap();
+    let s = moving(dir.path());
+    let q = s.active_sequence().unwrap();
+    let clip = &q.video_tracks[0].items[0];
+    let provider = s.media.full_res_provider(s.project.clone(), s.services.clone());
+    let source = Arc::new(Recorded { source: provider.source(clip.item).unwrap(), times: Mutex::new(Vec::new()), missing: None });
+    let get = |_| -> Option<SharedSource> { Some(source.clone()) };
+    let rate = s.sequence_rate();
+    let render = |i, stop: &dyn Fn() -> bool| frame(&s.project, q, clip, rate.tick_of(i), Settings::Flow(Flow::default()), &get, stop);
+    let (a, b) = render(2, &|| false).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(*source.times.lock().unwrap(), vec![rate.tick_of(3)]);
+    source.times.lock().unwrap().clear();
+    let calls = std::cell::Cell::new(0);
+    let error = render(0, &|| {
+        calls.set(calls.get() + 1);
+        calls.get() > 150
+    })
+    .unwrap_err();
+    assert!(error.contains("cancelled"));
+    assert_eq!(*source.times.lock().unwrap(), vec![rate.tick_of(1), rate.tick_of(2)]);
+}
+
 #[test]
 fn trimmed_edges_read_only_current_and_missing_neighbors_fail_checked_render() {
-    use filmcraft_frame::{AudioBuffer, VideoFrame};
-    use filmcraft_media::{FrameRequest, MediaInfo, MediaSource, SharedSource};
-    use filmcraft_render::{SourceProvider, optics::checked_frame, render_sequence};
-    use std::sync::{Arc, Mutex};
-    struct Recorded {
-        source: SharedSource,
-        times: Mutex<Vec<Tick>>,
-        missing: Option<Tick>,
-    }
-    impl MediaSource for Recorded {
-        fn info(&self) -> &MediaInfo {
-            self.source.info()
-        }
-        fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
-            self.times.lock().unwrap().push(req.time);
-            if Some(req.time) == self.missing {
-                return Err(filmcraft_media::MediaError::NoStream("video"));
-            }
-            self.source.video_frame_online(req)
-        }
-        fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<AudioBuffer> {
-            self.source.audio(start, frames, rate)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let mut s = scene(dir.path());
     s.set_playhead(Tick::ZERO);
@@ -235,5 +277,89 @@ fn attached_transition_outside_shot_still_uses_its_handles() {
             reverse: false,
         });
         assert!(Target::capture(&s).is_err());
+        let q = s.active_sequence().unwrap();
+        let clip = &q.video_tracks[0].items[0];
+        let settings = filmcraft_render::repair::Settings::Flow(Flow::default());
+        let result = filmcraft_render::repair::plan(&s.project, q, clip, s.playhead(), settings);
+        assert!(matches!(result, Err(error) if error.contains("transitions")));
     }
+}
+
+#[test]
+fn flow_scrubs_inside_trim_then_survives_seek_undo_reopen_and_export() {
+    use filmcraft_export::{ExportSettings, Format, GpuRendering, Progress, export};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = moving(dir.path());
+    let history = s.history.undo.len();
+    let time = s.playhead();
+    let mut consent = review(&mut s, dir.path()).revise();
+    consent.scrub(i64::MAX);
+    assert_eq!(consent.reads(), "3");
+    let edge = preview_at(&s, consent);
+    assert_eq!(edge.samples()[0], edge.samples()[1]);
+    let mut consent = edge.revise();
+    consent.scrub(1);
+    assert_eq!(consent.reads(), "1, 2");
+    let preview = preview_at(&s, consent);
+    assert_eq!(s.playhead(), time);
+    let before = preview.samples()[0].1.clone();
+    let after = preview.samples()[1].1.clone();
+    assert_ne!(after, before);
+    assert_eq!(s.history.undo.len(), history);
+    preview.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let path = dir.path().join("motion.fcproj");
+    s.execute("file.saveAs", json!({"path":path})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.try_render_program_at(1.0, Tick::ZERO).unwrap().over_black_rgba8(), before);
+    std::fs::remove_file(dir.path().join("repair.craftplugin")).unwrap();
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":path})).unwrap();
+    for i in [0, 2, 1, 0] {
+        let out = fresh.try_render_program_at(1.0, fresh.sequence_rate().tick_of(i)).unwrap();
+        if i == 0 {
+            assert_eq!(out.over_black_rgba8(), after);
+        }
+    }
+    let provider = fresh.media.full_res_provider(fresh.project.clone(), fresh.services.clone());
+    let seq = fresh.state.active_sequence.unwrap();
+    let settings = ExportSettings {
+        format: Format::PngSequence,
+        path: dir.path().join("motion.png").to_string_lossy().into_owned(),
+        include_audio: false,
+        gpu_rendering: GpuRendering::Off,
+        ..Default::default()
+    };
+    export(&fresh.project, seq, &settings, &provider, &Progress::default()).unwrap();
+    assert_eq!(image::open(dir.path().join("motion000.png")).unwrap().into_rgba8().into_raw(), after);
+    fresh
+        .edit_sequence("Turn off interpolation and blur", |q, _, _| {
+            let effect = q.video_tracks[0].items[0].effect_mut(filmcraft_project::effect::PACKAGE_FLOW).unwrap();
+            for key in ["time", "shutter"] {
+                effect.param_mut(key).unwrap().value = filmcraft_project::ParamValue::Float(0.0);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fresh.try_render_program_at(1.0, Tick::ZERO).unwrap().over_black_rgba8(), before);
+}
+
+#[test]
+fn flow_holds_current_across_detected_cut_and_refuses_extended_shot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = fixture(dir.path(), Command::Flow(Flow { time: 1.0, ..Flow::default() }), |i, _, _| if i < 3 { 0 } else { 255 });
+    let preview = review(&mut s, dir.path());
+    assert_eq!(preview.samples()[0], preview.samples()[1]);
+    preview.apply(&mut s).unwrap();
+    let rate = s.sequence_rate();
+    s.edit_sequence("Extend shot", |q, _, _| {
+        q.video_tracks[0].items[0].duration = rate.tick_of(4);
+        Ok(())
+    })
+    .unwrap();
+    let provider = s.media.full_res_provider(s.project.clone(), s.services.clone());
+    let seq = s.state.active_sequence.unwrap();
+    let result =
+        filmcraft_render::optics::checked_frame(&provider, |p| filmcraft_render::render_sequence(&s.project, seq, s.playhead(), Default::default(), p));
+    assert!(result.unwrap_err().contains("approved flow shot"));
 }

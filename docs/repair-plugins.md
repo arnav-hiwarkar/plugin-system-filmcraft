@@ -1,38 +1,63 @@
 # Temporal Repair
 
-Use this for a one-frame bright speck or dark dropout. Split the movie at
-each cut first. FilmCraft treats the visible span of one timeline clip as
-one shot. It cannot detect a scene change inside that clip.
+Choose **Restore** for a one-frame bright speck or dark dropout. Choose
+**Flow** to interpolate toward the next frame or add motion blur. Split
+the movie at each cut first. FilmCraft treats the visible span of one
+timeline clip as one shot.
 
 1. Select one movie on a visible, unlocked video track. Park the playhead
-   on the defect. Choose **Clip → Temporal Repair…** (`plugin.repair`) in
-   the desktop editor. Pick a Restore `.craftplugin` file or browse the
-   local library.
-2. Check the ID, version, digest, settings and zero-based source frame
-   numbers. **Allow once and preview** lets FilmCraft request the current
-   frame, then the previous and next frames of this clip from the original
-   movie. On the first or last frame it requests only that frame and leaves
-   it unchanged. No transition handles or adjacent clips enter the repair.
-   A decoder may internally process other pictures to seek to a frame.
+   on it. Choose **Clip → Temporal Repair…** (`plugin.repair`) in the desktop
+   editor. Pick a Restore or Flow `.craftplugin` file or browse the local
+   library.
+2. Check the ID, version, digest and settings. Scrub **Preview source frame**
+   to choose a zero-based frame inside the shot without moving the playhead.
+   Check the listed reads. **Allow once and preview** requests those frames
+   from the original movie. No transition handles or adjacent clips enter
+   the repair. A decoder may internally process other pictures during a seek.
 3. Compare **Before** and **After**. These show the source over black before
    Motion, Opacity or other tracks. The repair runs at full resolution.
-   The dialog reduces the result to at most 512 pixels on the long edge,
-   so inspect small defects at full size in the Program monitor after Apply.
-   **Stop preview** cancels cooperatively. A decoder may take time to stop.
-   Cancel closes the review without editing.
-4. **Apply** adds one native video effect to the entire clip. Each interior
-   frame gets its own three-frame window during playback and export. Audio
-   stays unchanged. Undo once to remove the effect. Save and reopen as usual.
-   The project stores three numbers and needs no package to render.
+   The dialog reduces the result to at most 512 pixels on the long edge.
+   Use **Review another frame** to discard that preview and grant a fresh
+   read. **Stop preview** cancels cooperatively. A decoder may take time to
+   stop. Cancel closes the review without editing.
+4. **Apply** adds one native video effect to the entire clip. Audio and clip
+   duration stay unchanged. Undo once to remove it. The project stores
+   constant settings and renders without the package after reopening.
+   Inspect the result at full size in the Program monitor.
 
-## Choosing settings
+## Motion Interpolation and Blur
 
-**Threshold** sets the minimum change from both neighbors in linear,
-premultiplied RGB. **Tolerance** sets how much the neighbors can disagree
-and must be smaller than Threshold. When alpha differs or any neighboring
-channel disagrees too much, FilmCraft leaves the pixel alone. Otherwise
-each channel that spikes or dips against both neighbors moves toward their
-mean by **Strength** (0 to 1). A package with zero strength is refused.
+Flow needs at least two frames and square source pixels. Each seek, playback
+frame or export starts from the current source picture and the next one.
+The final frame reads only itself. A detected scene change also holds the
+current picture. Detection can miss similar edits or reject large motion.
+Ambiguous matches can step to the nearer picture.
+
+Adjust the effect in Effect Controls after Apply. **Search radius** covers
+1–8 whole pixels per axis. **Time toward next frame** ranges from 0 for
+current to 1 for next. Use 0.5 for halfway. **Shutter** ranges from 0 for
+interpolation alone to 1 for a full frame of centered spatial blur.
+**Minimum blur speed** gates blur at 0–12 pixels per frame. For blur alone
+set time to 0 and increase shutter. Fast movement outside the search
+radius may remain sharp. Reduce radius if the search exceeds the SDK
+budget of 320 million comparisons.
+
+The project records the reviewed media item, source in-point and duration.
+After a slip, trim, split or media item change, remove Flow and review
+the new shot. Transitions attached to the clip or overlapping it prevent
+repair even if added later.
+
+## Restore
+
+Restore needs at least three frames. It reads current, previous and next
+within the clip. The first and last frames read only themselves and stay
+unchanged. **Threshold** sets the minimum change from both neighbors in
+linear, premultiplied RGB. **Tolerance** sets how much the neighbors can
+disagree and must be smaller than Threshold. When alpha differs or any
+neighboring channel disagrees too much, FilmCraft leaves the pixel alone.
+Otherwise each channel that spikes or dips against both neighbors moves
+toward their mean by **Strength** (0 to 1). A package with zero strength
+is refused.
 
 For example, a white flash between two black frames disappears at full
 strength with threshold 0.5 and tolerance 0.05. A black-to-white cut with
@@ -41,22 +66,23 @@ still look like a defect. Split around intentional flashes or undo the edit.
 
 ## Limits and recovery
 
-Use a local online movie with at least three frame-aligned frames at normal
-speed. Match the sequence to the movie rate and use standard Rec. 709 and
-frame sampling. Sampling follows presentation time at that rate. Variable
-frame durations may repeat or skip a picture. Remove added effects and
-overlapping transitions first. Retiming, interpreted rates, reverse, holds,
-multicam, nests, subclips and repair masks are unsupported.
+Use a local online movie with frame-aligned trims at normal speed. Match
+the sequence to the movie rate and use standard Rec. 709 and frame sampling.
+The rate must have a whole number of ticks per frame. Sampling follows
+presentation time at that rate. Variable durations may repeat or skip a
+picture. Remove added effects and transitions first. Retiming, interpreted
+rates, reverse, holds, multicam, nests, subclips and repair masks are unsupported.
 
 Moving the playhead, changing the selection or edit, or changing media
 invalidates review. Refresh or relink changed media and reopen the dialog.
 File checks use the resolved path, size and modification time. Replacement
 that preserves them can escape detection. Preview checks one window only.
-An unreadable frame may leave the layer blank in playback and fails checked
-export. Disable the effect or restore the original movie before retrying.
+An unreadable frame or invalid effect may leave the layer blank in playback
+and fails checked export. Disable the effect or restore the original movie
+before retrying.
 
 The CPU pass uses original media even with proxies enabled. It accepts up
-to 8,847,360 source pixels and 16,384 per side. Four working planes can
-use 540 MiB per window, plus decoder and compositor memory. Export limits
-parallel frame batches to one for sequences containing repair. Playback
-and export can be slower on large footage.
+to 8,847,360 source pixels and 16,384 per side. Working planes and motion
+vectors share a 540 MiB budget per window, plus decoder and compositor
+memory. Export limits parallel frame batches to one for sequences containing
+repair. Playback and export can be slower on large footage.

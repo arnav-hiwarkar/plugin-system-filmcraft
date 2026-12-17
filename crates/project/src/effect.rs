@@ -201,6 +201,38 @@ pub fn package_wipe_def() -> &'static EffectDef {
 
 pub const PACKAGE_REPAIR: &str = "craft_repair";
 
+pub const PACKAGE_FLOW: &str = "craft_flow";
+
+pub fn is_repair(id: &str) -> bool {
+    matches!(id, PACKAGE_REPAIR | PACKAGE_FLOW)
+}
+
+pub fn package_flow_def() -> &'static EffectDef {
+    static DEF: OnceLock<EffectDef> = OnceLock::new();
+    DEF.get_or_init(|| {
+        let mut params = vec![
+            ch("radius", "Search radius (px)", &["1", "2", "3", "4", "5", "6", "7", "8"], 3),
+            fs("time", "Time toward next frame", 0.5, (0.0, 1.0), (0.0, 1.0), "", 4),
+            fs("shutter", "Shutter", 0.0, (0.0, 1.0), (0.0, 1.0), " frames", 4),
+            fs("min_speed", "Minimum blur speed", 1.0, (0.0, 12.0), (0.0, 12.0), " px/frame", 3),
+        ];
+        for p in &mut params {
+            p.animatable = false;
+        }
+        EffectDef {
+            id: PACKAGE_FLOW,
+            name: "Motion Interpolation and Blur",
+            kind: EffectKind::Video,
+            category: COLOR_CORR,
+            params,
+            intrinsic: false,
+            accelerated: false,
+            float32: true,
+            yuv: false,
+        }
+    })
+}
+
 pub fn package_repair_def() -> &'static EffectDef {
     static DEF: OnceLock<EffectDef> = OnceLock::new();
     DEF.get_or_init(|| {
@@ -318,6 +350,7 @@ impl EffectInstance {
         match self.effect.as_str() {
             PACKAGE_WIPE => Some(package_wipe_def()),
             PACKAGE_REPAIR => Some(package_repair_def()),
+            PACKAGE_FLOW => Some(package_flow_def()),
             AUDIO_CHAIN => Some(audio_chain_def()),
             OPTICAL_STACK => Some(optical_stack_def()),
             _ => find_effect(&self.effect),

@@ -20,6 +20,7 @@ enum Action {
     Choose,
     Browse,
     Allow,
+    Revise,
     Stop,
 }
 
@@ -75,12 +76,24 @@ impl RepairDialog {
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
                 ui.label(consent.settings());
-                ui.label(tl!("Read the current, previous and next source frames of this shot only. First and last frames read just themselves and stay unchanged. Apply uses this window throughout the clip during playback and export."));
+                let mut frame = consent.frame();
+                ui.add(egui::Slider::new(&mut frame, consent.range()).text(tl!("Preview source frame")));
+                consent.scrub(frame);
+                ui.label(format!("{} {}", tl!("Read source frames"), consent.reads()));
+                if consent.is_flow() {
+                    ui.label(tl!("Read current and next in this shot. Hold current at the last frame and detected cuts. Split at cuts first. Apply uses this pair throughout the clip during playback and export."));
+                } else {
+                    ui.label(tl!("Read the current, previous and next source frames of this shot only. First and last frames read just themselves and stay unchanged. Apply uses this window throughout the clip during playback and export."));
+                }
                 if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
-            Step::Ready(_, textures) => {
+            Step::Ready(preview, textures) => {
+                ui.label(format!("{} {}", tl!("Preview source frame"), preview.frame()));
+                if ui.button(tl!("Review another frame")).clicked() {
+                    self.action = Some(Action::Revise);
+                }
                 ui.columns(2, |columns| {
                     for ((col, texture), name) in columns.iter_mut().zip(textures.iter()).zip([tl!("Before"), tl!("After")]) {
                         col.label(name);
@@ -142,6 +155,11 @@ impl RepairDialog {
                     if let Step::Review(consent) = previous {
                         let wake = ctx.clone();
                         self.step = Step::Rendering(consent.preview(&app.session, move || wake.request_repaint())?);
+                    }
+                }
+                Action::Revise => {
+                    if let Step::Ready(preview, _) = previous {
+                        self.step = Step::Review(Box::new(preview.revise()));
                     }
                 }
                 Action::Stop => app.session.clear_plugin_review(),

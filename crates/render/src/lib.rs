@@ -773,7 +773,7 @@ fn item_layer_with_review(
             if filmcraft_media::cancel::cancelled() {
                 return Ok(None);
             }
-            if e.effect == filmcraft_project::effect::PACKAGE_REPAIR {
+            if filmcraft_project::effect::is_repair(&e.effect) {
                 continue;
             }
             if media_clip {

@@ -1,4 +1,4 @@
-//! One movie, one frozen playhead window, one native clip edit.
+//! One movie, one reviewed source window, one native clip edit.
 pub use crate::plugin_review::Package;
 use crate::{Session, cue_plugin::Target as SequenceTarget};
 use craft_field::frames::Restore;
@@ -6,8 +6,8 @@ use craft_plugin_review::{
     PreviewTask,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
 };
-use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef, Param, ParamValue, effect::package_repair_def};
-use filmcraft_render::repair;
+use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef};
+use filmcraft_render::repair::{self, Settings};
 use filmcraft_time::Tick;
 use std::sync::atomic::Ordering;
 
@@ -26,6 +26,9 @@ pub struct Target {
     frame_epoch: u64,
     time: Tick,
     label: String,
+    first: i64,
+    last: i64,
+    current: i64,
 }
 
 impl Target {
@@ -39,16 +42,14 @@ impl Target {
         if selected.next().is_some() || track.locked || !track.enabled || !clip.range().contains(time) {
             return Err(SELECT.into());
         }
-        if clip.has_standard_effects()
-            || track.transitions.iter().any(|tr| tr.from == Some(clip.id) || tr.to == Some(clip.id) || (tr.start < clip.end() && clip.start < tr.end()))
-        {
+        if clip.has_standard_effects() {
             return Err("Remove added effects and attached or overlapping transitions before repair.".into());
         }
         let rate = q.settings.frame_rate;
-        if clip.duration < rate.tick_of(3) {
-            return Err("Leave at least three frames in this shot.".into());
+        if clip.duration < rate.tick_of(2) {
+            return Err("Leave at least two frames in this shot.".into());
         }
-        let plan = repair::plan(&s.project, q, clip, time, Restore { threshold: 1.0, tolerance: 0.0, strength: 1.0 })?;
+        repair::plan(&s.project, q, clip, time, Restore { threshold: 1.0, tolerance: 0.0, strength: 1.0 })?;
         let movie = s.project.item(clip.item).and_then(|i| i.as_media()).ok_or(SELECT)?;
         let MediaRef::File { path } = &movie.media else { return Err(SELECT.into()) };
         if s.media.offline_status(clip.item).is_some() {
@@ -59,11 +60,15 @@ impl Target {
         if movie.last_read.as_ref().and_then(|r| r.stamp).is_some_and(|old| old != stamp) {
             return Err("The movie changed since import. Refresh or relink it before repair.".into());
         }
-        let first = rate.frame_at(clip.source_in);
-        let last = first + rate.frame_at(clip.duration) - 1;
-        let reads = plan.reads().iter().map(|r| r.index.to_string()).collect::<Vec<_>>().join(", ");
-        let label = format!("{} · {}\nShot {}–{} · preview source frames {} (zero-based)", session.name(), clip.name, first, last, reads);
+        let step = rate.frame_duration().0;
+        let first = clip.source_in.0 / step;
+        let last = first + clip.duration.0 / step - 1;
+        let current = first + (time - clip.start).0 / step;
+        let label = format!("{} · {}\nShot {first}–{last} (zero-based source frames)", session.name(), clip.name);
         Ok(Self {
+            first,
+            last,
+            current,
             session,
             frame_epoch: s.plugin_frame_epoch,
             sequence: s.renderable_sequence(1.0).map_err(|e| e.to_string())?,
@@ -89,35 +94,74 @@ impl Target {
         s.clear_plugin_review();
         self.check(s)?;
         let offer = s.open_tool(package)?;
-        let Command::Restore(settings) = &offer.tool.command else {
-            s.clear_plugin_review();
-            return Err("Choose a Temporal Repair package.".into());
+        let settings = match &offer.tool.command {
+            Command::Restore(_) if self.last - self.first < 2 => {
+                s.clear_plugin_review();
+                return Err("Restore requires at least three frames in this shot.".into());
+            }
+            Command::Restore(r) if r.strength > 0.0 => Settings::Restore(*r),
+            Command::Flow(f) => Settings::Flow(*f),
+            other => {
+                s.clear_plugin_review();
+                return Err(
+                    if matches!(other, Command::Restore(_)) { "Choose a repair with positive strength." } else { "Choose a Restore or Flow package." }.into()
+                );
+            }
         };
-        if settings.strength == 0.0 {
-            s.clear_plugin_review();
-            return Err("Choose a repair with positive strength.".into());
-        }
-        Ok(Consent { target: self.clone(), settings: *settings, offer })
+        let consent = Consent { target: self.clone(), settings, offer, frame: self.current };
+        consent.preflight(s).inspect_err(|_| s.clear_plugin_review())?;
+        Ok(consent)
     }
 }
 
 pub struct Consent {
     target: Target,
-    settings: Restore,
+    settings: Settings,
     offer: ToolOffer,
+    frame: i64,
 }
 impl Consent {
     pub fn package(&self) -> &ToolOffer {
         &self.offer
     }
     pub fn settings(&self) -> String {
-        let Restore { threshold, tolerance, strength } = self.settings;
-        format!("Threshold {threshold} · Tolerance {tolerance} · Strength {strength}")
+        match self.settings {
+            Settings::Restore(r) => format!("Threshold {} · Tolerance {} · Strength {}", r.threshold, r.tolerance, r.strength),
+            Settings::Flow(f) => format!("Radius {} px · Time {} · Shutter {} · Minimum speed {} px/frame", f.radius, f.time, f.shutter, f.min_speed),
+        }
+    }
+    pub fn is_flow(&self) -> bool {
+        matches!(self.settings, Settings::Flow(_))
+    }
+    pub fn range(&self) -> std::ops::RangeInclusive<i64> {
+        self.target.first..=self.target.last
+    }
+    pub fn frame(&self) -> i64 {
+        self.frame
+    }
+    pub fn scrub(&mut self, frame: i64) {
+        self.frame = frame.clamp(self.target.first, self.target.last);
+    }
+    pub fn reads(&self) -> String {
+        let i = self.frame;
+        match self.settings {
+            Settings::Restore(_) if i > self.target.first && i < self.target.last => format!("{i}, {}, {}", i - 1, i + 1),
+            Settings::Flow(_) if i < self.target.last => format!("{i}, {}", i + 1),
+            _ => i.to_string(),
+        }
+    }
+    fn preflight(&self, s: &Session) -> Result<Tick, String> {
+        let q = s.active_sequence().ok_or(STALE)?;
+        let (_, clip) = q.find_item(self.target.clip).ok_or(STALE)?;
+        let time = clip.start + q.settings.frame_rate.tick_of(self.frame - self.target.first);
+        repair::plan(&s.project, q, clip, time, self.settings)?;
+        Ok(time)
     }
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<Job, String> {
-        let Self { target, settings, offer } = self;
-        target.check(s)?;
-        let grant = s.plugin_review.enable_tool(&offer, target.clone())?;
+        self.target.check(s)?;
+        let time = self.preflight(s)?;
+        let target = self.target.clone();
+        let grant = s.plugin_review.enable_tool(&self.offer, target.clone())?;
         let ticket = grant.begin(&s.plugin_review, &target)?;
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([target.item]);
         PreviewTask::start_interruptible(
@@ -131,7 +175,7 @@ impl Consent {
                     }
                     let q = provider.project.sequence(target.sequence).ok_or(STALE)?;
                     let (_, clip) = q.find_item(target.clip).ok_or(STALE)?;
-                    let (before, after) = repair::frame(&provider.project, q, clip, target.time, settings, &provider, &stop)?;
+                    let (before, after) = repair::frame(&provider.project, q, clip, time, self.settings, &provider, &stop)?;
                     let mut samples = Vec::new();
                     for mut image in [before, after] {
                         while image.w.max(image.h) > 512 {
@@ -152,7 +196,7 @@ impl Consent {
                     if !unchanged() {
                         return Err(STALE.into());
                     }
-                    Ok(Preview { target, settings, grant, ticket, samples })
+                    Ok(Preview { consent: self, grant, ticket, samples })
                 })
             },
             wake,
@@ -161,35 +205,37 @@ impl Consent {
 }
 pub type Job = PreviewTask<Preview>;
 pub struct Preview {
-    target: Target,
-    settings: Restore,
+    consent: Consent,
     grant: ToolGrant<Target>,
     ticket: Ticket,
     samples: Vec<([usize; 2], Vec<u8>)>,
 }
 impl Preview {
+    pub fn frame(&self) -> i64 {
+        self.consent.frame
+    }
+    pub fn revise(self) -> Consent {
+        self.consent
+    }
     pub fn samples(&self) -> &[([usize; 2], Vec<u8>)] {
         &self.samples
     }
     pub fn check(&self, s: &Session) -> Result<(), String> {
-        self.target.check(s)?;
-        self.grant.check(&s.plugin_review, &self.target)
+        self.consent.target.check(s)?;
+        self.grant.check(&s.plugin_review, &self.consent.target)
     }
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
         let current = Target::capture(s)?;
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let media = s.media.clone();
         let services = s.services.clone();
-        let Restore { threshold, tolerance, strength } = self.settings;
-        let mut effect = package_repair_def().instance();
-        for (key, value) in [("threshold", threshold), ("tolerance", tolerance), ("strength", strength)] {
-            effect.params.insert(key.into(), Param::new(ParamValue::Float(value.into())));
-        }
+        let settings = self.consent.settings;
         s.edit_sequence("Apply Temporal Repair", |q, _, _| {
             if media.last_change() != current.media || services.file_stamp(&current.path).ok().flatten() != Some(current.stamp) {
                 return Err(crate::EngineError::Other(STALE.into()));
             }
             let (_, clip) = q.find_item_mut(current.clip).ok_or_else(|| crate::EngineError::Other(STALE.into()))?;
+            let effect = settings.effect(clip);
             clip.effects.push(effect);
             Ok(())
         })

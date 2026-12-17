@@ -283,7 +283,7 @@ impl Pipeline {
             }
             let Some(sequence) = project.sequence(id) else { continue };
             for clip in sequence.video_tracks.iter().flat_map(|track| &track.items) {
-                if clip.effects.iter().any(|e| e.enabled && e.effect == filmcraft_project::effect::PACKAGE_REPAIR) {
+                if clip.effects.iter().any(|e| e.enabled && filmcraft_project::effect::is_repair(&e.effect)) {
                     repair_window = true;
                     break;
                 }
