@@ -1599,7 +1599,7 @@ dependencies = [
 [[package]]
 name = "craft-brush-pack"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "serde",
  "serde_json",
@@ -1855,7 +1855,7 @@ dependencies = [
 [[package]]
 name = "craft-encode"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 
 [[package]]
 name = "craft-exr"
@@ -1873,7 +1873,7 @@ dependencies = [
 [[package]]
 name = "craft-ext-core"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "serde",
  "serde_json",
@@ -1892,7 +1892,7 @@ dependencies = [
 [[package]]
 name = "craft-field"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "rayon",
  "serde",
@@ -2322,7 +2322,7 @@ dependencies = [
 [[package]]
 name = "craft-pixel-gpu"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "craft-field",
  "craft-plugin-lab",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin-lab"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "craft-brush-pack",
  "craft-field",
@@ -2399,11 +2399,12 @@ dependencies = [
 [[package]]
 name = "craft-plugin-review"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "craft-brush-pack",
  "craft-ext-core",
  "craft-field",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2919,7 +2920,7 @@ dependencies = [
 [[package]]
 name = "craft-videotoolbox"
 version = "0.1.0"
-source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=4374ead3382d485d558b707ed949cc7ce21777ae#4374ead3382d485d558b707ed949cc7ce21777ae"
+source = "git+https://github.com/arnav-hiwarkar/plugin-system-sdk?rev=2e7c4e680a4eb3d49073934ec813e0d83e47cc02#2e7c4e680a4eb3d49073934ec813e0d83e47cc02"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-media",
