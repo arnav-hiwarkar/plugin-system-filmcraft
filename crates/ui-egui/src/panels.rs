@@ -66,6 +66,8 @@ pub mod project_dialogs;
 pub(crate) mod project_forms;
 pub(crate) mod project_settings;
 pub mod project_views;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod quiet_plugin;
 pub(crate) mod recovery;
 pub mod reference;
 pub mod remix;

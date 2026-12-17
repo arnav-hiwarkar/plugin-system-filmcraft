@@ -8,5 +8,7 @@ mod card_plugin;
 mod cue_plugin;
 mod marker_search;
 mod plugin_review;
+#[cfg(not(target_arch = "wasm32"))]
+mod quiet_plugin;
 mod subclip_transcript;
 mod transcribe_options;

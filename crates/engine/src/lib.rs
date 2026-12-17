@@ -44,6 +44,8 @@ mod marker_find;
 pub mod masks;
 pub mod media_browser;
 pub mod media_pool;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod quiet_plugin;
 
 use media_pool::OfflineChange;
 #[cfg(not(target_arch = "wasm32"))]
