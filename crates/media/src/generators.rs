@@ -160,6 +160,14 @@ impl GeneratorSource {
         Self { generator, info, prepared: OnceLock::new(), cache: FrameCache::new(budget << 20) }
     }
 
+    /// Preserve the pixel aspect of a sequence when generating media on its canvas.
+    pub fn with_pixel_aspect(mut self, par: (u32, u32)) -> Self {
+        if let Some(video) = &mut self.info.video {
+            video.par = par;
+        }
+        self
+    }
+
     pub fn with_name(mut self, name: &str) -> Self {
         self.info.name = name.to_string();
         self

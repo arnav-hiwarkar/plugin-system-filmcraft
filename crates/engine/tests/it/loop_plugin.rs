@@ -120,6 +120,58 @@ fn private_library_scrub_matches_seek_reopen_and_export_without_the_package() {
 }
 
 #[test]
+fn anamorphic_loop_keeps_its_aspect_across_pool_eviction_and_reopen() {
+    use filmcraft_engine::media_pool::media_key;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.craftplugin");
+    let (mut s, bin) = scene(&path);
+    s.edit_sequence("Anamorphic sequence", |q, _, _| {
+        q.settings.width = 1440;
+        q.settings.height = 1080;
+        q.settings.par = (4, 3);
+        Ok(())
+    })
+    .unwrap();
+    let target = Target::capture(&s, bin).unwrap();
+    assert_eq!(target.pixel_aspect(), 4.0 / 3.0);
+    let consent = target.open(&mut s, Package::File(&path)).unwrap();
+    let preview = wait(|wake| consent.preview(&s, wake));
+    let id = preview.apply(&mut s, bin).unwrap();
+    let source = s.media.cached(id).unwrap();
+    assert_eq!(source.info().video.as_ref().unwrap().par, (4, 3));
+    assert!(Arc::ptr_eq(&s.source(id).unwrap(), &source));
+    let item = s.project.item(id).unwrap().as_media().unwrap();
+    assert_eq!(item.info.video.as_ref().unwrap().par, (4, 3));
+    let mut square = item.clone();
+    square.info.video.as_mut().unwrap().par = (1, 1);
+    assert_ne!(media_key(item), media_key(&square));
+
+    let pixels = source.video_frame(FrameRequest::full(s.sequence_rate().tick_of(1))).unwrap();
+    let cached = Arc::downgrade(&pixels);
+    drop(pixels);
+    drop(source);
+    assert!(cached.upgrade().is_some());
+    s.undo().unwrap();
+    assert!(s.media.cached(id).is_none());
+    assert!(cached.upgrade().is_none());
+    s.redo().unwrap();
+    assert_eq!(s.source(id).unwrap().info().video.as_ref().unwrap().par, (4, 3));
+    assert!(s.execute("file.closeProject", json!({})).is_err());
+    assert!(s.media.cached(id).is_some());
+    let project = dir.path().join("anamorphic.fcproj");
+    s.execute("file.saveAs", json!({"path":project})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert!(s.media.cached(id).is_none());
+    s.execute("file.open", json!({"path":project})).unwrap();
+    assert_eq!(s.source(id).unwrap().info().video.as_ref().unwrap().par, (4, 3));
+    let mut invalid = (*s.project).clone();
+    invalid.item_mut(id).unwrap().as_media_mut().unwrap().info.video.as_mut().unwrap().par = (4, 0);
+    assert!(filmcraft_format::decode(&filmcraft_format::encode(&invalid, false)).is_err());
+}
+
+#[test]
 fn stale_destination_revocation_changed_package_and_lock_refuse_insertion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.craftplugin");

@@ -40,7 +40,12 @@ impl Target {
 
     pub fn label(&self) -> String {
         let [w, h] = self.canvas;
-        format!("{} · {w} × {h} · {}/{} fps\nBin {} · #{}", self.sequence.name(), self.rate.num, self.rate.den, self.bin_name, self.bin.0)
+        let (n, d) = self.par;
+        format!("{} · {w} × {h} · {}/{} fps · PAR {n}:{d}\nBin {} · #{}", self.sequence.name(), self.rate.num, self.rate.den, self.bin_name, self.bin.0)
+    }
+
+    pub fn pixel_aspect(&self) -> f32 {
+        filmcraft_project::par_ratio(self.par) as f32
     }
 
     pub fn check(&self, s: &Session, bin: BinId) -> Result<(), String> {
@@ -175,14 +180,11 @@ impl Preview {
         }
         let duration = loop_duration(target.canvas, target.rate, self.consent.motion.frames)?;
         let [w, h] = target.canvas;
-        let src = GeneratorSource::new(Generator::TileMotion(Box::new(self.consent.motion)), w, h, target.rate, duration);
+        let src = GeneratorSource::new(Generator::TileMotion(Box::new(self.consent.motion)), w, h, target.rate, duration).with_pixel_aspect(target.par);
         let name = self.consent.offer.tool.title;
         let pool = s.media.clone();
         s.edit("Generate Loop", |project, state| {
             let id = crate::demo::add_generator(project, &pool, src, &name, Label::Iris, Some(bin));
-            if let Some(video) = project.item_mut(id).and_then(|i| i.as_media_mut()).and_then(|m| m.info.video.as_mut()) {
-                video.par = target.par;
-            }
             state.project_selection = vec![id];
             Ok(id)
         })

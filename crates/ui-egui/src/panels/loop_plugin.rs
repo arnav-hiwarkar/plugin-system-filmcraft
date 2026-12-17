@@ -104,8 +104,12 @@ impl LoopDialog {
             }
             Step::Ready(_, texture) => {
                 let frame = self.frame;
+                let mut size = texture.size_vec2();
+                size.x *= self.target.pixel_aspect();
                 ui.add(
-                    egui::Image::from_texture(texture).max_size(egui::vec2(ui.available_width(), 250.)).alt_text(tlf!("Loop preview at frame {frame}", frame)),
+                    egui::Image::from_texture((texture.id(), size))
+                        .max_size(egui::vec2(ui.available_width(), 250.))
+                        .alt_text(tlf!("Loop preview at frame {frame}", frame)),
                 );
                 ui.label(tl!("Add one generated item to this bin in one undo step."));
             }

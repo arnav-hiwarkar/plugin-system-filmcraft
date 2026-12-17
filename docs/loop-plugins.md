@@ -3,7 +3,7 @@
 1. Open a sequence with an unlocked video track. Select the destination bin in the Project panel. With no bin selected or with media selected, the current Project view supplies the bin.
 2. Choose **Clip → Generate Loop…** (`plugin.generateLoop`). Choose a local
    `.craftplugin` file or **Browse local plug-ins…** and select a loop.
-3. Check the sequence size and frame rate, bin, package ID, version, digest,
+3. Check the sequence size, pixel aspect ratio, frame rate, bin, package ID, version, digest,
    permission, duration and tile travel. **Allow once and preview** renders a
    private sample. Drag **Loop frame** to seek from frame zero through the last
    frame. Stop or close the dialog to discard the preview.
@@ -22,3 +22,8 @@ axis and up to eight whole tiles of travel per axis in either direction.
 Review keeps one frame at up to 384 pixels on its longest side. Playback
 reuses a prepared tile per open source and caches at most 36 MiB of frames
 per source. Smaller frames below 65,536 pixels bypass that cache.
+
+Preview and playback use the sequence pixel aspect ratio captured at approval.
+Removing a loop with Undo or closing its project releases the media pool’s
+reference to its prepared tile and frames. Independent renders can keep their
+own handles. Redo rebuilds the source from the saved settings on first use.

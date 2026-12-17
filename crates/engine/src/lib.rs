@@ -855,6 +855,7 @@ impl Session {
     /// Replacing a document invalidates all outstanding work and its backing revision.
     fn begin_document(&mut self) {
         self.retire_plugin_work();
+        self.media.drop_orphaned_loops(&self.project);
         self.project_instance = Arc::new(());
         self.document_epoch = self.document_epoch.wrapping_add(1);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1654,6 +1655,8 @@ impl Session {
                 self.media.remove(*id);
             }
             relink::refresh(self);
+        } else {
+            self.media.drop_orphaned_loops(&self.project);
         }
         // A history change swaps the whole project, offline flags and all, without touching the
         // pool. The watcher stops looking at the file of media made offline, so that file may have

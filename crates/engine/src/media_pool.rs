@@ -368,6 +368,8 @@ const WHOLE_READ_MAX: u64 = 256 << 20;
 /// MP3 and other byte-opened formats, or an unsupported container).
 pub const PROBE_WHOLE_FILE_MAX: u64 = 64 * 1024 * 1024;
 
+const LOOP_KEY: &str = "generator:loop:";
+
 /// Cache key of a media clip's full-resolution reference ("" matches anything: sources inserted
 /// without a key). A generator's key holds its parameters, so a Color Matte whose color changes
 /// (or comes back with undo) is generated again.
@@ -380,7 +382,7 @@ pub fn media_key(m: &MediaClip) -> String {
             None => format!("file:{path}"),
         },
         MediaRef::Generator(g @ filmcraft_media::Generator::TileMotion(_)) => {
-            format!("generator:{g:?}:{:?}", m.info.video.as_ref().map(|v| (v.width, v.height, v.frame_rate)))
+            format!("{LOOP_KEY}{g:?}:{:?}", m.info.video.as_ref().map(|v| (v.width, v.height, v.frame_rate, v.par)))
         }
         MediaRef::Generator(g) => format!("generator:{g:?}"),
     }
@@ -668,6 +670,28 @@ impl MediaPool {
         let source = UnsupportedAsSlate::new(src, item, path, self.offline.clone(), Arc::downgrade(&self.sources), state.clone());
         let offline = source.record();
         (Arc::new(source), state, offline)
+    }
+
+    /// Generated loops carry a prepared tile and a frame cache. Undo and document
+    /// replacement can remove their bin items outside the file-import commands.
+    /// Redo reconstructs them on demand. Existing renders keep their own handles.
+    pub(crate) fn drop_orphaned_loops(&self, project: &Project) {
+        let mut sources = self.sources.write().unwrap_or_else(PoisonError::into_inner);
+        let removed: Vec<_> = sources
+            .cached
+            .iter()
+            .filter_map(|(&id, cached)| {
+                if !cached.key.starts_with(LOOP_KEY) {
+                    return None;
+                }
+                let media = project.item(id).and_then(|it| it.as_media()).map(|m| &m.media);
+                (!matches!(media, Some(MediaRef::Generator(filmcraft_media::Generator::TileMotion(_))))).then_some(id)
+            })
+            .collect();
+        for id in removed {
+            sources.advance(id);
+            self.store(&mut sources, id, None, OfflineChange::Clear);
+        }
     }
 
     pub fn remove(&self, item: ItemId) {
@@ -1000,7 +1024,13 @@ impl MediaPool {
                 MediaRef::Generator(g) => {
                     let v = m.info.video.as_ref();
                     let (w, h, r) = v.map(|v| (v.width, v.height, v.frame_rate)).unwrap_or((1920, 1080, Default::default()));
-                    (Arc::new(GeneratorSource::new(g.clone(), w, h, r, m.info.duration).with_name(&it.name)), OfflineChange::Keep)
+                    let mut source = GeneratorSource::new(g.clone(), w, h, r, m.info.duration).with_name(&it.name);
+                    if matches!(g, filmcraft_media::Generator::TileMotion(_))
+                        && let Some(video) = v
+                    {
+                        source = source.with_pixel_aspect(video.par);
+                    }
+                    (Arc::new(source), OfflineChange::Keep)
                 }
                 MediaRef::File { path } if m.offline => {
                     let slate: SharedSource = Arc::new(SlateSource::new(m.info.clone(), &file_name(path), OfflineReason::MadeOffline));
