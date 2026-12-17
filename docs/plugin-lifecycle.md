@@ -42,6 +42,20 @@ Bundled recipes and explicitly supplied bytes, including automation input,
 are snapshots with no permission to reopen a path. Legacy audio-chain JSON
 is a separate native settings import and does not create a package grant.
 
+## Grade preset files
+
+On desktop, open **Clip → Color Grade Plugin…**, enable a package with
+numeric or color controls and choose **Save preset…**. Pick a new local
+JSON filename and confirm the destination. Existing files are protected.
+The preset includes all package numbers and colors, including hidden rows,
+and the exact package identity. It omits clip data, Strength keys and permissions.
+
+Choose **Load preset…** and pick a file up to 8 KiB. Confirm the read,
+review the changes and choose **Use reviewed settings**. This changes only
+the draft. Preview again before Apply. Editing the package controls retires
+a pending choice. Cancel, closing the review or replacing the project
+discards pending choices. File actions are unavailable to automated input.
+
 ## Private preview failures
 
 FilmCraft passes the reviewed member’s digest to the SDK when starting a

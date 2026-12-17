@@ -13,6 +13,11 @@ use std::{
 
 use craft_plugin_review::{Adapter, Grant, Offer, reference::Reference};
 pub use craft_plugin_review::{Control, PreviewTask, Settings, control_panel, control_widget, preference_panel};
+#[cfg(not(target_arch = "wasm32"))]
+pub use craft_plugin_review::{
+    preferences::files::{Files as PresetFiles, Picker as PresetPicker},
+    preset_files,
+};
 use filmcraft_project::{ClipId, EffectInstance, ItemId, Param, ParamValue, Project, ProjectLut, find_effect};
 use filmcraft_time::Tick;
 

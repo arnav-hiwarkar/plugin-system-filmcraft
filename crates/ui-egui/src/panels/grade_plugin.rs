@@ -1,3 +1,4 @@
+mod presets;
 mod strip;
 
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ struct GradeDialog {
     browser: Option<super::plugin_library::Ticket>,
     consent: Option<Consent>,
     enabled: Option<Enabled>,
+    presets: presets::Review,
+    allow_preset_files: bool,
     values: Vec<f32>,
     strength: f32,
     strength_keys: BTreeMap<i64, f64>,
@@ -141,6 +144,8 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
         browser: None,
         consent: None,
         enabled: None,
+        presets: presets::Review::default(),
+        allow_preset_files: false,
         values: Vec::new(),
         strength: 1.0,
         strength_keys: BTreeMap::new(),
@@ -178,11 +183,12 @@ impl GradeDialog {
     fn ready(&self) -> bool {
         self.task.is_none()
             && self.action.is_none()
+            && !self.presets.pending()
             && self.exposure == self.reviewed
             && self.preview.as_ref().is_some_and(|preview| preview.has_changes() && preview.sequence_frame.is_none_or(|frame| frame == self.review_frame))
     }
 
-    fn body(&mut self, ui: &mut egui::Ui) {
+    fn body(&mut self, ui: &mut egui::Ui, synthetic: bool) {
         ui.set_width(448.0);
         ui.label(self.target.label.as_str());
         if let Some(enabled) = &self.enabled {
@@ -252,6 +258,9 @@ impl GradeDialog {
                     self.values.as_mut_slice()
                 );
                 dirty |= filmcraft_engine::grade_plugin::preference_panel!(ui, &enabled.package().status, enabled.controls(), self.values.as_mut_slice());
+                if self.allow_preset_files && !synthetic {
+                    dirty |= self.presets.show(ui, enabled, &mut self.values);
+                }
                 if enabled.is_optics() && GPU_SDR_SAMPLE_ENABLED {
                     dirty |= ui.checkbox(&mut self.compare_optics, tl!("Compare GPU with CPU on this preview")).changed();
                 }
@@ -389,6 +398,7 @@ impl GradeDialog {
         self.target.check(&app.session)?;
         if let Some(enabled) = &self.enabled {
             enabled.check(&app.session)?;
+            self.presets.pump(app, ctx);
         }
         if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
             self.consent = Some(self.target.import_entry(&mut app.session, &entry)?);
@@ -633,9 +643,9 @@ impl StackDialog for GradeDialog {
             .alt_resets(false)
             .ok_label(tl!("Apply"))
             .ok_enabled(can_apply)
-            .ok_reason(tl!("Preview the current clip first."))
+            .ok_reason(if self.presets.pending() { tl!("Finish or cancel the preset first.") } else { tl!("Preview the current clip first.") })
             .show(ui, |ui, _, value| {
-                self.body(ui);
+                self.body(ui, synthetic);
                 *value = self.ready();
                 *value
             });
@@ -674,8 +684,10 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
     host.with(|h| {
         let Some(dialog) = h.get_mut::<GradeDialog>() else { return };
+        dialog.allow_preset_files = !app.synthetic_pass && !app.control_input_only;
         if let Err(error) = dialog.update(app, ctx) {
             app.session.clear_plugin_review();
+            dialog.presets.retire(app, ctx);
             dialog.browser = None;
             dialog.pulse_access = PulseAccess::default();
             dialog.enabled = None;
