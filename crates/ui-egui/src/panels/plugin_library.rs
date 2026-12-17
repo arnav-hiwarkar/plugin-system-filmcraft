@@ -146,7 +146,7 @@ impl StackDialog for Browser {
                     match saved.resolve(report) {
                         Recovery::Current(entry) if entry.panel_eligibility(Host::FilmCraft, &[Route::Audio]).is_ok() => {
                             if ui.button(tl!("Review exact match for saved Audio Chain")).clicked() {
-                                action = Some(Action::Review(entry.clone()));
+                                action = Some(Action::Review(Box::new(entry.clone())));
                             }
                         }
                         Recovery::Conflict => {
@@ -171,7 +171,7 @@ impl StackDialog for Browser {
         }
         if let Some(Action::Review(entry)) = action {
             if let Some(owner) = self.owner.upgrade() {
-                *owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+                *owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(*entry);
                 ui.ctx().request_repaint();
             }
             return Some(DialogResult::Ok(()));
