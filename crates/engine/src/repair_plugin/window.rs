@@ -41,8 +41,7 @@ impl Lease {
         if provider.pool.offline_status(target.item).is_some() || stop() {
             return Err(STALE.into());
         }
-        // Match the private movie route's streaming-only limit. Fingerprint
-        // the very reader handed to the decoder, including on all-hit seeks.
+        // Verify the actual decoder input even when every requested frame was cached.
         let movie = provider.project.item(target.item).and_then(|i| i.as_media()).ok_or(STALE)?;
         let expected = movie.last_read.as_ref().and_then(|r| r.identity).ok_or(STALE)?;
         let reader = provider.services.reader(&target.path).ok_or(STALE)?.map_err(|_| STALE)?;
@@ -51,7 +50,17 @@ impl Lease {
             return Err(STALE.into());
         }
         let name = target.path.rsplit(['/', '\\']).next().ok_or(STALE)?;
-        let mut source = filmcraft_media::reader::open_reader_within(name, reader, &filmcraft_codecs::reader_openers(), &[], 0)
+        // Animated GIF is a byte-backed movie. Keep unknown containers streaming-only.
+        let whole_limit = if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif")) {
+            let magic = filmcraft_media::reader::read_range(&*reader, 0, 6).map_err(|_| STALE)?;
+            if magic != b"GIF87a" && magic != b"GIF89a" {
+                return Err(STALE.into());
+            }
+            8 << 20
+        } else {
+            0
+        };
+        let mut source = filmcraft_media::reader::open_reader_within(name, reader, &filmcraft_codecs::reader_openers(), &[], whole_limit)
             .map_err(|e| format!("Cannot open the repair movie · {e}"))?;
         if let Some(raw) = &movie.interpret.raw {
             source = source.with_raw_settings(raw).ok_or(STALE)?;

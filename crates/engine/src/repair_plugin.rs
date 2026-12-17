@@ -244,6 +244,12 @@ impl Preview {
     }
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
         let current = Target::capture(s)?;
+        self.check(s)?;
+        let expected = s.project.item(current.item).and_then(|i| i.as_media()).and_then(|m| m.last_read.as_ref()).and_then(|r| r.identity).ok_or(STALE)?;
+        let record = crate::media_pool::read_record(&current.path, &*s.services, crate::media_pool::Identify::Required).map_err(|_| STALE)?;
+        if record.stamp != Some(current.stamp) || record.identity != Some(expected) {
+            return Err(STALE.into());
+        }
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let media = s.media.clone();
         let services = s.services.clone();

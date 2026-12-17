@@ -451,13 +451,7 @@ fn complete_overlap_still_checks_the_reader_when_the_stamp_matches() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = moving(dir.path());
     let revised = review(&mut s, dir.path()).revise();
-    let path = dir.path().join("flash.gif");
-    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
-    // Change one palette byte without changing the file length or frame plan.
-    bytes[13] ^= 1;
-    std::fs::write(&path, bytes).unwrap();
-    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    change_palette(dir.path());
     let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (tx, rx) = mpsc::channel();
     let job = revised
@@ -467,4 +461,26 @@ fn complete_overlap_still_checks_the_reader_when_the_stamp_matches() {
         .unwrap();
     rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
     assert!(matches!(job.poll(), Some(Err(reason)) if reason.contains("Reopen Temporal Repair")));
+}
+
+fn change_palette(dir: &Path) {
+    let path = dir.join("flash.gif");
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Change one palette byte without changing the file length or frame plan.
+    bytes[13] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+}
+
+#[test]
+fn applying_a_preview_checks_file_content_even_with_an_unchanged_stamp() {
+    for make in [moving as fn(&Path) -> Session, scene] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = make(dir.path());
+        let preview = review(&mut s, dir.path());
+        change_palette(dir.path());
+        assert!(preview.apply(&mut s).is_err());
+        assert!(Target::capture(&s).is_ok(), "no effect should have been inserted");
+    }
 }

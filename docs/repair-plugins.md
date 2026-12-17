@@ -109,3 +109,10 @@ to 8,847,360 source pixels and 16,384 per side. Working planes and motion
 vectors share a 540 MiB budget per window, plus decoder and compositor
 memory. Export limits parallel frame batches to one for sequences containing
 repair. Playback and export can be slower on large footage.
+
+Temporal review accepts streaming movies and animated GIFs of at most 8 MiB.
+GIF decoding can load the whole compressed file under the existing animation
+decoder limits. The private frame window is still restricted to the approved
+samples. Apply reopens the source to compare its file stamp and sampled
+fingerprint. A change confined to an unsampled part of a large movie with an
+unchanged timestamp and size can escape this check.
