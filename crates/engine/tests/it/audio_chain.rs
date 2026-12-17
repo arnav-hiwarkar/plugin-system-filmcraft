@@ -558,3 +558,74 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     fresh.execute("edit.undo", json!({})).unwrap();
     assert_eq!(mix(&fresh, 60000, 256), after[12000..12256]);
 }
+
+#[cfg(panic = "unwind")]
+#[test]
+fn reviewed_audio_failure_follows_bytes_across_imports_and_leaves_plain_chains_available() {
+    use craft_field::audio::{Chain, Stage};
+    use craft_plugin_review::{
+        PreviewTask,
+        tool::{Command, Tool},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("voice.wav");
+    std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&vec![0.25; 48000 * 2], 48000)).unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Voice","audio":1,"video":1})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+    let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":0.0})).unwrap()["clips"][0].as_u64().unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let before = mix(&s, 0, 4800);
+    let target = Target::capture(&s).unwrap();
+    let path = dir.path().join("gain.craftplugin");
+    let package = |db| Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.private-preview-health".into(),
+        version: [1, 0, 0],
+        title: "Private Preview Health".into(),
+        command: Command::Audio(Chain { version: 1, stages: vec![Stage::Gain { db }] }),
+    };
+    std::fs::write(&path, package(-6.0).pack().unwrap()).unwrap();
+    let consent = target.choose(&mut s, &path).unwrap();
+    let digest = &consent.package().unwrap().status.digest;
+
+    // Exercise the SDK's real failure history without requiring a broken decoder
+    // or waiting for a deadline. Keep this digest unique to the fixture.
+    let slot = AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut failures = 0;
+    for _ in 0..8 {
+        let (send, recv) = mpsc::channel();
+        let task = PreviewTask::<()>::start_reviewed(
+            digest,
+            |_| panic!("simulated private preview failure"),
+            move || {
+                let _ = send.send(());
+            },
+        );
+        let Ok(task) = task else { break };
+        recv.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert!(task.poll().unwrap().is_err());
+        failures += 1;
+    }
+    assert!((2..8).contains(&failures));
+    let copy = dir.path().join("copy.craftplugin");
+    std::fs::copy(&path, &copy).unwrap();
+    let reopened = target.choose(&mut s, &copy).unwrap();
+    assert!(reopened.preview(&s, || {}).is_err());
+    drop(slot);
+
+    let plain = dir.path().join("gain.json");
+    std::fs::write(&plain, r#"{"version":1,"stages":[{"Gain":{"db":-6}}]}"#).unwrap();
+    let ordinary = preview(&s, &plain);
+    assert_ne!(ordinary.before, ordinary.after);
+    std::fs::write(&path, package(-3.0).pack().unwrap()).unwrap();
+    let replacement = target.choose(&mut s, &path).unwrap();
+    assert_ne!(digest, &replacement.package().unwrap().status.digest);
+    let ready = approved_mix(&s, replacement, 100);
+    assert_eq!(before, mix(&s, 0, 4800));
+    ready.apply(&mut s).unwrap();
+    assert_ne!(before, mix(&s, 0, 4800));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(before, mix(&s, 0, 4800));
+}

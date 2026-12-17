@@ -119,7 +119,9 @@ impl Offer {
         let project = s.project.clone();
         let media = s.media.clone();
         let provider = media.full_res_provider(project.clone(), s.services.clone()).own_sources().recording();
-        PreviewTask::start_interruptible(
+        let digest = self.tool.status.digest.clone();
+        PreviewTask::start_reviewed(
+            &digest,
             move |stop| {
                 let cancelled = || stop.load(Ordering::Acquire) || ticket.is_cancelled() || media.last_change() != scope.target.media;
                 if cancelled() {

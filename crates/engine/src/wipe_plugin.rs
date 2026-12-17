@@ -350,7 +350,9 @@ impl Consent {
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([a.item, b.item]);
         let progress = Arc::new(AtomicUsize::new(0));
         let done = progress.clone();
-        let task = PreviewTask::start_interruptible(
+        let digest = self.offer.status.digest.clone();
+        let task = PreviewTask::start_reviewed(
+            &digest,
             move |interrupt| {
                 filmcraft_media::cancel::with_cancel(&interrupt, || {
                     let stop = || interrupt.load(Ordering::Acquire) || ticket.is_cancelled();

@@ -291,7 +291,9 @@ impl Consent {
         let grant = s.plugin_review.enable_tool(&self.offer, self.scope.clone())?;
         let ticket = grant.begin(&s.plugin_review, &self.scope)?;
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources(self.scope.inputs().map(|t| t.item)).recording();
-        PreviewTask::start_interruptible(
+        let digest = self.offer.status.digest.clone();
+        PreviewTask::start_reviewed(
+            &digest,
             move |interrupt| {
                 let _request = grant.cancellation().for_request(interrupt.clone())?;
                 filmcraft_media::cancel::with_cancel(&interrupt, || {

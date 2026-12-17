@@ -224,7 +224,8 @@ impl Consent {
             _ => None,
         };
         let project = s.project.clone();
-        PreviewTask::start_interruptible(
+        PreviewTask::start_reviewed(
+            &self.offer.status.digest,
             move |stop| {
                 let signal = ticket.cancellation();
                 let cancelled = || stop.load(Ordering::Acquire) || signal.is_cancelled();

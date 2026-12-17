@@ -463,7 +463,8 @@ impl Enabled {
         let mut grade_snapshot = self.grade_snapshot.take();
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).recording();
         let mut provider = if matches!(recipe, ClipRecipe::Grade) { provider.own_sources() } else { provider.private_sources([target.source]) };
-        PreviewTask::start_interruptible(
+        PreviewTask::start_reviewed(
+            &self.offer.status.digest,
             move |interrupt| {
                 let _request = cancelled.for_request(interrupt.clone())?;
                 filmcraft_media::cancel::with_cancel(&interrupt, || {

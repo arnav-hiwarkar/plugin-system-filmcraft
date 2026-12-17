@@ -376,14 +376,10 @@ impl Owner {
         self.cancel = Some(analysis.cancellation());
         let percent = self.progress.clone();
         let wake = self.ctx.clone();
-        self.task = Some(PreviewTask::start_interruptible(
-            move |stop| {
-                analysis
-                    .run_interruptible(stop, |n| {
-                        percent.store(n, Ordering::Relaxed);
-                        true
-                    })
-                    .map_err(|e| e.to_string())
+        self.task = Some(analysis.preview(
+            move |n| {
+                percent.store(n, Ordering::Relaxed);
+                true
             },
             move || wake.request_repaint(),
         )?);

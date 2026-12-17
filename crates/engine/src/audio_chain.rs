@@ -20,7 +20,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -316,64 +316,65 @@ impl Consent {
         if let Some(edit) = &edit {
             edit.check()?;
         }
-        let approval = if let Some(offer) = self.offer {
+        let approval = if let Some(offer) = &self.offer {
             let scope = Scope { target: target.clone(), stamp: stamp.clone(), wet_percent };
-            let grant = s.plugin_review.enable_tool(&offer, Scope { target: self.target, stamp: self.stamp, wet_percent })?;
+            let grant = s.plugin_review.enable_tool(offer, Scope { target: self.target, stamp: self.stamp, wet_percent })?;
             let ticket = grant.begin(&s.plugin_review, &scope)?;
             Some(Approval { grant, ticket })
         } else {
             None
         };
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([target.clip.item]);
-        PreviewTask::start_interruptible(
-            move |stop| {
-                let cancellation = approval.as_ref().map(|a| a.grant.cancellation());
-                let cancelled =
-                    || requests.load(Ordering::Acquire) != current || stop.load(Ordering::Acquire) || cancellation.as_ref().is_some_and(|c| c.is_cancelled());
-                if cancelled() {
-                    return Err("Preview cancelled.".into());
+        let work = move |stop: Arc<AtomicBool>| -> Result<Preview, String> {
+            let cancellation = approval.as_ref().map(|a| a.grant.cancellation());
+            let cancelled =
+                || requests.load(Ordering::Acquire) != current || stop.load(Ordering::Acquire) || cancellation.as_ref().is_some_and(|c| c.is_cancelled());
+            if cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+            let src = provider.source(target.clip.item).ok_or("Cannot open a private audio reader for this file.")?;
+            // Bind the decoder itself, even when the playback pool still holds
+            // the original reader and the replacement has an identical stamp.
+            let media = provider.audio_media(target.clip.item).ok_or(STALE)?;
+            let record = media.last_read.as_ref().ok_or(STALE)?;
+            let identity = record.identity.ok_or("Refresh or relink the audio to verify its identity.")?;
+            let origin = filmcraft_media::AudioOrigin { size: identity.size, fingerprint: identity.fingerprint, modified: stamp.1.modified };
+            if record.stamp != Some(stamp.1) || identity.size != stamp.1.size || src.is_offline_slate() || src.audio_origin() != Some(origin) {
+                return Err(STALE.into());
+            }
+            let rate = target.format.sample_rate();
+            let (dry, wet) = if let Some(effect) = offline {
+                effect.render(&target.clip, &src, media, cancelled)?
+            } else {
+                let start = target.clip.start.to_units_floor(rate as i64);
+                let frames = target.clip.end().to_units_floor(rate as i64).saturating_sub(start).clamp(0, 2 * rate as i64) as usize;
+                if frames == 0 {
+                    return Err("The selected clip is shorter than one sample.".into());
                 }
-                let src = provider.source(target.clip.item).ok_or("Cannot open a private audio reader for this file.")?;
-                // Bind the decoder itself, even when the playback pool still holds
-                // the original reader and the replacement has an identical stamp.
-                let media = provider.audio_media(target.clip.item).ok_or(STALE)?;
-                let record = media.last_read.as_ref().ok_or(STALE)?;
-                let identity = record.identity.ok_or("Refresh or relink the audio to verify its identity.")?;
-                let origin = filmcraft_media::AudioOrigin { size: identity.size, fingerprint: identity.fingerprint, modified: stamp.1.modified };
-                if record.stamp != Some(stamp.1) || identity.size != stamp.1.size || src.is_offline_slate() || src.audio_origin() != Some(origin) {
-                    return Err(STALE.into());
-                }
-                let rate = target.format.sample_rate();
-                let (dry, wet) = if let Some(effect) = offline {
-                    effect.render(&target.clip, &src, media, cancelled)?
-                } else {
-                    let start = target.clip.start.to_units_floor(rate as i64);
-                    let frames = target.clip.end().to_units_floor(rate as i64).saturating_sub(start).clamp(0, 2 * rate as i64) as usize;
-                    if frames == 0 {
-                        return Err("The selected clip is shorter than one sample.".into());
+                let mut pcm = Vec::with_capacity(frames * 2);
+                for offset in (0..frames).step_by(4096) {
+                    if cancelled() {
+                        return Err("Preview cancelled.".into());
                     }
-                    let mut pcm = Vec::with_capacity(frames * 2);
-                    for offset in (0..frames).step_by(4096) {
-                        if cancelled() {
-                            return Err("Preview cancelled.".into());
-                        }
-                        pcm.extend(filmcraft_render::audio::audio_chain_input(&target.clip, &src, start + offset as i64, (frames - offset).min(4096), rate)?);
-                    }
-                    let wet = preview_audio_chain(&text, rate, start, &pcm, cancelled)?;
-                    (pcm, wet)
-                };
-                if cancelled() {
-                    return Err("Preview cancelled.".into());
+                    pcm.extend(filmcraft_render::audio::audio_chain_input(&target.clip, &src, start + offset as i64, (frames - offset).min(4096), rate)?);
                 }
-                let before = peaks(&dry);
-                let after = peaks(&wet);
-                let seconds = (wet.len() / 2) as f32 / rate as f32;
-                let lease = Arc::new(());
-                let audition = Arc::new(Audition { dry, wet, rate, cancellation, requests: requests.clone(), current, lease: Arc::downgrade(&lease) });
-                Ok(Preview { requests, current, target, stamp, identity, effect, edit, wet_percent, approval, before, after, seconds, audition, _lease: lease })
-            },
-            wake,
-        )
+                let wet = preview_audio_chain(&text, rate, start, &pcm, cancelled)?;
+                (pcm, wet)
+            };
+            if cancelled() {
+                return Err("Preview cancelled.".into());
+            }
+            let before = peaks(&dry);
+            let after = peaks(&wet);
+            let seconds = (wet.len() / 2) as f32 / rate as f32;
+            let lease = Arc::new(());
+            let audition = Arc::new(Audition { dry, wet, rate, cancellation, requests: requests.clone(), current, lease: Arc::downgrade(&lease) });
+            Ok(Preview { requests, current, target, stamp, identity, effect, edit, wet_percent, approval, before, after, seconds, audition, _lease: lease })
+        };
+        match self.offer {
+            Some(offer) => PreviewTask::start_reviewed(&offer.status.digest, work, wake),
+            None => PreviewTask::start_interruptible(work, wake),
+        }
     }
 }
 

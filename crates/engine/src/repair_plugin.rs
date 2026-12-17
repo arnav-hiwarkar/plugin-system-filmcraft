@@ -176,7 +176,9 @@ impl Consent {
         };
         let ticket = grant.begin(&s.plugin_review, &target)?;
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone());
-        PreviewTask::start_interruptible(
+        let digest = self.offer.status.digest.clone();
+        PreviewTask::start_reviewed(
+            &digest,
             move |interrupt| {
                 let decoder = grant.cancellation().for_request(interrupt.clone())?;
                 filmcraft_media::cancel::with_cancel(&interrupt, || {

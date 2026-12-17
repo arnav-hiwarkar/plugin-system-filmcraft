@@ -296,7 +296,8 @@ impl Consent {
         let expected = s.project.item(target.audio.clip.item).and_then(|it| it.as_media()).and_then(|m| m.info.audio_streams.first()).ok_or(STALE)?.clone();
         let services = s.services.clone();
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([target.audio.clip.item]);
-        PreviewTask::start_interruptible(
+        PreviewTask::start_reviewed(
+            &self.offer.status.digest,
             move |stop| {
                 let cancelled = || stop.load(Ordering::Acquire) || ticket.is_cancelled();
                 if cancelled() {

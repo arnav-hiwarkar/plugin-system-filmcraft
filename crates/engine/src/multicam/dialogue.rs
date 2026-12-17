@@ -103,6 +103,7 @@ pub struct Tuning {
 }
 
 pub struct Preview {
+    digest: String,
     grant: Option<Grant<Target>>,
     target: Target,
     cameras: [String; 2],
@@ -206,6 +207,7 @@ impl Consent {
         };
         let audio = GrantedAudio::capture(s, audio, input.microphones)?;
         Ok(Analysis {
+            digest: self.offer.status.digest,
             audio,
             region_defaults,
             field,
@@ -363,6 +365,7 @@ fn input(s: &Session) -> Result<Input<'_>> {
 }
 
 pub struct Analysis {
+    digest: String,
     audio: GrantedAudio,
     field: Option<Field>,
     grant: Grant<Target>,
@@ -422,6 +425,15 @@ fn levels(buf: &AudioBuffer, (left, right): (usize, usize), count: usize) -> Res
 }
 
 impl Analysis {
+    pub fn preview(
+        self,
+        keep_reading: impl Fn(usize) -> bool + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> std::result::Result<PreviewTask<Preview>, String> {
+        let digest = self.digest.clone();
+        PreviewTask::start_reviewed(&digest, move |stop| self.run_interruptible(stop, keep_reading).map_err(|e| e.to_string()), wake)
+    }
+
     pub fn cancellation(&self) -> Cancellation {
         self.grant.cancellation()
     }
@@ -436,7 +448,7 @@ impl Analysis {
     }
 
     fn run_with(self, cancel: Cancellation, keep_reading: impl Fn(usize) -> bool) -> Result<Preview> {
-        let Self { audio, field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
+        let Self { digest, audio, field, grant, controls, variations, tuning, provider, region_defaults, target, cameras, microphones, source_start } = self;
         let stop = || cancel.is_cancelled() || filmcraft_media::cancel::cancelled();
         if stop() || !keep_reading(0) {
             return Err(refuse("Analysis cancelled."));
@@ -497,6 +509,7 @@ impl Analysis {
         }
         audio.check_files(&*provider.services)?;
         Ok(Preview {
+            digest,
             grant: Some(grant),
             target,
             cameras,
@@ -636,7 +649,10 @@ impl Preview {
 
     pub fn preview_retune(&mut self, s: &Session, next: Tuning, wake: impl FnOnce() + Send + 'static) -> std::result::Result<PreviewTask<Retuned>, String> {
         let work = self.prepare_retune(s, next).map_err(|e| e.to_string())?;
-        PreviewTask::start_interruptible(move |stop| work.run(Some(stop)).map_err(|e| e.to_string()), wake)
+        // Reusing cached votes does not run the package again.
+        let evaluate = matches!(&work.input, RetuneInput::Package { .. });
+        let run = move |stop| work.run(Some(stop)).map_err(|e| e.to_string());
+        if evaluate { PreviewTask::start_reviewed(&self.digest, run, wake) } else { PreviewTask::start_interruptible(run, wake) }
     }
 
     fn prepare_retune(&mut self, s: &Session, next: Tuning) -> Result<Retune> {

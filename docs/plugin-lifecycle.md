@@ -22,6 +22,18 @@ drops any private stage without calling the publication step. A file already
 published stays on disk. Delivery forgets its project-specific restore
 record. The render queue retains its own export jobs.
 
+## Private preview failures
+
+FilmCraft passes the reviewed member’s digest to the SDK when starting a
+package preview. Repeated panics or timeouts can prevent another preview
+of those same bytes, even after importing a renamed copy. A replacement
+with different bytes has its own history and still needs review.
+
+Dialogue keeps that digest with the approved analysis for changes that
+rerun the package. Reusing cached votes, listening to a quiet cut, opening
+a plain audio chain, picking files and publishing a staged picture stay
+outside this history. A refused preview makes no project edit.
+
 ## Desktop regression checks
 
 1. Open a dirty sequence and start a review. Ask to quit and cancel.
