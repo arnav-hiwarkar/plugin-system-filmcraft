@@ -135,6 +135,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     super::cue_plugin::pump(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
+    super::repair_plugin::pump(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
     super::wipe_plugin::pump(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
     super::quiet_plugin::pump(app, ctx);

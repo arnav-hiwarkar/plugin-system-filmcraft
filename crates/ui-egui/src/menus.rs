@@ -149,6 +149,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("multicam.toggleView", "Multi-Camera View", ["View"], Some("Shift+0")),
     uic!("multicam.recordToggle", "Multi-Camera Record On/Off Toggle", [], Some("0")),
     uic!("plugin.quiet", "Shorten Pauses…", ["Clip"], None),
+    uic!("plugin.repair", "Temporal Repair…", ["Clip"], None),
     uic!("plugin.wipe", "Package Wipe…", ["Clip"], None),
     uic!("plugin.cues", "Captions and Markers…", ["Clip"], None),
     uic!("plugin.audioChain", "Audio Chain…", ["Clip"], None),
@@ -530,9 +531,14 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         "transcript.generate" => crate::panels::text::transcript::filmcraft_speech_available(app),
         // the clip the Color Grading panel shows, with its grade on: what Export .cube… exports
         "lumetri.exportCube" => crate::panels::lumetri::graded_clip(app).is_some(),
-        "multicam.dialogueDialog" | "plugin.audioChain" | "plugin.quiet" | "plugin.cues" | "plugin.wipe" | "plugin.gradeDialog" | "plugin.cardDialog" => {
-            cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some()
-        }
+        "multicam.dialogueDialog"
+        | "plugin.audioChain"
+        | "plugin.quiet"
+        | "plugin.cues"
+        | "plugin.repair"
+        | "plugin.wipe"
+        | "plugin.gradeDialog"
+        | "plugin.cardDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "plugin.pictureDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
         "file.clearRecent" => !app.session.prefs.general.recent_projects.is_empty(),
         _ if id.starts_with("view.") => crate::panels::monitor_view::enabled(app, id),
@@ -1024,6 +1030,10 @@ fn route_command(
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.quiet" {
         return crate::panels::quiet_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "plugin.repair" {
+        return crate::panels::repair_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.wipe" {

@@ -73,6 +73,8 @@ pub mod quiet_plugin;
 pub(crate) mod recovery;
 pub mod reference;
 pub mod remix;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod repair_plugin;
 pub(crate) mod save_prompts;
 pub mod scopes;
 pub mod script;
