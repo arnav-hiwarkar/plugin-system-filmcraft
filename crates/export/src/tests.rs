@@ -807,6 +807,30 @@ fn gpu_hook_rgba8_direct_bypasses() {
     assert_eq!((f32_calls, rgba8_calls, stats.frames, stats.fallbacks), (2, 0, 2, 0), "image overlay must use float render");
 }
 
+#[test]
+fn main10_render_matches_float_output_for_both_transfers_and_limiter() {
+    use filmcraft_color::{ColorPipeline, WorkingSpace};
+    let (project, seq, sources) = project();
+    for (working, signal) in [(WorkingSpace::Rec2100Pq, ColorSignal::PQ), (WorkingSpace::Rec2100Hlg, ColorSignal::HLG)] {
+        let mut p = (*project).clone();
+        p.sequence_mut(seq).unwrap().settings.color = ColorPipeline { working, ..ColorPipeline::REC709 };
+        let p = Arc::new(p);
+        for enabled in [false, true] {
+            let mut settings = ExportSettings { format: Format::Hevc, gpu_rendering: GpuRendering::Off, scale: 0.5, ..Default::default() };
+            settings.effects.video_limiter.enabled = enabled;
+            settings.effects.video_limiter.max_percent = 10.0;
+            let pipe = crate::pipeline::Pipeline::new(p.clone(), seq, &settings, true).unwrap().with_main10(signal);
+            let matrix = pipe.main10.unwrap();
+            let (rgba, rgb) = pipe.try_frame(0, &sources).unwrap();
+            assert!(rgba.is_empty());
+            let mut expected: [Vec<u16>; 3] = Default::default();
+            let [y, u, v] = &mut expected;
+            rgbf_to_yuv420_10(&rgb, pipe.w as usize, pipe.h as usize, matrix, y, u, v).unwrap();
+            assert_eq!(pipe.try_main10(0, &sources, matrix).unwrap(), expected);
+        }
+    }
+}
+
 fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
     let (p, seq, m) = project();
     let run = |name: &str, mode: u8, configure: &dyn Fn(&mut ExportSettings)| run_final_renderer_with_settings(&p, seq, &m, name, mode, configure);

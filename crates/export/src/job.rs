@@ -91,6 +91,7 @@ pub const IN_FLIGHT_BUDGET: u64 = 1 << 29;
 /// One rendered picture: straight RGBA8, or the encoded R'G'B' floats ([`Pipeline::frame`]).
 enum Frame {
     Host(Vec<u8>, Vec<f32>),
+    Main10([Vec<u16>; 3]),
     #[cfg(target_os = "macos")]
     Surface(crate::Surface),
 }
@@ -146,6 +147,9 @@ fn render_batch(
                 #[cfg(target_os = "macos")]
                 if let Some(surface) = pipe.try_surface(fi, sources)? {
                     return Ok(Frame::Surface(surface));
+                }
+                if let Some(matrix) = pipe.main10 {
+                    return pipe.try_main10(fi, sources, matrix).map(Frame::Main10);
                 }
                 pipe.try_frame(fi, sources).map(|(rgba, hdr)| Frame::Host(rgba, hdr))
             });
@@ -403,6 +407,7 @@ impl Exporter {
             progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
         }
         let (mut venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
+        let pipe = if hdr_out && settings.video_format() == Format::Hevc && venc.accepts_main10_planes() { pipe.with_main10(settings.signal) } else { pipe };
         #[cfg(target_os = "macos")]
         let pipe = if std::env::var_os("FILMCRAFT_DISABLE_SHARED_NV12").is_none() { pipe.begin_surfaces(venc.as_mut()) } else { pipe };
         let pipe = Arc::new(pipe);
@@ -770,6 +775,7 @@ impl Exporter {
             encoder: Some(self.venc.hardware().unwrap_or("software").to_string()),
             encoder_id: self.venc.id().to_string(),
             shared_surface_frames: self.venc.shared_surface_frames(),
+            main10_host_transfer: self.pipe.main10.map(|_| if self.settings.signal == ColorSignal::PQ { "pq" } else { "hlg" }),
             warnings: std::mem::take(&mut self.warnings),
         }))
     }
@@ -906,6 +912,7 @@ impl Exporter {
     fn encode(&mut self, frame: &Frame, f: i64) -> Result<Vec<EncodedPacket>> {
         let (rgba, hdr) = match frame {
             Frame::Host(rgba, hdr) => (rgba, hdr),
+            Frame::Main10(planes) => return self.venc.encode_main10_planes((f - self.f0) as u64, planes),
             #[cfg(target_os = "macos")]
             Frame::Surface(surface) => return self.venc.encode_surface((f - self.f0) as u64, surface),
         };

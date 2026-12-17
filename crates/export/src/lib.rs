@@ -189,6 +189,9 @@ pub struct Report {
     /// Frames delivered to a hardware encoder as shared GPU surfaces, when negotiated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_surface_frames: Option<u64>,
+    /// Transfer used when render workers supplied 10-bit host planes directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main10_host_transfer: Option<&'static str>,
     /// Encoder and compositor fallbacks during this export.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,

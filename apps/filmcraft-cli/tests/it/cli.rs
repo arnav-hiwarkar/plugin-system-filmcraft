@@ -694,6 +694,36 @@ fn a_queued_export_reads_only_the_items_it_added() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn hevc_main10_cli_preserves_the_sequence_transfer_or_fails_without_hardware() {
+    let dir = private_dir("fc-cli-main10");
+    let available = filmcraft_platform::hardware_encode::hevc_hdr_available();
+    for (transfer, tag) in [("pq", 16), ("hlg", 18)] {
+        let project = dir.join(format!("{transfer}.fcproj"));
+        let movie = dir.join(format!("{transfer}.mp4"));
+        let project = project.to_str().unwrap();
+        json_out(&cli(&["--demo", "--save-as", project, "exec", "sequence.settings", &format!("workingSpace=rec2100-{transfer}")]));
+        let out =
+            cli(&["--project", project, "export", movie.to_str().unwrap(), "--format", "hevc", "--start", "0", "--end", "0.1", "--scale", "0.5", "--no-audio"]);
+        if !available {
+            assert!(!out.status.success());
+            assert!(!movie.exists());
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains("HEVC") || error.contains("10-bit"), "{error}");
+            continue;
+        }
+        let report = &json_out(&out)["result"];
+        assert_eq!(report["encoder_id"], "videotoolbox");
+        assert_eq!(report["main10_host_transfer"], transfer);
+        assert!(report.get("shared_surface_frames").is_none());
+        let bytes = std::fs::read(movie).unwrap();
+        let colr = [b'c', b'o', b'l', b'r', b'n', b'c', b'l', b'x', 0, 9, 0, tag, 0, 9, 0];
+        assert!(bytes.windows(colr.len()).any(|w| w == colr), "{transfer}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// #3952: an H.264 export that asks for hardware encoding and gets the software encoder says so, in
 /// its report and on stderr, whether it runs now or through the queue. No hardware encoder takes a
 /// two-pass export, so this holds on every machine. With hardware encoding Off there is nothing to say.

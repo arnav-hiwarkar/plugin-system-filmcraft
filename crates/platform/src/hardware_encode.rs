@@ -170,7 +170,7 @@ pub fn videotoolbox_encoder_factory(
         Err(why) => {
             log::info!("hardware {name} encoding declined: {why}");
             filmcraft_export::note_hw_encode_declined_by("VideoToolbox", &why);
-            return None;
+            return (format == Format::Hevc && s.signal.is_hdr()).then(|| Err(ExportError::Unsupported(why)));
         }
     };
     let session = if config.profile == VtProfile::HevcMain10 {
@@ -296,6 +296,18 @@ impl HardwareEncoder {
 }
 
 impl VideoEncoder for HardwareEncoder {
+    fn accepts_main10_planes(&self) -> bool {
+        self.vt.input() == VtInput::P010
+    }
+
+    fn encode_main10_planes(&mut self, index: u64, [y, u, v]: &[Vec<u16>; 3]) -> filmcraft_export::Result<Vec<EncodedPacket>> {
+        if index != self.vt.submitted() {
+            return Err(ExportError::Encode("Main 10 frames must arrive in order".into()));
+        }
+        let packets = self.vt.encode_p010(y, u, v).map_err(ExportError::Encode)?;
+        self.finish_picture(index, packets)
+    }
+
     fn begin_surfaces(&mut self) -> Option<filmcraft_export::SurfacePool> {
         if self.vt.submitted() != 0 || self.vt.input() == VtInput::P010 {
             return None;
@@ -418,6 +430,13 @@ mod tests {
 
     const W: u32 = 320;
     const H: u32 = 180;
+
+    #[test]
+    fn main10_rejection_keeps_the_configuration_error() {
+        let settings = ExportSettings { format: Format::Hevc, signal: ColorSignal::HLG, ..Default::default() };
+        let result = videotoolbox_encoder_factory(Format::Hevc, W + 1, H, FrameRate::FPS_24, &settings);
+        assert!(matches!(result, Some(Err(ExportError::Unsupported(reason))) if reason.contains("odd picture size")));
+    }
 
     fn config() -> VtConfig {
         VtConfig {

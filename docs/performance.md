@@ -1,5 +1,13 @@
 # Performance
 
+## HEVC Main 10 on macOS
+
+For a Rec. 2100 PQ or HLG sequence run `filmcraft-cli --project scene.fcproj export movie.mp4 --format hevc --no-audio`. HEVC selects the hardware encoder automatically. Leave out `--sdr` to preserve HDR. A missing Main 10 encoder or unsupported HDR configuration fails the export.
+
+FilmCraft composites these sequences in floating point on the CPU. After placement and overlays, render workers apply the output transfer and optional video limiter while forming video-range Rec. 2020 Y, Cb and Cr planes. A queued picture holds three bytes per pixel instead of twelve for encoded RGB floats. The kit still packs these planes into P010 and attaches color information at submission. The SDR Metal handoff cannot carry this picture.
+
+Check `result.encoder_id` for `videotoolbox` and `result.main10_host_transfer` for `pq` or `hlg`. The latter describes the prepared input. No shared surface count is expected. Verify encoded output separately by checking both the MP4 track and the extracted HEVC stream for Main 10, limited range, BT.2020 primaries and non-constant luminance matrix, with the requested transfer.
+
 ## Metal handoff for SDR movies
 
 On macOS use GPU Rendering and Hardware Encoding with an eligible SDR H.264 or HEVC export. The compositor converts its final image to video-range NV12 and copies the two planes into a VideoToolbox surface on the GPU. The encoder can accept host pictures in the same session when a frame needs a different route. A transfer failure before submission can fall back to host input. After submission begins, encoder errors stop the job.

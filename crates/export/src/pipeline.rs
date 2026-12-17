@@ -150,6 +150,7 @@ pub(crate) struct Pipeline {
     geom: Geometry,
     opts: RenderOptions,
     pub hdr_out: bool,
+    pub(crate) main10: Option<crate::Matrix>,
     /// Frames are encoded R'G'B' floats: HDR, and SDR for an encoder that codes more than 8 bits.
     pub float_frames: bool,
     /// Keep straight alpha in the RGBA8 output instead of flattening over black.
@@ -288,6 +289,7 @@ impl Pipeline {
             geom,
             opts,
             hdr_out,
+            main10: None,
             float_frames,
             alpha: settings.keeps_alpha(),
             out_tf,
@@ -348,6 +350,42 @@ impl Pipeline {
             log::info!("Metal surface unavailable at frame {f}, falling back to host pictures");
         }
         Ok(picture)
+    }
+
+    pub(crate) fn with_main10(mut self, signal: crate::ColorSignal) -> Self {
+        if self.hdr_out
+            && self.renderer.is_none()
+            && self.w.is_multiple_of(2)
+            && self.h.is_multiple_of(2)
+            && matches!(signal, crate::ColorSignal::PQ | crate::ColorSignal::HLG)
+        {
+            let (kr, kb) = signal.kr_kb();
+            self.main10 = Some(crate::Matrix::new(kr, kb));
+        }
+        self
+    }
+
+    pub(crate) fn try_main10(&self, f: i64, sources: &dyn SourceProvider, matrix: crate::Matrix) -> Result<[Vec<u16>; 3]> {
+        let tf = self.out_tf.as_ref().ok_or_else(|| ExportError::Encode("Missing HDR output transform".into()))?;
+        let t = self.rate.tick_of(f);
+        self.note_cpu_render();
+        let img = filmcraft_render::optics::checked_frame(sources, |checked| filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, checked))
+            .map_err(|error| ExportError::Render(format!("frame {f}: {error}")))?;
+        let img = self.output_image(img, t);
+        let lim = &self.effects.video_limiter;
+        let lo = lim.min_percent.clamp(0.0, 100.0) / 100.0;
+        let hi = lim.max_percent.clamp(0.0, 100.0) / 100.0;
+        let result = crate::timed(crate::Stage::Convert, || {
+            crate::convert::main10_planes(&img.px, img.w, img.h, matrix, |rgb| {
+                let mut encoded = tf.encode(rgb);
+                if lim.enabled {
+                    limit_px(&mut encoded, lo, hi);
+                }
+                encoded
+            })
+        });
+        filmcraft_frame::pool::recycle_f32(img.px);
+        result
     }
 
     pub fn try_frame(&self, f: i64, sources: &dyn SourceProvider) -> Result<(Vec<u8>, Vec<f32>)> {
@@ -417,11 +455,14 @@ impl Pipeline {
         self.finish(img, t)
     }
 
-    /// The rest of [`frame`](Self::frame) for a rendered picture: fitted into the output frame,
-    /// overlaid and encoded.
-    fn finish(&self, img: Image, t: filmcraft_time::Tick) -> (Vec<u8>, Vec<f32>) {
+    fn output_image(&self, img: Image, t: filmcraft_time::Tick) -> Image {
         let mut img = self.place(img);
         self.overlays(&mut img, t);
+        img
+    }
+
+    fn finish(&self, img: Image, t: filmcraft_time::Tick) -> (Vec<u8>, Vec<f32>) {
+        let img = self.output_image(img, t);
         let lim = &self.effects.video_limiter;
         if let Some(tf) = self.out_tf.as_ref().filter(|_| self.hdr_out) {
             let mut out = vec![0f32; img.w * img.h * 3];

@@ -341,9 +341,70 @@ pub(crate) fn write_yuv420_10<T: Copy + Send>(
     Ok(())
 }
 
+pub(crate) fn main10_planes(
+    rgba: &[f32],
+    w: usize,
+    h: usize,
+    Matrix { kr, kb }: Matrix,
+    encode: impl Fn([f32; 3]) -> [f32; 3] + Sync,
+) -> Result<[Vec<u16>; 3]> {
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+        return Err(ExportError::Encode(format!("Expected an even {w}x{h} RGBA float frame for Main 10")));
+    }
+    let pixels = rgba.len() / 4;
+    let mut y = vec![0u16; pixels];
+    let mut u = vec![0u16; pixels / 4];
+    let mut v = vec![0u16; pixels / 4];
+    let kg = 1.0 - kr - kb;
+    let (sb, sr) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr));
+    let unit = |x: f32| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+    let code = |x: f32| x.round().clamp(4.0, 1019.0) as u16;
+    use rayon::prelude::ParallelSlice;
+    rgba.par_chunks_exact(8 * w).zip(y.par_chunks_exact_mut(2 * w)).zip(u.par_chunks_exact_mut(w / 2)).zip(v.par_chunks_exact_mut(w / 2)).for_each(
+        |(((src, dst), cb), cr)| {
+            let (top, bottom) = src.split_at(4 * w);
+            let (yt, yb) = dst.split_at_mut(w);
+            let rows = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
+            let luma = yt.as_chunks_mut::<2>().0.iter_mut().zip(yb.as_chunks_mut::<2>().0);
+            for (((a, b), (ya, yb)), (uo, vo)) in rows.zip(luma).zip(cb.iter_mut().zip(cr)) {
+                let mut us = 0.0;
+                let mut vs = 0.0;
+                for (row, out) in [(a, ya), (b, yb)] {
+                    for (&[r, g, b, _], yo) in row.as_chunks::<4>().0.iter().zip(out) {
+                        let [r, g, b] = encode([r, g, b]).map(unit);
+                        let yy = kr * r + kg * g + kb * b;
+                        *yo = code(64.0 + 876.0 * yy);
+                        us += (b - yy) / sb;
+                        vs += (r - yy) / sr;
+                    }
+                }
+                *uo = code(512.0 + 896.0 * us / 4.0);
+                *vo = code(512.0 + 896.0 * vs / 4.0);
+            }
+        },
+    );
+    Ok([y, u, v])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main10_blocks_match_planar_conversion_for_mixed_chroma_and_nonfinite_values() {
+        let matrix = Matrix::new(0.2627, 0.0593);
+        for (w, h) in [(2, 2), (14, 6), (322, 18)] {
+            let mut rgba: Vec<_> = (0..w * h * 4).map(|i| ((i * 379) % 1103) as f32 / 1023.0 - 0.035).collect();
+            rgba[..4].copy_from_slice(&[f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.0]);
+            let rgb: Vec<_> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+            let mut expected: [Vec<u16>; 3] = Default::default();
+            let [y, u, v] = &mut expected;
+            rgbf_to_yuv420_10(&rgb, w, h, matrix, y, u, v).unwrap();
+            assert_eq!(main10_planes(&rgba, w, h, matrix, std::convert::identity).unwrap(), expected);
+            assert!(main10_planes(&rgba[1..], w, h, matrix, std::convert::identity).is_err());
+        }
+        assert!(main10_planes(&[0.0; 24], 3, 2, matrix, std::convert::identity).is_err());
+    }
 
     /// The straightforward float formula `rgba_to_yuv420_8` must reproduce bit for bit.
     fn reference_420_8(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

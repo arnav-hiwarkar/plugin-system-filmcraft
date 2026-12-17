@@ -33,6 +33,15 @@ pub struct EncoderFrame<'a> {
 pub type PrepareAhead = std::sync::Arc<dyn Fn(&EncoderFrame) + Send + Sync>;
 
 pub trait VideoEncoder: Send {
+    /// Accept low-aligned 10-bit Y, Cb, Cr planes directly from HDR render workers.
+    fn accepts_main10_planes(&self) -> bool {
+        false
+    }
+
+    fn encode_main10_planes(&mut self, _index: u64, _planes: &[Vec<u16>; 3]) -> Result<Vec<EncodedPacket>> {
+        Err(crate::ExportError::Encode("Encoder does not accept Main 10 planes".into()))
+    }
+
     #[cfg(target_os = "macos")]
     fn begin_surfaces(&mut self) -> Option<crate::SurfacePool> {
         None
