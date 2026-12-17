@@ -4,7 +4,7 @@ name: CI
 # suite's shared gate workflow in craft-common-actions.
 on:
   push:
-    branches: [main]
+    branches: [main, plugin-system, 'ci/plugin-validation-*']
   pull_request:
   workflow_dispatch:
 
@@ -17,7 +17,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plugin-validation:
+    if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+    uses: arnav-hiwarkar/plugin-system/.github/workflows/ci.yml@e35de6047ac0bb50250141308e6bedf1a8d7cda2
+
   gate:
+    if: (github.event_name != 'push' || github.ref == 'refs/heads/main')
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
