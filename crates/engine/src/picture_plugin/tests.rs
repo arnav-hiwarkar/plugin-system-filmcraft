@@ -78,6 +78,38 @@ fn one_review_one_new_file_no_document_edit() {
     assert!(collision.publish(&s, || {}).is_err());
     assert_eq!(fs::read(&output).unwrap(), b"existing");
     fs::remove_file(&output).unwrap();
+    let ready = |s: &mut Session| {
+        let review = stage(s);
+        let (tx, rx) = mpsc::channel();
+        let job = review.publish(s, move || tx.send(()).unwrap()).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "package and private stage");
+        job
+    };
+    let stale = ready(&mut s);
+    s.set_playhead(s.sequence_rate().tick_of(4));
+    assert!(stale.poll(&s).unwrap().is_err());
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let cancelled = ready(&mut s);
+    cancelled.cancel();
+    assert!(cancelled.poll(&s).unwrap().is_err());
+    assert!(!output.exists());
+    let revoked = ready(&mut s);
+    s.clear_plugin_review();
+    assert!(revoked.poll(&s).unwrap().is_err());
+    assert!(!output.exists());
+    drop(ready(&mut s));
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let collision = ready(&mut s);
+    fs::write(&output, b"existing").unwrap();
+    assert!(collision.poll(&s).unwrap().is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"existing");
+    fs::remove_file(&output).unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
     let review = stage(&mut s);
     let expected = review.preview.bytes().to_vec();
     let hash = review.receipt().sha256.clone();
@@ -106,8 +138,13 @@ fn reject_symlink_parent_and_dangling_leaf() {
 
 #[test]
 fn display_copies_stay_small_even_on_skinny_frames() {
-    for (w, h) in [(1920, 1080), (1, 16384), (728, 1)] {
-        let (size, bytes) = super::thumbnail(w, h, vec![7; w * h * 4]);
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Picture { profile: Profile::Srgb, max_bytes: 1 << 20 };
+    for (width, height) in [(1920, 1080), (1, 16384), (728, 1)] {
+        let rgba = vec![7; (width * height * 4) as usize];
+        let frame = Frame { width, height, profile: Profile::Srgb, rgba: &rgba };
+        let preview = settings.preview(frame, &dir.path().join("frame.qoi"), || false).unwrap();
+        let (size, bytes) = preview.thumbnail();
         assert_eq!(*size.iter().max().unwrap(), 720);
         assert!(size[0] > 0 && size[1] > 0);
         assert_eq!(bytes, vec![7; size[0] * size[1] * 4]);

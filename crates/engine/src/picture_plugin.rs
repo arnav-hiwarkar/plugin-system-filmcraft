@@ -2,7 +2,7 @@
 use crate::{Session, plugin_review::Package};
 pub use craft_plugin_review::{PreviewTask, picture::Receipt};
 use craft_plugin_review::{
-    picture::{Frame, Picture, Preview, Profile},
+    picture::{Frame, Picture, Preview, Profile, Staged},
     tool::{Command, Ticket, ToolGrant, ToolOffer},
 };
 use filmcraft_project::{ItemId, Project};
@@ -147,50 +147,29 @@ impl Offer {
                 if preview.receipt().destination != scope.destination {
                     return Err("The folder changed.".into());
                 }
-                let (size, rgba) = thumbnail(w, h, rgba);
-                Ok(Review { size, scope, grant, ticket, tool: self.tool, preview, rgba })
+                Ok(Review { scope, grant, ticket, tool: self.tool, preview })
             },
             wake,
         )
     }
 }
 
-fn thumbnail(w: usize, h: usize, pixels: Vec<u8>) -> ([usize; 2], Vec<u8>) {
-    const MAX: usize = 720;
-    let side = w.max(h);
-    if side <= MAX {
-        return ([w, h], pixels);
-    }
-    let (tw, th) = ((w * MAX / side).max(1), (h * MAX / side).max(1));
-    let mut out = Vec::with_capacity(tw * th * 4);
-    for y in 0..th {
-        let row = (2 * y + 1) * h / (2 * th) * w;
-        for x in 0..tw {
-            let i = 4 * (row + (2 * x + 1) * w / (2 * tw));
-            out.extend_from_slice(&pixels[i..i + 4]);
-        }
-    }
-    ([tw, th], out)
-}
-
 pub struct Review {
-    size: [usize; 2],
     scope: Scope,
     grant: ToolGrant<Scope>,
     ticket: Ticket,
     tool: ToolOffer,
     preview: Preview,
-    rgba: Vec<u8>,
 }
 impl Review {
     pub fn receipt(&self) -> &Receipt {
         self.preview.receipt()
     }
     pub fn thumbnail_size(&self) -> [usize; 2] {
-        self.size
+        self.preview.thumbnail().0
     }
     pub fn pixels(&self) -> &[u8] {
-        &self.rgba
+        self.preview.thumbnail().1
     }
     pub fn check(&self, s: &Session) -> Result<(), String> {
         self.scope.target.check(s)?;
@@ -214,28 +193,43 @@ impl Review {
         let ticket = grant.begin(&s.plugin_review, &bound)?;
         let media = s.media.clone();
         let generation = bound.0.target.media;
+        let cancellation = ticket.cancellation();
         let task = PreviewTask::start_interruptible(
-            move |stop| self.preview.write(|| stop.load(Ordering::Acquire) || ticket.is_cancelled() || media.last_change() != generation),
+            move |stop| self.preview.stage(|| stop.load(Ordering::Acquire) || cancellation.is_cancelled() || media.last_change() != generation),
             wake,
         )?;
-        Ok(Publication { bound, grant, task })
+        Ok(Publication { bound, grant, ticket, task })
     }
 }
 
 pub struct Publication {
     bound: (Scope, String),
     grant: ToolGrant<(Scope, String)>,
-    task: PreviewTask<Receipt>,
+    ticket: Ticket,
+    task: PreviewTask<Staged>,
 }
 impl Publication {
     pub fn cancel(&self) {
         self.grant.cancel()
     }
     pub fn poll(&self, s: &Session) -> Option<Result<Receipt, String>> {
-        if self.bound.0.target.check(s).is_err() || self.grant.check(&s.plugin_review, &self.bound).is_err() {
-            self.cancel()
+        let scope = &self.bound.0;
+        let current = scope.target.check(s).and_then(|()| self.grant.check(&s.plugin_review, &self.bound));
+        if current.is_err() {
+            self.cancel();
         }
-        // A published link wins even if cancellation raced with the receipt.
-        self.task.poll()
+        // Drain the worker even after cancellation so a completed stage is
+        // dropped. Only this session borrow covers the final link operation.
+        let result = self.task.poll()?;
+        Some(current.and_then(|()| {
+            let staged = result?;
+            if destination::chosen(&scope.destination)? != scope.destination {
+                return Err("Choose the destination again.".into());
+            }
+            if self.ticket.is_cancelled() || s.media.last_change() != scope.target.media {
+                return Err(STALE.into());
+            }
+            staged.publish()
+        }))
     }
 }
