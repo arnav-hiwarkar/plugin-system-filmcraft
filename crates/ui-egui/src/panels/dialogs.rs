@@ -143,6 +143,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
             super::curves_plugin::pump(app, ctx);
             super::repair_plugin::pump(app, ctx);
             super::delivery_plugin::pump(app, ctx);
+            super::loop_plugin::pump(app, ctx);
             super::wipe_plugin::pump(app, ctx);
             super::quiet_plugin::pump(app, ctx);
             super::grade_plugin::pump(app, ctx);

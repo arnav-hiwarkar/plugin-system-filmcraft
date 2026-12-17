@@ -43,6 +43,8 @@ pub mod inspection_plugin;
 pub mod interchange;
 pub mod keyboard;
 mod keyframe_move;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod loop_plugin;
 pub mod marker_color_commands;
 mod marker_edit;
 mod marker_export;

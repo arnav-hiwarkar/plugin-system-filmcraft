@@ -58,6 +58,7 @@ fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::curves_plugin::dismiss(ctx);
     super::repair_plugin::dismiss(ctx);
     super::delivery_plugin::dismiss(ctx);
+    super::loop_plugin::dismiss(ctx);
     super::wipe_plugin::dismiss(ctx);
     super::quiet_plugin::dismiss(app, ctx);
     super::card_plugin::dismiss(ctx);

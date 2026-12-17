@@ -152,6 +152,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("plugin.curves", "Curve Adjustment…", ["Clip"], None),
     uic!("plugin.repair", "Temporal Repair…", ["Clip"], None),
     uic!("plugin.wipe", "Package Wipe…", ["Clip"], None),
+    uic!("plugin.generateLoop", "Generate Loop…", ["Clip"], None),
     uic!("plugin.cues", "Captions and Markers…", ["Clip"], None),
     uic!("plugin.audioChain", "Audio Chain…", ["Clip"], None),
     uic!("plugin.inspection", "Inspect Sequence…", ["Clip"], None),
@@ -541,6 +542,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         | "plugin.curves"
         | "plugin.repair"
         | "plugin.wipe"
+        | "plugin.generateLoop"
         | "plugin.gradeDialog"
         | "plugin.inspection"
         | "plugin.cardDialog" => cfg!(not(target_arch = "wasm32")) && app.session.active_sequence().is_some(),
@@ -1044,6 +1046,10 @@ fn route_command(
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.repair" {
         return crate::panels::repair_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "plugin.generateLoop" {
+        return crate::panels::loop_plugin::open(app, ctx).inspect_err(|e| app.ui.status = e.clone());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if id == "plugin.wipe" {

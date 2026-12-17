@@ -44,6 +44,8 @@ pub mod inspection_plugin;
 pub mod interchange_export;
 pub mod keyboard;
 pub(crate) mod labels;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod loop_plugin;
 pub mod lumetri;
 pub mod masks;
 pub mod media_browser;
