@@ -52,9 +52,7 @@ fn one_review_one_new_file_no_document_edit() {
     let output = dir.path().join("frame.qoi");
     let mut s = session();
     let before = (s.project.to_json(), s.revision);
-    let stage = |s: &mut Session| {
-        let target = Target::capture(s).unwrap();
-        let offer = Offer::open(s, &target, &file).unwrap();
+    let render = |s: &Session, offer: Offer| {
         let (tx, rx) = mpsc::channel();
         let task = offer.preview(s, &output, move || tx.send(()).unwrap()).unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -62,6 +60,11 @@ fn one_review_one_new_file_no_document_edit() {
         assert!(!output.exists());
         assert_eq!(review.pixels().len(), 128 * 72 * 4);
         review
+    };
+    let stage = |s: &mut Session| {
+        let target = Target::capture(s).unwrap();
+        let offer = Offer::open(s, &target, &file).unwrap();
+        render(s, offer)
     };
     let cancelled = stage(&mut s);
     cancelled.ticket.cancellation().cancel();
@@ -78,8 +81,7 @@ fn one_review_one_new_file_no_document_edit() {
     assert!(collision.publish(&s, || {}).is_err());
     assert_eq!(fs::read(&output).unwrap(), b"existing");
     fs::remove_file(&output).unwrap();
-    let ready = |s: &mut Session| {
-        let review = stage(s);
+    let prepare = |s: &Session, review: Review| {
         let (tx, rx) = mpsc::channel();
         let job = review.publish(s, move || tx.send(()).unwrap()).unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -87,6 +89,38 @@ fn one_review_one_new_file_no_document_edit() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "package and private stage");
         job
     };
+    let ready = |s: &mut Session| {
+        let review = stage(s);
+        prepare(s, review)
+    };
+
+    let package_bytes = fs::read(&file).unwrap();
+    let missing = ready(&mut s);
+    fs::remove_file(&file).unwrap();
+    assert!(missing.poll(&s).unwrap().is_err());
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // The member stays identical, but changing the containing suite between
+    // the worker's completion and the UI poll must invalidate publication.
+    let members = [package_bytes.clone(), craft_plugin_review::card::Card::guest().pack().unwrap()];
+    let suite = |title| craft_plugin_review::suite::Suite::build("org.example.proofs", title, [1, 0, 0], &members).unwrap();
+    fs::write(&file, suite("Proofs")).unwrap();
+    let entry = crate::library::Catalog::scan(dir.path(), || false)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.descriptor.status.id == "studio.example.proof-frame")
+        .unwrap();
+    let target = Target::capture(&s).unwrap();
+    let offer = Offer::from_entry(&mut s, &target, &entry).unwrap();
+    let changed = prepare(&s, render(&s, offer));
+    fs::write(&file, suite("Repacked")).unwrap();
+    assert!(changed.poll(&s).unwrap().is_err());
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    fs::write(&file, &package_bytes).unwrap();
+
     // A completed private stage cannot be adopted after shutdown even if
     // the project and playhead have not moved.
     let mut quitting = session();

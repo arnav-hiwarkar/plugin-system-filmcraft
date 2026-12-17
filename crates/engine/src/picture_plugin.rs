@@ -198,26 +198,28 @@ impl Review {
         let generation = bound.0.target.media;
         let cancellation = ticket.cancellation();
         let task = PreviewTask::start_interruptible(
-            move |stop| self.preview.stage(|| stop.load(Ordering::Acquire) || cancellation.is_cancelled() || media.last_change() != generation),
+            move |stop| {
+                let staged = self.preview.stage(|| stop.load(Ordering::Acquire) || cancellation.is_cancelled() || media.last_change() != generation)?;
+                Ok((staged, grant))
+            },
             wake,
         )?;
-        Ok(Publication { bound, grant, ticket, task })
+        Ok(Publication { bound, ticket, task })
     }
 }
 
 pub struct Publication {
     bound: (Scope, String),
-    grant: ToolGrant<(Scope, String)>,
     ticket: Ticket,
-    task: PreviewTask<Staged>,
+    task: PreviewTask<(Staged, ToolGrant<(Scope, String)>)>,
 }
 impl Publication {
     pub fn cancel(&self) {
-        self.grant.cancel()
+        self.ticket.cancellation().cancel()
     }
     pub fn poll(&self, s: &Session) -> Option<Result<Receipt, String>> {
         let scope = &self.bound.0;
-        let current = scope.target.check(s).and_then(|()| self.grant.check(&s.plugin_review, &self.bound));
+        let current = scope.target.check(s);
         if current.is_err() {
             self.cancel();
         }
@@ -225,11 +227,14 @@ impl Publication {
         // dropped. Only this session borrow covers the final link operation.
         let result = self.task.poll()?;
         Some(current.and_then(|()| {
-            let staged = result?;
+            let (staged, grant) = result?;
+            // This is the final approval boundary. Recheck the package or
+            // suite once after staging. Finishing revokes its own ticket.
+            grant.finish(&s.plugin_review, &self.bound, &self.ticket)?;
             if destination::chosen(&scope.destination)? != scope.destination || destination::folder(&scope.destination)? != scope.folder {
                 return Err("Choose the destination again.".into());
             }
-            if self.ticket.is_cancelled() || s.media.last_change() != scope.target.media {
+            if s.media.last_change() != scope.target.media {
                 return Err(STALE.into());
             }
             staged.publish()
