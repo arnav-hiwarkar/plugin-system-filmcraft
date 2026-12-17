@@ -33,6 +33,16 @@ pub struct EncoderFrame<'a> {
 pub type PrepareAhead = std::sync::Arc<dyn Fn(&EncoderFrame) + Send + Sync>;
 
 pub trait VideoEncoder: Send {
+    #[cfg(target_os = "macos")]
+    fn begin_surfaces(&mut self) -> Option<crate::SurfacePool> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_surface(&mut self, _index: u64, _surface: &crate::Surface) -> Result<Vec<EncodedPacket>> {
+        Err(crate::ExportError::Encode("Encoder does not accept Metal pictures".into()))
+    }
+
     /// Interrupt a native encoder even if the next pipe operation cannot complete.
     fn set_cancel(&mut self, _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
     /// MP4/MOV sample entry (codec config) — may only be complete after the first frame.
@@ -130,6 +140,19 @@ pub fn encoder_registered(f: EncoderFactory) -> bool {
 /// linear-light RGBA), or `None` to let the CPU render this frame (no adapter, a plan the GPU
 /// cannot draw, any internal error): the CPU renderer is the reference and the fallback.
 pub trait FrameRenderer: Send {
+    #[cfg(target_os = "macos")]
+    fn render_surface(
+        &mut self,
+        _project: &Project,
+        _seq: ItemId,
+        _t: Tick,
+        _opts: filmcraft_render::RenderOptions,
+        _sources: &dyn SourceProvider,
+        _pool: &crate::SurfacePool,
+    ) -> Option<crate::Surface> {
+        None
+    }
+
     fn render(
         &mut self,
         project: &Project,

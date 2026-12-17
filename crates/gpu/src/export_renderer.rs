@@ -95,6 +95,8 @@ pub struct ExportRenderer {
     #[expect(dead_code, reason = "kept for future frame-accuracy flows (readback fences)")]
     queue: wgpu::Queue,
     compositor: GpuCompositor,
+    #[cfg(target_os = "macos")]
+    nv12: Option<crate::nv12::Resolve>,
 }
 
 impl ExportRenderer {
@@ -141,7 +143,14 @@ impl ExportRenderer {
             return None;
         }
         let compositor = GpuCompositor::new(&device, &queue);
-        Some(Self { _instance: instance, device, queue, compositor })
+        Some(Self {
+            _instance: instance,
+            device,
+            queue,
+            compositor,
+            #[cfg(target_os = "macos")]
+            nv12: None,
+        })
     }
 
     /// What this renderer's device runs: frames are planned with it, here and by the export
@@ -172,6 +181,36 @@ impl ExportRenderer {
                 Some(Image { w: w as usize, h: h as usize, px })
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn render_surface(
+        &mut self,
+        project: &Project,
+        seq: ItemId,
+        t: Tick,
+        opts: RenderOptions,
+        sources: &dyn SourceProvider,
+        pool: &craft_videotoolbox::metal::SurfacePool,
+    ) -> Option<craft_videotoolbox::metal::Surface> {
+        if device_failed() {
+            return None;
+        }
+        let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
+        if matches!(plan, FramePlan::Image(_)) {
+            return None;
+        }
+        let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
+        let start = std::time::Instant::now();
+        self.compositor.render_plan(&plan, Some(&prep), true, false);
+        let (buffer, size) = crate::nv12::Resolve::run(&mut self.nv12, &self.compositor)?;
+        timing::add_submit(start.elapsed());
+        let surface = pool.transfer(&self.compositor.device, &self.compositor.queue, buffer, size)?;
+        if device_failed() {
+            return None;
+        }
+        timing::add_frame();
+        Some(surface)
     }
 
     /// One frame as `render(..)` followed by `Image::over_black_rgba8` would make it (opaque
@@ -826,6 +865,82 @@ mod tests {
         let mut m = SourceMap::default();
         m.0.insert(id, Arc::new(g));
         (p, seq, m)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nv12_resolve_matches_planar_conversion_at_padded_edges() {
+        let Some(mut renderer) = ExportRenderer::new() else { return };
+        let rate = filmcraft_time::FrameRate::FPS_24;
+        let (p, seq, sources) = demo_effects_project(filmcraft_media::generators::DemoScene::ALL[0], 258, 146, rate);
+        let (w, h, rgba) = renderer.render_rgba8(&p, seq, rate.tick_of(3), RenderOptions::default(), &sources).unwrap();
+        let gpu = &renderer.compositor;
+        let (buffer, size) = crate::nv12::Resolve::run(&mut renderer.nv12, gpu).unwrap();
+        assert_eq!(size, [w as u32, h as u32]);
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: buffer.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
+        let submission = gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        crate::wait_submission_mapped(&gpu.device, Some(submission), &rx).unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
+        filmcraft_export::rgba_to_yuv420_8(&rgba, w, h, &mut y, &mut u, &mut v);
+        let pitch = w.next_multiple_of(256);
+        for row in 0..h {
+            for x in 0..w {
+                assert!(mapped[row * pitch + x].abs_diff(y[row * w + x]) <= 1, "Y at {x}, {row}");
+            }
+        }
+        for row in 0..h / 2 {
+            for x in 0..w / 2 {
+                let offset = (h + row) * pitch + 2 * x;
+                assert!(mapped[offset].abs_diff(u[row * (w / 2) + x]) <= 1, "U at {x}, {row}");
+                assert!(mapped[offset + 1].abs_diff(v[row * (w / 2) + x]) <= 1, "V at {x}, {row}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_surfaces_mix_with_host_frames_without_compositor_readback() {
+        use craft_videotoolbox::{VtConfig, VtEncoder, VtProfile, VtRate};
+        let Some(mut renderer) = ExportRenderer::new() else { return };
+        let (p, seq, sources) = project(true);
+        let config = VtConfig {
+            width: 320,
+            height: 180,
+            timescale: 24,
+            frame_duration: 1,
+            keyframe_interval: 24,
+            profile: VtProfile::High,
+            rate: VtRate::Vbr { target_kbps: 2000, max_kbps: 3000 },
+        };
+        let Ok(mut vt) = VtEncoder::new(config) else { return };
+        let Some(pool) = vt.surface_pool() else { return };
+        let before = renderer.compositor.readback_stats();
+        let mut packets = Vec::new();
+        for index in [0, 2] {
+            let t = filmcraft_time::FrameRate::FPS_24.tick_of(index);
+            let surface = renderer.render_surface(&p, seq, t, RenderOptions::default(), &sources, &pool).unwrap();
+            packets.extend(vt.encode_surface(index as u64, &surface).unwrap());
+            if index == 0 {
+                let uv = vec![128; 160 * 90];
+                packets.extend(vt.encode(1, &vec![16; 320 * 180], &uv, &uv).unwrap());
+            }
+        }
+        packets.extend(vt.flush().unwrap());
+        assert_eq!(packets.len(), 3);
+        assert_eq!(renderer.compositor.readback_stats(), before);
     }
 
     /// Across all demo scenes and the bench's multi-layer effects stack (three scaled layers, one

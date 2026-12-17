@@ -134,6 +134,10 @@ pub(crate) struct Pipeline {
     /// The registered frame renderers (GPU compositors) when the setting allows and factories
     /// provide them; pooled because `frame` runs on several export threads at once.
     renderer: Option<RendererPool>,
+    #[cfg(target_os = "macos")]
+    surfaces: Option<crate::SurfacePool>,
+    #[cfg(target_os = "macos")]
+    transfer_failed: std::sync::atomic::AtomicBool,
     gpu_requested: bool,
     render_size: (usize, usize),
     cpu_used: std::sync::atomic::AtomicBool,
@@ -264,6 +268,10 @@ impl Pipeline {
             && (w, h) == (r.width, r.height)
             && geom.content.is_none_or(|c| c == (w as usize, h as usize));
         Ok(Pipeline {
+            #[cfg(target_os = "macos")]
+            surfaces: None,
+            #[cfg(target_os = "macos")]
+            transfer_failed: std::sync::atomic::AtomicBool::new(false),
             renderer,
             gpu_requested,
             render_size: (w as usize, h as usize),
@@ -307,6 +315,39 @@ impl Pipeline {
             self.cpu_used.store(true, std::sync::atomic::Ordering::Relaxed);
             note_gpu_fallback();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_surfaces(mut self, encoder: &mut dyn crate::VideoEncoder) -> Self {
+        if self.rgba8_direct && !self.effects.video_limiter.enabled && self.renderer.is_some() {
+            self.surfaces = encoder.begin_surfaces();
+        }
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_surface(&self, f: i64, sources: &dyn SourceProvider) -> Result<Option<crate::Surface>> {
+        use std::sync::atomic::Ordering;
+        let (Some(surfaces), Some(pool)) = (&self.surfaces, &self.renderer) else { return Ok(None) };
+        let t = self.rate.tick_of(f);
+        if self.transfer_failed.load(Ordering::Relaxed) || filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps) {
+            return Ok(None);
+        }
+        let asked = web_time::Instant::now();
+        let picture = filmcraft_render::optics::checked_frame(sources, |checked| {
+            pool.with(|renderer| {
+                crate::note_lock_wait(asked.elapsed());
+                renderer.render_surface(&self.project, self.seq, t, self.opts, checked, surfaces)
+            })
+            .flatten()
+        })
+        .map_err(|error| ExportError::Render(format!("frame {f}: {error}")))?;
+        if picture.is_some() {
+            note_gpu_frame();
+        } else if !self.transfer_failed.swap(true, Ordering::Relaxed) {
+            log::info!("Metal surface unavailable at frame {f}, falling back to host pictures");
+        }
+        Ok(picture)
     }
 
     pub fn try_frame(&self, f: i64, sources: &dyn SourceProvider) -> Result<(Vec<u8>, Vec<f32>)> {

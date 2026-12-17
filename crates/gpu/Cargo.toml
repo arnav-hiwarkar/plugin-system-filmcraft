@@ -22,6 +22,9 @@ log = { workspace = true }
 pollster = "1"
 rayon = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugins-craft-extensions", rev = "43dbb2c03a89ae2a5b38acea21b2046ec42a0e7b", features = ["metal"] }
+
 [dev-dependencies]
 # The HLG → SDR reference values the shader is checked against.
 craft-color-transform = { workspace = true }

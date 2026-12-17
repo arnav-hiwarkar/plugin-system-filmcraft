@@ -228,6 +228,7 @@ pub struct HardwareEncoder {
     signal: ColorSignal,
     mov: bool,
     planes: [Vec<u16>; 3],
+    surface_frames: Option<u64>,
 }
 
 impl HardwareEncoder {
@@ -240,7 +241,16 @@ impl HardwareEncoder {
     }
 
     fn around(vt: VtEncoder) -> Self {
-        HardwareEncoder { vt, y: Vec::new(), u: Vec::new(), v: Vec::new(), signal: ColorSignal::default(), mov: false, planes: Default::default() }
+        HardwareEncoder {
+            vt,
+            surface_frames: None,
+            y: Vec::new(),
+            u: Vec::new(),
+            v: Vec::new(),
+            signal: ColorSignal::default(),
+            mov: false,
+            planes: Default::default(),
+        }
     }
 
     /// Whether VideoToolbox converts the RGBA pictures itself (else the CPU converts them to 4:2:0 first).
@@ -264,6 +274,21 @@ impl HardwareEncoder {
     }
 
     /// The shared session checks frame order and timestamps before handing packets to either muxer.
+    fn finish_picture(&self, index: u64, packets: Vec<VtPacket>) -> filmcraft_export::Result<Vec<EncodedPacket>> {
+        filmcraft_export::note_hw_encode_frame();
+        // the muxer needs the parameter sets after the first group of pictures
+        if index == 0 {
+            let params = self.vt.parameter_sets().ok_or_else(|| ExportError::Encode("VideoToolbox returned no parameter sets for the first frame".into()))?;
+            if self.vt.config().profile.codec() == VtCodec::Hevc {
+                let cfg = hevc_config(&params).map_err(ExportError::Encode)?;
+                if self.signal.is_hdr() && (cfg.general_profile_idc, cfg.chroma_format_idc, cfg.bit_depth_luma, cfg.bit_depth_chroma) != (2, 1, 10, 10) {
+                    return Err(ExportError::Encode("VideoToolbox did not produce HEVC Main 10 4:2:0".into()));
+                }
+            }
+        }
+        Ok(self.samples(packets))
+    }
+
     fn samples(&self, packets: Vec<VtPacket>) -> Vec<EncodedPacket> {
         let duration = self.vt.config().frame_duration;
         packets.into_iter().map(|p| EncodedPacket { data: p.data, key: p.key, duration, composition_offset: 0 }).collect()
@@ -271,6 +296,33 @@ impl HardwareEncoder {
 }
 
 impl VideoEncoder for HardwareEncoder {
+    fn begin_surfaces(&mut self) -> Option<filmcraft_export::SurfacePool> {
+        if self.vt.submitted() != 0 || self.vt.input() == VtInput::P010 {
+            return None;
+        }
+        let pool = if self.takes_rgba() {
+            let candidate = VtEncoder::new(self.vt.config().clone()).inspect_err(|why| log::info!("VideoToolbox NV12 unavailable: {why}")).ok()?;
+            let Some(pool) = candidate.surface_pool() else {
+                log::info!("VideoToolbox provided no NV12 pool, retaining RGBA input");
+                return None;
+            };
+            self.vt = candidate;
+            pool
+        } else {
+            self.vt.surface_pool()?
+        };
+        self.surface_frames = Some(0);
+        Some(pool)
+    }
+
+    fn encode_surface(&mut self, index: u64, surface: &filmcraft_export::Surface) -> filmcraft_export::Result<Vec<EncodedPacket>> {
+        let packets = self.vt.encode_surface(index, surface).map_err(ExportError::Encode)?;
+        if let Some(count) = &mut self.surface_frames {
+            *count += 1;
+        }
+        self.finish_picture(index, packets)
+    }
+
     fn id(&self) -> &'static str {
         "videotoolbox"
     }
@@ -300,7 +352,6 @@ impl VideoEncoder for HardwareEncoder {
 
     fn encode(&mut self, f: &EncoderFrame) -> filmcraft_export::Result<Vec<EncodedPacket>> {
         let c = self.vt.config();
-        let codec = c.profile.codec();
         if f.hdr.is_some() && self.vt.input() != VtInput::P010 {
             return Err(ExportError::Unsupported("hardware encoding does not take HDR pictures".into()));
         }
@@ -341,21 +392,13 @@ impl VideoEncoder for HardwareEncoder {
         } else {
             self.encode_planar(f)?
         };
-        filmcraft_export::note_hw_encode_frame();
-        // the muxer needs the parameter sets after the first group of pictures
-        if f.index == 0 {
-            let params = self.vt.parameter_sets().ok_or_else(|| ExportError::Encode("VideoToolbox returned no parameter sets for the first frame".into()))?;
-            if codec == VtCodec::Hevc {
-                let cfg = hevc_config(&params).map_err(ExportError::Encode)?;
-                if self.signal.is_hdr() && (cfg.general_profile_idc, cfg.chroma_format_idc, cfg.bit_depth_luma, cfg.bit_depth_chroma) != (2, 1, 10, 10) {
-                    return Err(ExportError::Encode("VideoToolbox did not produce HEVC Main 10 4:2:0".into()));
-                }
-            }
-        }
-        Ok(self.samples(packets))
+        self.finish_picture(f.index, packets)
     }
 
     fn flush(&mut self) -> filmcraft_export::Result<Vec<EncodedPacket>> {
+        if let Some(count) = self.surface_frames {
+            log::info!("VideoToolbox NV12: {count} Metal surfaces, {} host frames", self.vt.submitted().saturating_sub(count));
+        }
         let packets = self.vt.flush().map_err(ExportError::Encode)?;
         Ok(self.samples(packets))
     }
@@ -422,6 +465,15 @@ mod tests {
             }
             Err(why) => eprintln!("SKIPPED: no VideoToolbox hardware encoder ({why})"),
         }
+    }
+
+    #[test]
+    fn surface_session_still_accepts_host_pictures_and_cannot_restart_midstream() {
+        let Ok(mut enc) = HardwareEncoder::open(config()) else { return };
+        let Some(_pool) = enc.begin_surfaces() else { return };
+        assert!(!enc.takes_rgba());
+        encodes_three(&mut enc);
+        assert!(enc.begin_surfaces().is_none());
     }
 
     #[test]

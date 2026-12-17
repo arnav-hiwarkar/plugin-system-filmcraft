@@ -89,7 +89,11 @@ pub const INTERLEAVE: i64 = 16;
 pub const IN_FLIGHT_BUDGET: u64 = 1 << 29;
 
 /// One rendered picture: straight RGBA8, or the encoded R'G'B' floats ([`Pipeline::frame`]).
-type Frame = (Vec<u8>, Vec<f32>);
+enum Frame {
+    Host(Vec<u8>, Vec<f32>),
+    #[cfg(target_os = "macos")]
+    Surface(crate::Surface),
+}
 
 /// Bytes of one [`Frame`] of a `w` x `h` export: RGBA8 (4 per pixel), three f32 per pixel for float
 /// frames, or both (16) for a float frame that also keeps its RGBA8 ([`Pipeline::keeps_rgba_with_floats`]).
@@ -138,7 +142,13 @@ fn render_batch(
             if cancel.load(Ordering::Relaxed) {
                 return Err(ExportError::Cancelled);
             }
-            let frame = filmcraft_media::cancel::with_cancel(cancel, || pipe.try_frame(fi, sources));
+            let frame = filmcraft_media::cancel::with_cancel(cancel, || {
+                #[cfg(target_os = "macos")]
+                if let Some(surface) = pipe.try_surface(fi, sources)? {
+                    return Ok(Frame::Surface(surface));
+                }
+                pipe.try_frame(fi, sources).map(|(rgba, hdr)| Frame::Host(rgba, hdr))
+            });
             if filmcraft_media::pending::take() {
                 pending.store(true, Ordering::Relaxed);
             }
@@ -146,11 +156,11 @@ fn render_batch(
                 return Err(ExportError::Cancelled);
             }
             let frame = frame?;
-            if let Some(prepare) = prepare
+            if let (Some(prepare), Frame::Host(rgba, hdr)) = (prepare, &frame)
                 && !pending.load(Ordering::Relaxed)
             {
                 let index = u64::try_from(fi - f0).unwrap_or(u64::MAX);
-                prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba: &frame.0, hdr: pipe.float_frames.then_some(frame.1.as_slice()), index });
+                prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba, hdr: pipe.float_frames.then_some(hdr.as_slice()), index });
             }
             Ok(frame)
         })
@@ -385,7 +395,7 @@ impl Exporter {
         let two_pass = settings.video_format() == Format::H264 && settings.bitrate_mode == BitrateMode::Vbr2Pass;
         settings.h264_pass = if two_pass { H264Pass::First } else { H264Pass::Single };
         let range = export_range(&project, seq, &settings)?;
-        let pipe = Arc::new(Pipeline::new(project.clone(), seq, &settings, hdr_out)?);
+        let pipe = Pipeline::new(project.clone(), seq, &settings, hdr_out)?;
         let (f0, f1) = frame_span(pipe.rate, range);
         let nframes = (f1 - f0) as u64;
         if !settings.part_of_batch {
@@ -393,6 +403,9 @@ impl Exporter {
             progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
         }
         let (mut venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
+        #[cfg(target_os = "macos")]
+        let pipe = pipe.begin_surfaces(venc.as_mut());
+        let pipe = Arc::new(pipe);
         venc.set_cancel(progress.cancel.clone());
         log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
         let warnings: Vec<String> = software_fallback(&settings, venc.as_ref(), declined).into_iter().collect();
@@ -889,7 +902,12 @@ impl Exporter {
         Ok(Encoded::Done)
     }
 
-    fn encode(&mut self, (rgba, hdr): &Frame, f: i64) -> Result<Vec<EncodedPacket>> {
+    fn encode(&mut self, frame: &Frame, f: i64) -> Result<Vec<EncodedPacket>> {
+        let (rgba, hdr) = match frame {
+            Frame::Host(rgba, hdr) => (rgba, hdr),
+            #[cfg(target_os = "macos")]
+            Frame::Surface(surface) => return self.venc.encode_surface((f - self.f0) as u64, surface),
+        };
         self.venc.encode(&EncoderFrame {
             width: self.pipe.w,
             height: self.pipe.h,

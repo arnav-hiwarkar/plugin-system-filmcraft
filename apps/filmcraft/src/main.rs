@@ -769,6 +769,19 @@ impl filmcraft_export::FrameRenderer for GpuFrameRenderer {
         self.0.caps()
     }
 
+    #[cfg(target_os = "macos")]
+    fn render_surface(
+        &mut self,
+        project: &filmcraft_project::Project,
+        seq: filmcraft_project::ItemId,
+        t: filmcraft_time::Tick,
+        opts: filmcraft_render::RenderOptions,
+        sources: &dyn filmcraft_render::SourceProvider,
+        pool: &filmcraft_export::SurfacePool,
+    ) -> Option<filmcraft_export::Surface> {
+        self.0.render_surface(project, seq, t, opts, sources, pool)
+    }
+
     fn render_rgba8(
         &mut self,
         project: &filmcraft_project::Project,

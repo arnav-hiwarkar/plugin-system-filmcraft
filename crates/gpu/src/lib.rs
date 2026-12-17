@@ -43,6 +43,8 @@ pub mod export_renderer;
 pub mod fx;
 pub mod lut;
 pub mod mask;
+#[cfg(target_os = "macos")]
+mod nv12;
 mod transition;
 pub use export_renderer::ExportRenderer;
 pub use lut::GpuLut;

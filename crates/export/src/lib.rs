@@ -51,6 +51,8 @@ mod encoders;
 mod format;
 mod output;
 mod registry;
+#[cfg(target_os = "macos")]
+pub use craft_videotoolbox::metal::{Surface, SurfacePool};
 mod run;
 mod stats;
 mod svt;
