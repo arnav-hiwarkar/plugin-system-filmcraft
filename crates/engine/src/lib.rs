@@ -1379,6 +1379,9 @@ impl Session {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
         let (r, display_only) = f(&mut p, &mut st)?;
+        if p.next_id > Project::MAX_NEXT_ID {
+            return Err(EngineError::Other("This edit would exceed the project ID limit.".into()));
+        }
         self.refuse_self_nesting(&p)?;
         // A counter change cannot orphan a transition. Keep the snapshot otherwise identical.
         if !display_only {

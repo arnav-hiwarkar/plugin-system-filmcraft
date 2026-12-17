@@ -66,6 +66,19 @@ fn render_review(s: &Session, consent: Consent) -> Preview {
 }
 
 #[test]
+fn exhausted_project_ids_cannot_publish_an_unloadable_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    std::sync::Arc::make_mut(&mut s.project).next_id = filmcraft_project::Project::MAX_NEXT_ID;
+    let before = s.project.clone();
+    let history = s.history.undo.len();
+    let preview = review(&mut s, dir.path());
+    assert!(preview.apply(&mut s).unwrap_err().contains("project ID limit"));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+    assert_eq!(s.history.undo.len(), history);
+}
+
+#[test]
 fn mirrored_wipe_uses_both_clips_and_survives_without_package() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = scene(dir.path());
