@@ -3,7 +3,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::audio_chain::{Consent, Preview, PreviewTask, Target};
+use filmcraft_engine::audio_chain::{Consent, Package, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -18,10 +18,12 @@ enum Step {
     Review(Consent),
     Rendering(PreviewTask<Preview>, Consent),
     Ready(Box<Preview>, Consent),
+    Removed,
     Stale,
 }
 
 enum Action {
+    Remove,
     Listen(bool),
     Silence,
     Choose,
@@ -34,6 +36,7 @@ enum Action {
 struct AudioDialog {
     listening: Option<(Arc<AtomicBool>, f64)>,
     target: Target,
+    editing: bool,
     step: Step,
     wet: u8,
     browser: Option<super::plugin_library::Ticket>,
@@ -46,7 +49,16 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     let target = Target::capture(&app.session)?;
     super::dialogs::host(ctx).with(|host| {
         if host.get::<AudioDialog>().is_none() {
-            host.open(AudioDialog { listening: None, target, wet: 100, browser: None, step: Step::Choose, action: None, error: None });
+            host.open(AudioDialog {
+                listening: None,
+                editing: matches!(target.saved(), Ok(Some(_))),
+                target,
+                wet: 100,
+                browser: None,
+                step: Step::Choose,
+                action: None,
+                error: None,
+            });
         }
     });
     Ok(json!({"dialog":"plugin.audioChain"}))
@@ -77,7 +89,7 @@ impl AudioDialog {
             ui.label(error.as_str());
         }
         match &self.step {
-            Step::Stale => return,
+            Step::Stale | Step::Removed => return,
             Step::Picking(_) => {
                 ui.label(tl!("Choose one audio package or JSON file."));
                 return;
@@ -90,6 +102,9 @@ impl AudioDialog {
                 return;
             }
             Step::Review(consent) => {
+                if let Some(wet) = consent.saved_wet() {
+                    ui.label(tlf!("Editing saved Audio Chain · Wet {wet}%", wet));
+                }
                 if let Some(offer) = consent.package() {
                     let [a, b, c] = offer.status.version;
                     ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
@@ -148,10 +163,36 @@ impl AudioDialog {
                 }
             }
             Step::Choose => {
-                ui.label(tl!("Choose a local audio chain. Only built-in processing stages are accepted."));
+                match self.target.saved() {
+                    Ok(Some(saved)) => {
+                        ui.strong(tl!("Saved Audio Chain"));
+                        ui.label(saved.label());
+                        ui.label(tl!("The saved sound works without the package. Choose the original package to edit Wet."));
+                        ui.checkbox(&mut self.editing, tl!("Require the original package and restore saved Wet"));
+                        if !self.editing {
+                            ui.label(tl!("Reviewing a replacement. Wet starts at 100%."));
+                        }
+                    }
+                    Ok(None) if self.target.has_chain() => {
+                        ui.label(tl!("Native chain without package information. Choose a replacement to change it."));
+                    }
+                    Ok(None) => {
+                        ui.label(tl!("Choose a local audio chain. Only built-in processing stages are accepted."));
+                    }
+                    Err(reason) => {
+                        ui.label(reason);
+                        if !self.target.has_chain() {
+                            return;
+                        }
+                    }
+                }
+                if self.target.has_chain() && ui.button(tl!("Remove Audio Chain and close")).clicked() {
+                    self.action = Some(Action::Remove);
+                }
             }
         }
-        if ui.button(tl!("Choose audio package or JSON…")).clicked() {
+        let choose = if self.editing { tl!("Locate original audio package…") } else { tl!("Choose audio package or JSON…") };
+        if ui.button(choose).clicked() {
             self.action = Some(Action::Choose);
         }
         if ui.button(tl!("Browse local plug-ins…")).clicked() {
@@ -160,7 +201,7 @@ impl AudioDialog {
     }
 
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
-        if matches!(self.step, Step::Stale) {
+        if matches!(self.step, Step::Stale | Step::Removed) {
             return Ok(());
         }
         if let Err(e) = self.target.check(&app.session) {
@@ -181,7 +222,10 @@ impl AudioDialog {
             }
         }
         if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
-            self.step = Step::Review(self.target.from_entry(&mut app.session, &entry)?);
+            let consent =
+                if self.editing { self.target.edit(&mut app.session, Package::Library(&entry))? } else { self.target.from_entry(&mut app.session, &entry)? };
+            self.wet = consent.saved_wet().unwrap_or(100);
+            self.step = Step::Review(consent);
             ctx.request_repaint();
         }
         if let Some(action) = self.action.take() {
@@ -208,6 +252,11 @@ impl AudioDialog {
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
                 Action::Listen(_) | Action::Silence => {}
+                Action::Remove => {
+                    self.target.remove(&mut app.session)?;
+                    self.step = Step::Removed;
+                    app.ui.status = tl!("Removed Audio Chain. Undo restores the saved sound.").to_owned();
+                }
                 Action::Adjust => {
                     if let Step::Ready(_, consent) = previous {
                         self.step = Step::Review(consent);
@@ -216,7 +265,8 @@ impl AudioDialog {
                 Action::Browse => {
                     app.session.clear_plugin_review();
                     self.wet = 100;
-                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Audio));
+                    let saved = if self.editing { self.target.saved()? } else { None };
+                    self.browser = Some(super::plugin_library::Ticket::audio(app, saved));
                 }
                 Action::Choose => {
                     self.browser = None;
@@ -224,13 +274,11 @@ impl AudioDialog {
                     self.wet = 100;
                     let (tx, rx) = channel();
                     let wake = ctx.clone();
-                    app.pick(
-                        PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), &["craftplugin", "json"]),
-                        move |_, answer| {
-                            let _ = tx.send(answer);
-                            wake.request_repaint();
-                        },
-                    )?;
+                    let extensions: &[&str] = if self.editing { &["craftplugin"] } else { &["craftplugin", "json"] };
+                    app.pick(PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), extensions), move |_, answer| {
+                        let _ = tx.send(answer);
+                        wake.request_repaint();
+                    })?;
                     self.step = Step::Picking(rx);
                 }
                 Action::Allow => {
@@ -252,7 +300,15 @@ impl AudioDialog {
                 self.step = Step::Choose;
                 ctx.request_repaint();
                 match answer {
-                    Picked::Paths(paths) if paths.len() == 1 => self.step = Step::Review(self.target.choose(&mut app.session, &paths[0])?),
+                    Picked::Paths(paths) if paths.len() == 1 => {
+                        let consent = if self.editing {
+                            self.target.edit(&mut app.session, Package::File(&paths[0]))?
+                        } else {
+                            self.target.choose(&mut app.session, &paths[0])?
+                        };
+                        self.wet = consent.saved_wet().unwrap_or(100);
+                        self.step = Step::Review(consent);
+                    }
                     Picked::Cancelled => {}
                     Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
                     _ => return Err(tl!("Choose one local audio chain.").into()),
@@ -286,6 +342,9 @@ impl StackDialog for AudioDialog {
         let synthetic = craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass();
         if synthetic {
             ui.disable();
+        }
+        if matches!(self.step, Step::Removed) && !synthetic {
+            return Some(DialogResult::Cancel);
         }
         let mut ready = self.ready();
         let can_apply = ready;

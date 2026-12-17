@@ -68,6 +68,7 @@ fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
 pub(crate) struct Browser {
     route: Route,
     library: Library,
+    saved_audio: Option<filmcraft_engine::audio_chain::Saved>,
     owner: Weak<Mutex<Option<Entry>>>,
     choose: bool,
     picker: Option<Receiver<Picked>>,
@@ -81,8 +82,17 @@ impl Ticket {
     pub(super) fn open(app: &mut FilmcraftApp, route: Route) -> Self {
         let slot = Arc::new(Mutex::new(None));
         // The caller holds the dialog host lock. Open after all owners have pumped.
-        app.plugin_browser = Some(Browser { route, library: Library::default(), owner: Arc::downgrade(&slot), choose: false, picker: None, error: None });
+        app.plugin_browser =
+            Some(Browser { saved_audio: None, route, library: Library::default(), owner: Arc::downgrade(&slot), choose: false, picker: None, error: None });
         Self(slot)
+    }
+
+    pub(super) fn audio(app: &mut FilmcraftApp, saved: Option<filmcraft_engine::audio_chain::Saved>) -> Self {
+        let ticket = Self::open(app, Route::Audio);
+        if let Some(browser) = &mut app.plugin_browser {
+            browser.saved_audio = saved;
+        }
+        ticket
     }
 
     pub(super) fn take(ticket: &mut Option<Self>) -> Option<Entry> {
@@ -116,6 +126,22 @@ impl StackDialog for Browser {
                 ui.label(tl!("Choose a local folder…"));
             } else {
                 action = library_panel!(ui, &mut self.library, Host::FilmCraft, &[self.route]);
+                if let Some(saved) = &self.saved_audio
+                    && !self.library.busy()
+                    && let Some(report) = self.library.report()
+                {
+                    if let Some(entry) = report.entries.iter().find(|e| saved.matches(&e.descriptor.status)) {
+                        if entry.panel_eligibility(Host::FilmCraft, &[Route::Audio]).is_err() {
+                            ui.label(tl!("Original package unavailable here. Locate the file directly."));
+                        } else if ui.button(tl!("Review exact match for saved Audio Chain")).clicked() {
+                            action = Some(Action::Review(entry.clone()));
+                        }
+                    } else if report.entries.iter().any(|e| saved.same_id(&e.descriptor.status)) {
+                        ui.label(tl!("Package version or digest changed. Locate the original or review a replacement."));
+                    } else {
+                        ui.label(tl!("Original package missing from this scan. Choose another folder or locate the file directly."));
+                    }
+                }
             }
             true
         });

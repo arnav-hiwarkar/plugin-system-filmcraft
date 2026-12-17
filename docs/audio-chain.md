@@ -7,6 +7,17 @@ In the desktop editor, select one audio clip on an enabled, unlocked mono or ste
 3. **Adjust mix…** discards the proposal and requires a fresh approval and preview. **Reset Wet to 100%** restores full processing. **Stop preview** discards the work. Cancel closes without changing the project. If the selection, project or source changes, reopen the dialog. The editor checks the private decoder against the imported file identity before processing. Apply reopens the path and checks size, modification time and content fingerprint again. Refresh or relink if the identity is missing or has changed. FilmCraft samples up to the first and last MiB for this check. Changes confined to the middle of a larger file can go undetected if the size and timestamp also stay the same.
 4. **Apply** stores a copy of the validated chain and wet percentage on the entire clip, replacing any previous Audio Chain in one undo step. Save the project and reopen it without the package or JSON file. Use Effect Controls to bypass or remove the effect.
 
+### Edit a saved package
+
+Select the clip and reopen **Clip → Audio Chain…**. For a package such as VoiceLift, FilmCraft shows the saved ID, version, digest and Wet level. The optional record is limited to 512 bytes. The native chain contains the stages. The record contains no package path, package bytes or approval. Opening the project or dialog does not search for files or grant access.
+
+- Use **Locate original audio package…** or **Browse local plug-ins…**. After you choose a folder, the browser offers **Review exact match for saved Audio Chain** when available. A missing match applies only to the scanned folder. If the version or digest differs, try another copy. Conflicting entries must be resolved or opened directly.
+- Review the stages and adjust Wet. Choose **Allow once and preview**, compare source and mix, stop listening and apply. Editing preserves the effect position and bypass state. The package must still match at preview and Apply. Spectrum also requires the original reviewed range and file identity.
+- To replace the chain instead, clear **Require the original package and restore saved Wet** before choosing a file. Replacement starts at 100% Wet. Plain JSON, older chains without a record and unrecognized records can be kept, replaced or removed. If the native settings no longer match the package, use replacement to start a new review.
+- **Remove Audio Chain and close** removes a single chain immediately, without the package. Undo restores it. For multiple chains, use Effect Controls to choose which to remove.
+
+### Compare the result
+
 For a voice comparison, choose a clip that starts with speech. Try 50% Wet, then listen for changes to the consonants and quieter syllables. The device uses the configured output channels and limits samples to full scale. A different device rate also requires resampling. Use the shared waveform scale to check peaks before device clipping. Save and reopen the project, then compare playback with a floating-point WAV export at the sequence rate. Clip gain and the rest of the rack affect both of those outputs.
 
 Existing projects with plain chains play at 100% wet. For standalone JSON, only version 1 data up to 16 KiB with 1–12 built-in gain, filter, compressor, echo or clipping stages is accepted. The editor never launches a program from the file. Here is a complete example.
