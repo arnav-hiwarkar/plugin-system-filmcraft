@@ -38,6 +38,8 @@ mod folder_recovery;
 pub mod grade_plugin;
 pub mod graphic_templates;
 pub mod graphics;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod inspection_plugin;
 pub mod interchange;
 pub mod keyboard;
 mod keyframe_move;

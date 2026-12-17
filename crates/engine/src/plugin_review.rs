@@ -11,7 +11,7 @@ impl Session {
         use crate::library::{Host, Route};
         self.clear_plugin_review();
         let target = entry.target(Host::FilmCraft)?;
-        if !matches!(route, Route::Clip | Route::Dialogue | Route::Card | Route::Tool) || !route.accepts(target.route) {
+        if !matches!(route, Route::Clip | Route::Dialogue | Route::Card | Route::Inspection | Route::Tool) || !route.accepts(target.route) {
             return Err("Choose a package for this review.".into());
         }
         if let Some(reason) = &target.refusal {

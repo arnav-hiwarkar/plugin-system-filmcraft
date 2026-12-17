@@ -8,6 +8,8 @@ mod card_plugin;
 mod cue_plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod curves_plugin;
+#[cfg(not(target_arch = "wasm32"))]
+mod inspection_plugin;
 mod marker_search;
 mod plugin_review;
 #[cfg(not(target_arch = "wasm32"))]
