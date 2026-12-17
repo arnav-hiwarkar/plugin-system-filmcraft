@@ -502,6 +502,24 @@ fn only_cut_notes_can_offer_markers_and_every_choice_starts_off() {
 }
 
 #[test]
+fn marker_moves_without_comments_cannot_commit_unloadable_clip_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = cut_notes(dir.path());
+    existing_marker(&mut s, 5000, 300);
+    Arc::make_mut(&mut s.project).next_id = filmcraft_project::Project::MAX_NEXT_ID;
+    let before = s.active_sequence().unwrap().clone();
+    let history = s.history.undo.len();
+    let mut p = review(&mut s, dir.path());
+    for (row, yes) in p.marker_rows().unwrap() {
+        *yes = row.start == ms(5000);
+    }
+    assert!(p.apply(&mut s).unwrap_err().contains("project ID limit"));
+    assert_eq!(s.project.next_id, filmcraft_project::Project::MAX_NEXT_ID);
+    assert_eq!(s.active_sequence().unwrap(), &before);
+    assert_eq!(s.history.undo.len(), history);
+}
+
+#[test]
 fn one_note_one_move_captions_and_downstream_edits_round_trip_and_undo_together() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = cut_notes(dir.path());

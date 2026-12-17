@@ -435,6 +435,9 @@ impl Preview {
             notes.stage(&self.included, &mut staged.markers, &mut next, &s.project)?;
             staged.check()?;
         }
+        if next > filmcraft_project::Project::MAX_NEXT_ID {
+            return Err("Shortening these pauses would exceed the project ID limit.".into());
+        }
         let current = self.target.current(s)?;
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         s.edit_sequence("Shorten Pauses", move |q, ctx, state| {
