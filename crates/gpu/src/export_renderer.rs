@@ -263,14 +263,12 @@ mod tests {
     /// A solid colour generator at 320×180 on V1 (V2 empty) plus a tone generator (mirrors the
     /// export tests' fixture-free project helper).
     fn project(transform: bool) -> (Arc<Project>, ItemId, SourceMap) {
+        matte_project(transform, [0.2, 0.5, 0.9, 1.0])
+    }
+
+    fn matte_project(transform: bool, color: [f32; 4]) -> (Arc<Project>, ItemId, SourceMap) {
         let mut p = Project::new("x");
-        let g = GeneratorSource::new(
-            Generator::ColorMatte { color: [0.2, 0.5, 0.9, 1.0] },
-            320,
-            180,
-            filmcraft_time::FrameRate::FPS_24,
-            Tick(2 * TICKS_PER_SECOND),
-        );
+        let g = GeneratorSource::new(Generator::ColorMatte { color }, 320, 180, filmcraft_time::FrameRate::FPS_24, Tick(2 * TICKS_PER_SECOND));
         let tone = GeneratorSource::new(Generator::Tone { hz: 440.0, db: -6.0 }, 320, 180, filmcraft_time::FrameRate::FPS_24, Tick(2 * TICKS_PER_SECOND));
         let add = |p: &mut Project, g: &GeneratorSource| {
             let info = g.info().clone();
@@ -915,7 +913,7 @@ mod tests {
     fn metal_surfaces_mix_with_host_frames_without_compositor_readback() {
         use craft_videotoolbox::{VtConfig, VtEncoder, VtProfile, VtRate};
         let Some(mut renderer) = ExportRenderer::new() else { return };
-        let (p, seq, sources) = project(true);
+
         let config = VtConfig {
             width: 320,
             height: 180,
@@ -930,6 +928,8 @@ mod tests {
         let before = renderer.compositor.readback_stats();
         let mut packets = Vec::new();
         for index in [0, 2] {
+            let color = if index == 0 { [1., 0., 0., 1.] } else { [0., 0., 1., 1.] };
+            let (p, seq, sources) = matte_project(false, color);
             let t = filmcraft_time::FrameRate::FPS_24.tick_of(index);
             let surface = renderer.render_surface(&p, seq, t, RenderOptions::default(), &sources, &pool).unwrap();
             packets.extend(vt.encode_surface(index as u64, &surface).unwrap());
@@ -940,6 +940,43 @@ mod tests {
         }
         packets.extend(vt.flush().unwrap());
         assert_eq!(packets.len(), 3);
+        assert_eq!(packets.iter().map(|p| p.pts).collect::<Vec<_>>(), [0, 1, 2]);
+        // Independent, optional decode of the mixed stream. No external decoder is needed for normal tests.
+        if let Some(ffmpeg) = std::env::var_os("FILMCRAFT_TEST_FFMPEG") {
+            let mut bytestream = Vec::new();
+            let params = vt.parameter_sets().unwrap();
+            for nal in params.sps.iter().chain(&params.pps) {
+                bytestream.extend_from_slice(&[0, 0, 0, 1]);
+                bytestream.extend_from_slice(nal);
+            }
+            for packet in &packets {
+                let mut data = packet.data.as_slice();
+                while !data.is_empty() {
+                    let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+                    bytestream.extend_from_slice(&[0, 0, 0, 1]);
+                    bytestream.extend_from_slice(&data[4..4 + len]);
+                    data = &data[4 + len..];
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("mixed.h264");
+            std::fs::write(&input, bytestream).unwrap();
+            let output = std::process::Command::new(ffmpeg)
+                .args(["-v", "error", "-xerror", "-nostdin", "-i"])
+                .arg(input)
+                .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let n = 320 * 180;
+            assert_eq!(output.stdout.len(), 3 * n * 3 / 2);
+            for (frame, expected) in output.stdout.chunks_exact(n * 3 / 2).zip([[63u8, 102, 240], [16, 128, 128], [32, 240, 118]]) {
+                let center = [frame[n / 2 + 160], frame[n + n / 8 + 80], frame[n + n / 4 + n / 8 + 80]];
+                for (value, reference) in center.into_iter().zip(expected) {
+                    assert!(value.abs_diff(reference) <= 3, "{center:?} vs {expected:?}");
+                }
+            }
+        }
         assert_eq!(renderer.compositor.readback_stats(), before);
     }
 

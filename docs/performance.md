@@ -1,5 +1,14 @@
 # Performance
 
+## Metal handoff for SDR movies
+
+On macOS use GPU Rendering and Hardware Encoding with an eligible SDR H.264 or HEVC export. The compositor converts its final image to video-range NV12 and copies the two planes into a VideoToolbox surface on the GPU. The encoder can accept host pictures in the same session when a frame needs a different route. A transfer failure before submission can fall back to host input. After submission begins, encoder errors stop the job.
+
+Read `shared_surface_frames` in the export report. A missing count means no shared session, zero means a session handled only host pictures, and a positive count is the number actually submitted as shared pictures. Run with `FILMCRAFT_DISABLE_SHARED_NV12=1` for a host-path comparison. HDR, output resizing, unsupported overlays and other host-only operations can prevent sharing. Compressed movies may differ because the two paths convert colors and subsample chroma at different points. This is independent of the software AV1 encoder.
+
+For a decoded regression set `FILMCRAFT_TEST_FFMPEG` to a trusted local FFmpeg executable and run the `metal_surfaces_mix_with_host_frames_without_compositor_readback` test on a Mac with Metal and VideoToolbox. It checks red and blue GPU pictures separated by a black host picture, including plane ordering.
+
+
 `cargo xtask bench` measures the whole app headlessly and writes `target/bench/bench-<label>.json`
 and `.md` (options and sections: [testing.md](testing.md) §5). Agents read live counters with
 `perf.stats` ([control-protocol.md](control-protocol.md)).

@@ -404,7 +404,7 @@ impl Exporter {
         }
         let (mut venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
         #[cfg(target_os = "macos")]
-        let pipe = pipe.begin_surfaces(venc.as_mut());
+        let pipe = if std::env::var_os("FILMCRAFT_DISABLE_SHARED_NV12").is_none() { pipe.begin_surfaces(venc.as_mut()) } else { pipe };
         let pipe = Arc::new(pipe);
         venc.set_cancel(progress.cancel.clone());
         log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
@@ -769,6 +769,7 @@ impl Exporter {
             extra_files,
             encoder: Some(self.venc.hardware().unwrap_or("software").to_string()),
             encoder_id: self.venc.id().to_string(),
+            shared_surface_frames: self.venc.shared_surface_frames(),
             warnings: std::mem::take(&mut self.warnings),
         }))
     }

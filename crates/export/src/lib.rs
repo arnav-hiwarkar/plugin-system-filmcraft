@@ -186,6 +186,9 @@ pub struct Report {
     /// empty.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub encoder_id: String,
+    /// Frames delivered to a hardware encoder as shared GPU surfaces, when negotiated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_surface_frames: Option<u64>,
     /// Encoder and compositor fallbacks during this export.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,

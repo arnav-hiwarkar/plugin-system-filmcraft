@@ -403,6 +403,10 @@ impl VideoEncoder for HardwareEncoder {
         Ok(self.samples(packets))
     }
 
+    fn shared_surface_frames(&self) -> Option<u64> {
+        self.surface_frames
+    }
+
     fn hardware(&self) -> Option<&'static str> {
         Some("VideoToolbox")
     }
@@ -473,6 +477,7 @@ mod tests {
         let Some(_pool) = enc.begin_surfaces() else { return };
         assert!(!enc.takes_rgba());
         encodes_three(&mut enc);
+        assert_eq!(enc.shared_surface_frames(), Some(0));
         assert!(enc.begin_surfaces().is_none());
     }
 

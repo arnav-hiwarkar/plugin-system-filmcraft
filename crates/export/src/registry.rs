@@ -69,6 +69,10 @@ pub trait VideoEncoder: Send {
     fn prepare_ahead(&self) -> Option<PrepareAhead> {
         None
     }
+    /// Number of submitted GPU surfaces when supported by the session.
+    fn shared_surface_frames(&self) -> Option<u64> {
+        None
+    }
     /// The hardware encoder doing the work ("NVENC", "VideoToolbox"), `None` for FilmCraft's own
     /// software encoders: what the export's [`crate::Report::encoder`] names.
     fn hardware(&self) -> Option<&'static str> {
