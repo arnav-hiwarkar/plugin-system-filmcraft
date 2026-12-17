@@ -57,7 +57,8 @@ and replaces that instance in one undo step. Redo restores the revision.
 
 If the package is missing or changed, playback and export still use the
 saved native transition. No package loads on project open. Restore the
-original package for review. Earlier wipes without a record, unsupported
+original package for exact review or explicitly review an update below.
+Earlier wipes without a record, unsupported
 records, copies with new IDs and manually changed transitions or inputs
 stay native and cannot be adopted by package review. Undo the independent
 change or remove the transition and review a new placement if desired.
@@ -72,6 +73,26 @@ authenticate project files. The record contains no paths, package bytes,
 preview pixels or approval. File and library identities are checked before
 preview and again on Apply. Changing selection and returning to it also
 invalidates an open review.
+
+## Update one saved WindowSweep
+
+1. Select the transition and open **Clip → Package Wipe…**. Choose
+   **Review a newer version…**. Switching modes discards the previous
+   proposal and returns to the saved duration and alignment.
+2. Choose a local file or library entry. The original file can be missing.
+   Only a `craft.tool.1` Wipe with the same package ID, a different digest
+   and a higher numeric major, minor or patch version qualifies. A repack
+   at the same version cannot replace the saved wipe. A matching ID alone
+   does not prove authorship.
+3. Compare both versions and full digests. The proposal starts with the
+   new defaults. Check the saved and proposed softness, slant and mirror
+   values after any adjustments. Choose **Allow once and preview update**
+   to read the two sources privately and compare three frames, even when
+   the settings match. Cancel to leave the sequence unchanged.
+4. Choose **Apply update** to replace only this transition. Undo restores
+   the prior native result and package record together. Redo restores the
+   update. Neither operation needs either package. For a subsequent exact
+   edit, choose the package recorded on the current transition.
 
 ## Limits
 

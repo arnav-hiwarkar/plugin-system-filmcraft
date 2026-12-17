@@ -17,6 +17,7 @@ enum Step {
 }
 
 enum Action {
+    UpdateMode(bool),
     Choose,
     Browse,
     Timing(Timing),
@@ -26,6 +27,7 @@ enum Action {
 }
 
 struct WipeDialog {
+    updating: bool,
     sequence: filmcraft_engine::cue_plugin::Target,
     target: Result<Target, String>,
     timing: Timing,
@@ -43,7 +45,7 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     let timing = target.as_ref().map(Target::timing).unwrap_or_default();
     super::dialogs::host(ctx).with(|host| {
         if host.get::<WipeDialog>().is_none() {
-            host.open(WipeDialog { sequence, target, timing, focus: 1, browser: None, step: Step::Choose, action: None, error: None });
+            host.open(WipeDialog { sequence, target, timing, focus: 1, browser: None, step: Step::Choose, action: None, error: None, updating: false });
         }
     });
     Ok(json!({"dialog":"plugin.wipe"}))
@@ -56,7 +58,7 @@ impl WipeDialog {
 
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(480.);
-        if matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) {
+        if !self.updating && matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) {
             let mut timing = self.timing;
             ui.horizontal(|ui| {
                 let label = ui.label(tl!("Duration in frames"));
@@ -78,8 +80,19 @@ impl WipeDialog {
         match &self.target {
             Ok(target) => {
                 if let Some(identity) = target.original() {
-                    ui.strong(tl!("Edit selected wipe · choose the original package"));
+                    ui.strong(if self.updating {
+                        tl!("Update selected wipe · saved package")
+                    } else {
+                        tl!("Edit selected wipe · choose the original package")
+                    });
                     ui.label(identity);
+                    if matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) && self.browser.is_none() {
+                        let switch = if self.updating { tl!("Return to original package review") } else { tl!("Review a newer version…") };
+                        if ui.button(switch).clicked() {
+                            self.action = Some(Action::UpdateMode(!self.updating));
+                            return;
+                        }
+                    }
                 }
                 ui.strong(target.label());
             }
@@ -108,6 +121,9 @@ impl WipeDialog {
                 return;
             }
             Step::Review(consent) => {
+                if self.updating {
+                    ui.strong(tl!("Proposed package · starts with the new defaults"));
+                }
                 let offer = consent.package();
                 let [a, b, c] = offer.status.version;
                 ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
@@ -123,11 +139,18 @@ impl WipeDialog {
                 }
                 ui.label(consent.settings());
                 ui.label(tl!("Read both clips over the listed ranges. Preview three frames of this track over black."));
-                if ui.button(tl!("Allow once and preview")).clicked() {
+                let allow = if self.updating { tl!("Allow once and preview update") } else { tl!("Allow once and preview") };
+                if ui.button(allow).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
             Step::Ready(preview, textures) => {
+                if self.updating {
+                    let status = &preview.consent().package().status;
+                    let [a, b, c] = status.version;
+                    ui.strong(tl!("Proposed package"));
+                    ui.label(format!("{} {a}.{b}.{c} · {}", status.id, status.digest));
+                }
                 ui.label(preview.consent().settings());
                 let offsets = preview.consent().offsets();
                 ui.horizontal(|ui| {
@@ -165,7 +188,11 @@ impl WipeDialog {
                 });
             }
             Step::Choose => {
-                ui.label(tl!("Choose a Wipe package for this edit."));
+                ui.label(if self.updating {
+                    tl!("Choose a newer Wipe with the same ID. The saved timing stays fixed.")
+                } else {
+                    tl!("Choose a Wipe package for this edit.")
+                });
             }
         }
         if ui.button(tl!("Choose wipe package…")).clicked() {
@@ -174,6 +201,12 @@ impl WipeDialog {
         if ui.button(tl!("Browse local plug-ins…")).clicked() {
             self.action = Some(Action::Browse);
         }
+    }
+
+    fn review(&self, app: &mut FilmcraftApp, package: Package<'_>) -> Result<Step, String> {
+        let target = self.target.as_ref().map_err(Clone::clone)?;
+        let consent = if self.updating { target.open_update(&mut app.session, package)? } else { target.open(&mut app.session, package)? };
+        Ok(Step::Review(Box::new(consent)))
     }
 
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
@@ -189,7 +222,7 @@ impl WipeDialog {
             return Err(e);
         }
         if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
-            self.step = Step::Review(Box::new(self.target.as_ref().map_err(Clone::clone)?.open(&mut app.session, Package::Library(&entry))?));
+            self.step = self.review(app, Package::Library(&entry))?;
             ctx.request_repaint();
         }
         if let Some(action) = self.action.take() {
@@ -201,6 +234,13 @@ impl WipeDialog {
             ctx.request_repaint();
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
+                Action::UpdateMode(updating) => {
+                    app.session.clear_plugin_review();
+                    let target = Target::capture(&app.session)?;
+                    self.timing = target.timing();
+                    self.target = Ok(target);
+                    self.updating = updating;
+                }
                 Action::Timing(timing) => {
                     app.session.clear_plugin_review();
                     self.timing = timing;
@@ -244,9 +284,7 @@ impl WipeDialog {
                 };
                 ctx.request_repaint();
                 self.step = match answer {
-                    Picked::Paths(paths) if paths.len() == 1 => {
-                        Step::Review(Box::new(self.target.as_ref().map_err(Clone::clone)?.open(&mut app.session, Package::File(&paths[0]))?))
-                    }
+                    Picked::Paths(paths) if paths.len() == 1 => self.review(app, Package::File(&paths[0]))?,
                     Picked::Cancelled => Step::Choose,
                     Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
                     _ => return Err(tl!("Choose one local file.").into()),
@@ -292,7 +330,7 @@ impl StackDialog for WipeDialog {
         let can_apply = ready;
         let result = FormDialog::new(tl!("Package Wipe"), Bind::bound(&mut ready))
             .alt_resets(false)
-            .ok_label(tl!("Apply"))
+            .ok_label(if self.updating { tl!("Apply update") } else { tl!("Apply") })
             .ok_enabled(can_apply)
             .ok_reason(tl!("Review the proposed wipe first."))
             .show(ui, |ui, _, value| {

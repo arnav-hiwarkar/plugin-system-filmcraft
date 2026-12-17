@@ -237,6 +237,14 @@ impl Target {
     }
 
     pub fn open(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
+        self.review(s, package, false)
+    }
+
+    pub fn open_update(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
+        self.review(s, package, true)
+    }
+
+    fn review(&self, s: &mut Session, package: Package<'_>, update: bool) -> Result<Consent, String> {
         s.clear_plugin_review();
         self.check(s)?;
         let source = match &package {
@@ -244,7 +252,23 @@ impl Target {
             Package::Library(entry) => Source::Library(Box::new((**entry).clone())),
         };
         let offer = s.open_tool(package)?;
-        if self.existing.as_ref().is_some_and(|r| r.package != Identity::read(&offer.status)) {
+        let candidate = Identity::read(&offer.status);
+        if update {
+            if !self.existing.as_ref().is_some_and(|record| {
+                let saved = &record.package;
+                record.timing == self.timing
+                    && offer.tool.schema == "craft.tool.1"
+                    && candidate.id == saved.id
+                    && candidate.version > saved.version
+                    && saved.version.iter().all(|&part| u32::try_from(part).is_ok())
+                    && saved.digest.len() == 64
+                    && saved.digest.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    && candidate.digest != saved.digest
+            }) {
+                s.clear_plugin_review();
+                return Err("Select an unchanged wipe at its saved timing and choose a newer Wipe package with the same ID.".into());
+            }
+        } else if self.existing.as_ref().is_some_and(|r| r.package != candidate) {
             s.clear_plugin_review();
             return Err("Choose the original package with the same ID, version and digest. The native wipe stays unchanged.".into());
         }
@@ -254,11 +278,13 @@ impl Target {
         };
         wipe.validate().map_err(|_| "Invalid wipe parameters.")?;
         let baseline = self.existing.as_ref().map_or(*wipe, Record::wipe);
-        Ok(Consent { target: self.clone(), source, baseline, wipe: baseline, offset: self.timing.frames / 2, offer })
+        let wipe = if update { *wipe } else { baseline };
+        Ok(Consent { target: self.clone(), source, baseline, wipe, offset: self.timing.frames / 2, offer, update })
     }
 }
 
 pub struct Consent {
+    update: bool,
     target: Target,
     source: Source,
     baseline: Wipe,
@@ -272,6 +298,13 @@ impl Consent {
         &self.offer
     }
     pub fn settings(&self) -> String {
+        if self.update {
+            let saved = self.baseline;
+            return format!(
+                "Saved → proposed · Softness {} → {} · Slant {} → {} · Mirror {} → {}",
+                saved.softness, self.wipe.softness, saved.slant, self.wipe.slant, saved.reverse, self.wipe.reverse
+            );
+        }
         format!("Softness {} · Slant {} · Mirror {}", self.wipe.softness, self.wipe.slant, self.wipe.reverse)
     }
 
@@ -302,7 +335,10 @@ impl Consent {
         identity.check(&self.source)?;
         let id = target.existing.as_ref().map_or(TransitionId(0), Record::id);
         let transition = Record::new(target, id, identity.clone(), self.wipe).transition()?;
-        let baseline = Record::new(target, id, identity, self.baseline).transition()?;
+        let baseline = match &target.existing {
+            Some(saved) if self.update => saved.transition()?,
+            _ => Record::new(target, id, identity, self.baseline).transition()?,
+        };
         let rate = s.sequence_rate();
         let first = rate.frame_at(target.start);
         let times = self.offsets().map(|offset| rate.tick_of(first + offset));
@@ -389,7 +425,13 @@ impl Preview {
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let media = s.media.clone();
         let services = s.services.clone();
-        let label = if current.editing() { "Edit Package Wipe" } else { "Add Package Wipe" };
+        let label = if self.consent.update {
+            "Update Package Wipe"
+        } else if current.editing() {
+            "Edit Package Wipe"
+        } else {
+            "Add Package Wipe"
+        };
         s.edit_sequence(label, |q, ctx, _| {
             let stale = || crate::EngineError::Other(STALE.into());
             if media.last_change() != current.media || current.sides.iter().any(|side| services.file_stamp(&side.path).ok().flatten() != Some(side.stamp)) {

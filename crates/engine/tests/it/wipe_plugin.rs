@@ -319,3 +319,90 @@ fn legacy_or_modified_native_data_is_never_adopted() {
         s.execute("edit.undo", json!({})).unwrap();
     }
 }
+
+fn replacement(path: &Path, id: &str, version: [u32; 3]) {
+    let tool = Tool {
+        schema: "craft.tool.1".into(),
+        id: id.into(),
+        version,
+        title: "Updated wipe".into(),
+        command: Command::Wipe(Wipe { softness: 0.42, slant: -0.3, reverse: false }),
+    };
+    std::fs::write(path, tool.pack().unwrap()).unwrap();
+}
+
+#[test]
+fn update_needs_a_new_review_and_undo_restores_native_pixels_and_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    let file = dir.path().join("wipe.craftplugin");
+    let next = dir.path().join("next.craftplugin");
+    replacement(&next, "studio.example.wipe-test", [1, 0, 1]);
+    assert!(Target::capture(&s).unwrap().open_update(&mut s, Package::File(&next)).is_err());
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    select_wipe(&mut s);
+    let target = Target::capture(&s).unwrap();
+    let before = s.active_sequence().unwrap().video_tracks[0].transitions.clone();
+    let cut = Tick::from_units(1, 1);
+    let old_pixels = s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8();
+    let history = s.history.undo.len();
+    assert!(target.open(&mut s, Package::File(&next)).is_err());
+    let prior = review(&mut s, dir.path());
+    let consent = target.open_update(&mut s, Package::File(&next)).unwrap();
+    assert!(!consent.package().status.enabled);
+    assert!(prior.apply(&mut s).is_err());
+    let preview = render_review(&s, consent);
+    assert_eq!(preview.comparison()[1].1, old_pixels);
+    let pixels = preview.samples()[1].1.clone();
+    assert_ne!(pixels, old_pixels);
+    assert_eq!(s.history.undo.len(), history);
+    preview.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let updated = Target::capture(&s).unwrap();
+    assert_ne!(updated.original(), target.original());
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].transitions[0].id, before[0].id);
+    assert!(updated.open(&mut s, Package::File(&next)).is_ok());
+    assert!(updated.open_update(&mut s, Package::File(&file)).is_err());
+    std::fs::remove_file(&next).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8(), pixels);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].transitions, before);
+    assert_eq!(s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8(), old_pixels);
+    s.execute("edit.redo", json!({})).unwrap();
+    select_wipe(&mut s);
+    assert_eq!(Target::capture(&s).unwrap().original(), updated.original());
+    assert_eq!(s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8(), pixels);
+}
+
+#[test]
+fn update_rejects_repacked_peers_other_ids_and_stale_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    select_wipe(&mut s);
+    let history = s.history.undo.len();
+    let target = Target::capture(&s).unwrap();
+    let file = dir.path().join("wipe.craftplugin");
+    let id = "studio.example.wipe-test";
+    for (name, version) in [(id, [1, 0, 0]), ("studio.example.other", [2, 0, 0])] {
+        replacement(&file, name, version);
+        assert!(target.open_update(&mut s, Package::File(&file)).is_err());
+        assert!(s.plugin_review_status().is_none());
+    }
+    replacement(&file, id, [2, 0, 0]);
+    let entry = craft_plugin_review::library::Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let consent = target.open_update(&mut s, Package::Library(&entry)).unwrap();
+    replacement(&file, id, [2, 1, 0]);
+    assert!(consent.preview(&s, || {}).is_err());
+    let consent = target.open_update(&mut s, Package::File(&file)).unwrap();
+    let preview = render_review(&s, consent);
+    replacement(&file, id, [2, 2, 0]);
+    assert!(preview.apply(&mut s).is_err());
+    let consent = target.open_update(&mut s, Package::File(&file)).unwrap();
+    let preview = render_review(&s, consent);
+    std::fs::write(dir.path().join("blue.png"), b"replaced").unwrap();
+    assert!(preview.apply(&mut s).is_err());
+    assert!(target.open_update(&mut s, Package::File(&file)).is_err());
+    assert_eq!(s.history.undo.len(), history);
+}
