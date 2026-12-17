@@ -50,6 +50,11 @@ impl<K: Eq + Hash + Clone> FrameCache<K> {
 
     pub fn insert(&self, k: K, frame: Arc<VideoFrame>) {
         let bytes = frame.byte_size();
+        if bytes > self.budget {
+            // Don't flush unrelated pictures for an uncacheable replacement.
+            self.remove(&k);
+            return;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.clock += 1;
         let stamp = g.clock;
@@ -58,10 +63,11 @@ impl<K: Eq + Hash + Clone> FrameCache<K> {
         }
         g.bytes += bytes;
         if g.bytes > self.budget {
-            // Evict oldest entries until under 90% of budget.
+            // Leave some headroom, but always keep the newest frame if it fits.
+            // A 4096 x 2160 loop frame takes 33.75 MiB of its 36 MiB cache.
             let mut v: Vec<(u64, K, usize)> = g.map.iter().map(|(k, e)| (e.stamp, k.clone(), e.bytes)).collect();
             v.sort_unstable_by_key(|x| x.0);
-            let target = self.budget * 9 / 10;
+            let target = (self.budget * 9 / 10).max(bytes);
             for (_, k, b) in v {
                 if g.bytes <= target {
                     break;
@@ -127,6 +133,24 @@ impl<K: Eq + Hash + Clone> FrameCache<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_large_frame_can_use_the_full_budget() {
+        let c: FrameCache<u32> = FrameCache::new(64);
+        for i in 0..2 {
+            c.insert(i, Arc::new(VideoFrame::rgba8(5, 3, vec![0; 60])));
+        }
+        assert!(c.get(&0).is_none());
+        assert!(c.get(&1).is_some());
+        assert_eq!(c.bytes(), 60);
+        let oversized = Arc::new(VideoFrame::rgba8(5, 4, vec![0; 80]));
+        c.insert(2, oversized.clone());
+        assert!(c.get(&1).is_some());
+        assert!(c.get(&2).is_none());
+        c.insert(1, oversized);
+        assert!(c.get(&1).is_none());
+        assert_eq!(c.bytes(), 0);
+    }
 
     #[test]
     fn evicts_lru() {
