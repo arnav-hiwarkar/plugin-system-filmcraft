@@ -68,6 +68,10 @@ impl Target {
         {
             return Err(PAIR.into());
         }
+        let rate = q.settings.frame_rate;
+        if [p.start, p.end()].into_iter().any(|time| rate.tick_of(rate.frame_at(time)) != time) {
+            return Err("Align both ends of the linked pair to sequence frames before shortening pauses.".into());
+        }
         if !normal(p) || !normal(a) || a.audio_stream != 0 || !a.source_channels.is_empty() {
             return Err("Choose ungrouped, normal-speed clips with the original first audio stream.".into());
         }

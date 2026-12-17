@@ -222,3 +222,24 @@ fn replacement_of_either_reviewed_source_invalidates_the_proposal() {
         assert_eq!(s.history.undo.len(), history);
     }
 }
+
+#[test]
+fn quiet_refuses_subframe_link_boundaries_before_sampling() {
+    for trim_start in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = scene(dir.path());
+        assert!(Target::capture(&s).is_ok());
+        s.edit_sequence("Slip pair off the grid", |q, _, _| {
+            for item in [&mut q.video_tracks[0].items[0], &mut q.audio_tracks[0].items[0]] {
+                if trim_start {
+                    item.start = item.start + ms(1);
+                }
+                item.duration = item.duration - ms(1);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let error = Target::capture(&s).err().unwrap();
+        assert!(error.contains("Align both ends"), "{error}");
+    }
+}

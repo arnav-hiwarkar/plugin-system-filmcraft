@@ -1,6 +1,7 @@
 # Shorten Pauses
 
 In the desktop editor, select both members of one linked picture and audio pair.
+Align both ends of the pair to sequence frames to avoid short picture fragments.
 Choose **Clip → Shorten Pauses…** (`plugin.quiet`) and open a Quiet edits
 package such as Silence Lift from disk or the local plug-in library. The SDK
 must list FilmCraft as an available target for that package. A pending target
