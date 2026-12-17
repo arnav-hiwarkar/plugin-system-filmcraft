@@ -7,7 +7,7 @@ use std::{path::Path, sync::mpsc};
 
 // This integration binary also runs an optical preview. Leave it one of the
 // two process-wide slots while an audio request is outstanding, even on cancel.
-static AUDIO_PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static AUDIO_PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn preview(session: &Session, path: &Path) -> Preview {
     let consent = Target::capture(session).unwrap().import(session, path).unwrap();

@@ -1,0 +1,129 @@
+//! Synthetic captions and stereo impulses created here for these tests.
+use craft_field::cues::OnsetControls;
+use craft_plugin_review::tool::{Command, Tool};
+use filmcraft_engine::{
+    Session,
+    cue_plugin::{Consent, Package, Preview, Target},
+    library::Catalog,
+};
+use filmcraft_time::Tick;
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+fn package(dir: &Path, command: Command) -> PathBuf {
+    let file = dir.join("cue.craftplugin");
+    let tool = Tool { schema: "craft.tool.1".into(), id: "studio.example.cue-test".into(), version: [1, 0, 0], title: "Cue Test".into(), command };
+    std::fs::write(&file, tool.pack().unwrap()).unwrap();
+    file
+}
+
+fn sequence() -> Session {
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Cues","audio":1,"video":1})).unwrap();
+    s
+}
+
+fn review(s: &Session, consent: Consent) -> Result<Preview, String> {
+    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (tx, rx) = mpsc::channel();
+    let task = consent.preview(s, move || {
+        let _ = tx.send(());
+    })?;
+    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    task.poll().unwrap()
+}
+
+fn reopen_and_undo(s: &mut Session, dir: &Path) -> Session {
+    let path = dir.join("cues.fcproj");
+    s.execute("file.saveAs", json!({"path":path})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":path})).unwrap();
+    fresh
+}
+
+#[test]
+fn separate_subtitles_shift_literal_text_conflicts_and_atomic_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = package(dir.path(), Command::Captions { max_lines: 2, offset_ms: -100 });
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let mut s = sequence();
+    let srt = dir.path().join("voice.srt");
+    let valid = "1\n00:00:00,100 --> 00:00:01,000\n<i>One</i>\n& two\n\n2\n00:00:01,000 --> 00:00:02,000\nThree\n";
+    let open = |s: &mut Session| Target::capture(s).unwrap().open(s, Package::Library(&entry)).unwrap();
+    let history = s.history.undo.len();
+    let mut missing = open(&mut s);
+    assert!(!missing.package().status.enabled);
+    assert!(missing.choose_srt(&path).is_err());
+    assert!(missing.preview(&s, || {}).is_err());
+    let propose = |s: &mut Session| {
+        let mut consent = open(s);
+        consent.choose_srt(&srt).unwrap();
+        review(s, consent)
+    };
+    for bad in [valid.replace(",100", ",099"), format!("{valid}\n3\n00:00:02,000 --> 00:00:03,000\nFour\n")] {
+        std::fs::write(&srt, bad).unwrap();
+        assert!(propose(&mut s).is_err());
+    }
+    std::fs::write(&srt, valid).unwrap();
+    let changed = propose(&mut s).unwrap();
+    std::fs::write(&srt, valid.replace("Three", "Seven")).unwrap();
+    assert!(changed.apply(&mut s).is_err());
+    let cancelled = propose(&mut s).unwrap();
+    s.clear_plugin_review();
+    assert!(cancelled.apply(&mut s).is_err());
+    let ready = propose(&mut s).unwrap();
+    assert_eq!(ready.rows()[0].start, Tick::ZERO);
+    assert_eq!(s.history.undo.len(), history);
+    ready.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    assert!(propose(&mut s).is_err());
+    std::fs::remove_file(srt).unwrap();
+    let fresh = reopen_and_undo(&mut s, dir.path());
+    assert!(s.active_sequence().unwrap().caption_tracks.is_empty());
+    let rows = &fresh.active_sequence().unwrap().caption_tracks[0].captions;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].end(), rows[1].start);
+    assert_eq!(rows[0].plain_lines(), ["<i>One</i>", "& two"]);
+    assert_eq!(rows[1].text, "Seven");
+}
+
+#[test]
+fn transient_positions_selection_change_conflict_and_atomic_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = package(dir.path(), Command::Markers(OnsetControls { threshold: 0.5, spacing_ms: 50 }));
+    let mut s = sequence();
+    let propose = |s: &mut Session| {
+        let consent = Target::capture(s)?.open(s, Package::File(&path))?;
+        review(s, consent)
+    };
+    assert!(propose(&mut s).is_err());
+    let wav = dir.path().join("hits.wav");
+    let mut pcm = vec![0.0; 48000 * 2];
+    for frame in [1000, 2000, 12000] {
+        pcm[frame * 2..frame * 2 + 2].fill(0.8);
+    }
+    std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&pcm, 48000)).unwrap();
+    let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+    let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":2.0})).unwrap()["clips"][0].as_u64().unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let stale = propose(&mut s).unwrap();
+    s.execute("timeline.select", json!({"clips":[]})).unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    assert!(stale.apply(&mut s).is_err());
+    let history = s.history.undo.len();
+    let ready = propose(&mut s).unwrap();
+    let times: Vec<_> = ready.rows().iter().map(|r| r.start).collect();
+    let start = s.active_sequence().unwrap().audio_tracks[0].items[0].start;
+    assert_eq!(times, [start + Tick::from_units(1000, 48000), start + Tick::from_units(12000, 48000)]);
+    assert!(s.active_sequence().unwrap().markers.is_empty());
+    ready.apply(&mut s).unwrap();
+    assert!(propose(&mut s).is_err());
+    assert_eq!(s.history.undo.len(), history + 1);
+    let fresh = reopen_and_undo(&mut s, dir.path());
+    assert!(s.active_sequence().unwrap().markers.is_empty());
+    assert_eq!(fresh.active_sequence().unwrap().markers.iter().map(|m| m.start).collect::<Vec<_>>(), times);
+}

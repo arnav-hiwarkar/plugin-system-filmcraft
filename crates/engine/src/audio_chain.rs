@@ -2,7 +2,7 @@ use crate::{EngineError, Session};
 use craft_field::audio::{Chain, Format, Pcm, Stage};
 pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::{
-    library::{Entry, Host, Route},
+    library::Entry,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
 };
 use filmcraft_project::{EffectInstance, FileStamp, ItemId, MediaRef, Project, TrackId, TrackItem};
@@ -25,10 +25,10 @@ pub struct Target {
     snapshot: Weak<Project>,
     track: TrackId,
     revision: u64,
-    media: u64,
+    pub(super) media: u64,
     sequence: ItemId,
-    clip: TrackItem,
-    format: Format,
+    pub(super) clip: TrackItem,
+    pub(super) format: Format,
     label: String,
 }
 
@@ -130,23 +130,22 @@ impl Target {
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
             return self.import(s, path);
         }
-        if !path.is_file() {
-            return Err("Choose a regular audio package or JSON file.".into());
-        }
-        s.plugin_review.import_file(path)?;
-        self.review_tool(s)
+        let offer = s.open_tool(crate::plugin_review::Package::File(path))?;
+        self.review_tool(s, offer)
     }
 
     pub fn from_entry(&self, s: &mut Session, entry: &Entry) -> Result<Consent, String> {
         s.clear_plugin_review();
         self.check(s)?;
-        s.import_library_entry(entry, Route::Tool)?;
-        self.review_tool(s)
+        let offer = s.open_tool(crate::plugin_review::Package::Library(entry))?;
+        self.review_tool(s, offer)
     }
 
-    fn review_tool(&self, s: &mut Session) -> Result<Consent, String> {
+    fn review_tool(&self, s: &mut Session, offer: ToolOffer) -> Result<Consent, String> {
         let result = (|| {
-            let offer = s.plugin_review.tool_offer(Host::FilmCraft)?;
+            if matches!(&offer.tool.command, Command::Captions { .. } | Command::Markers(_)) {
+                return Err("Open this package with Clip → Captions and Markers.".into());
+            }
             let Command::Audio(chain) = &offer.tool.command else {
                 return Err("Audio Chain accepts only audio processing packages.".into());
             };
@@ -159,7 +158,7 @@ impl Target {
         result
     }
 
-    fn stamp(&self, s: &Session) -> Result<(String, FileStamp), String> {
+    pub(super) fn stamp(&self, s: &Session) -> Result<(String, FileStamp), String> {
         let media = s.project.item(self.clip.item).and_then(|i| i.as_media()).ok_or(STALE)?;
         let MediaRef::File { path } = &media.media else { return Err(STALE.into()) };
         let file = s.media.follow(path).map_err(|_| STALE)?;

@@ -4,6 +4,8 @@
 mod audio_chain;
 #[cfg(not(target_arch = "wasm32"))]
 mod card_plugin;
+#[cfg(not(target_arch = "wasm32"))]
+mod cue_plugin;
 mod marker_search;
 mod plugin_review;
 mod subclip_transcript;

@@ -1,0 +1,285 @@
+use crate::FilmcraftApp;
+use craft::host::{PickRequest, Picked};
+use craft::ui::contract::Bind;
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::patterns::form_dialogs::FormDialog;
+use filmcraft_engine::cue_plugin::{Consent, Package, Preview, PreviewTask, Target};
+use serde_json::{Value, json};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+enum Step {
+    Choose,
+    Picking(Receiver<Picked>, Option<Box<Consent>>),
+    Review(Box<Consent>),
+    Rendering(PreviewTask<Preview>),
+    Ready(Box<Preview>),
+    Stale,
+}
+
+enum Action {
+    Choose,
+    Browse,
+    Subtitle,
+    Allow,
+    Stop,
+}
+
+struct CueDialog {
+    target: Target,
+    step: Step,
+    browser: Option<super::plugin_library::Ticket>,
+    action: Option<Action>,
+    error: Option<String>,
+}
+
+pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    super::plugin_library::begin(app, ctx);
+    let target = Target::capture(&app.session)?;
+    super::dialogs::host(ctx).with(|host| {
+        if host.get::<CueDialog>().is_none() {
+            host.open(CueDialog { target, browser: None, step: Step::Choose, action: None, error: None });
+        }
+    });
+    Ok(json!({"dialog":"plugin.cues"}))
+}
+
+impl CueDialog {
+    fn ready(&self) -> bool {
+        matches!(self.step, Step::Ready(..)) && self.action.is_none()
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(440.);
+        ui.label(self.target.name());
+        if let Some(error) = &self.error {
+            ui.label(error.as_str());
+        }
+        match &self.step {
+            Step::Stale => return,
+            Step::Picking(..) => {
+                ui.label(tl!("Choose one local file…"));
+                return;
+            }
+            Step::Rendering(_) => {
+                ui.label(tl!("Preparing timeline cues…"));
+                if ui.button(tl!("Stop preview")).clicked() {
+                    self.action = Some(Action::Stop);
+                }
+                return;
+            }
+            Step::Review(consent) => {
+                let offer = consent.package();
+                let [a, b, c] = offer.status.version;
+                ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
+                ui.label(offer.status.digest.as_str());
+                ui.label(offer.tool.command.permission());
+                ui.label(consent.settings());
+                if consent.captions() {
+                    ui.label(tl!("Read one numbered UTF-8 SRT file up to 2 MiB. Apply adds a new subtitle track."));
+                    if ui.button(tl!("Choose SRT file…")).clicked() {
+                        self.action = Some(Action::Subtitle);
+                    }
+                } else {
+                    ui.label(tl!("Analyze the selected audio before effects and gain, up to ten minutes. Apply adds up to 1,024 sequence markers."));
+                }
+                if let Some(source) = consent.source() {
+                    ui.label(source);
+                    if ui.button(tl!("Allow once and preview")).clicked() {
+                        self.action = Some(Action::Allow);
+                    }
+                }
+            }
+            Step::Ready(preview) => {
+                let count = preview.rows().len();
+                if preview.captions() {
+                    ui.strong(tlf!("Add {count} captions on a new track", count));
+                } else {
+                    ui.strong(tlf!("Add {count} sequence markers", count));
+                }
+                egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                    for row in preview.rows() {
+                        let start = row.start.seconds();
+                        if preview.captions() {
+                            ui.label(format!("{start:.3}–{:.3} s · {}", (row.start + row.duration).seconds(), row.text));
+                        } else {
+                            ui.label(format!("{start:.6} s · {}", row.text));
+                        }
+                    }
+                });
+                ui.label(tl!("Apply adds all listed cues in one undo step."));
+            }
+            Step::Choose => {
+                ui.label(tl!("Choose a caption package for an SRT file or a transient marker package for one selected audio clip."));
+            }
+        }
+        if ui.button(tl!("Choose cue package…")).clicked() {
+            self.action = Some(Action::Choose);
+        }
+        if ui.button(tl!("Browse local plug-ins…")).clicked() {
+            self.action = Some(Action::Browse);
+        }
+    }
+
+    fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
+        if matches!(self.step, Step::Stale) {
+            return Ok(());
+        }
+        if let Err(e) = self.target.check(&app.session) {
+            self.step = Step::Stale;
+            self.action = None;
+            return Err(e);
+        }
+        if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
+            self.step = Step::Review(Box::new(self.target.open(&mut app.session, Package::Library(&entry))?));
+            ctx.request_repaint();
+        }
+        if let Some(action) = self.action.take() {
+            if app.synthetic_pass {
+                return Err(tl!("Review these cues in the editor window.").into());
+            }
+            self.error = None;
+            self.browser = None;
+            ctx.request_repaint();
+            let previous = std::mem::replace(&mut self.step, Step::Choose);
+            match action {
+                Action::Browse => {
+                    app.session.clear_plugin_review();
+                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Tool));
+                }
+                Action::Choose | Action::Subtitle => {
+                    let (request, consent) = if matches!(action, Action::Subtitle) {
+                        let Step::Review(consent) = previous else {
+                            return Ok(());
+                        };
+                        (PickRequest::open("plugin.cues.srt").title(tl!("Choose subtitles")).filter(tl!("Subtitles"), &["srt"]), Some(consent))
+                    } else {
+                        app.session.clear_plugin_review();
+                        (PickRequest::open("plugin.cues").title(tl!("Choose cue package")).filter(tl!("Plug-in"), &["craftplugin"]), None)
+                    };
+                    let (tx, rx) = channel();
+                    let wake = ctx.clone();
+                    app.pick(request, move |_, answer| {
+                        let _ = tx.send(answer);
+                        wake.request_repaint();
+                    })?;
+                    self.step = Step::Picking(rx, consent);
+                }
+                Action::Allow => {
+                    if let Step::Review(consent) = previous {
+                        let wake = ctx.clone();
+                        self.step = Step::Rendering(consent.preview(&app.session, move || wake.request_repaint())?);
+                    }
+                }
+                Action::Stop => app.session.clear_plugin_review(),
+            }
+        }
+        match &mut self.step {
+            Step::Picking(rx, prior) => {
+                let answer = match rx.try_recv() {
+                    Ok(p) => p,
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => Picked::Cancelled,
+                };
+                ctx.request_repaint();
+                self.step = match (answer, prior.take()) {
+                    (Picked::Paths(paths), Some(mut consent)) if paths.len() == 1 => {
+                        consent.choose_srt(&paths[0])?;
+                        Step::Review(consent)
+                    }
+                    (Picked::Paths(paths), None) if paths.len() == 1 => Step::Review(Box::new(self.target.open(&mut app.session, Package::File(&paths[0]))?)),
+                    (Picked::Cancelled, previous) => previous.map_or(Step::Choose, Step::Review),
+                    (Picked::Failed(e) | Picked::Unavailable(e), _) => return Err(e),
+                    _ => return Err(tl!("Choose one local file.").into()),
+                };
+            }
+            Step::Rendering(task) => {
+                if let Some(result) = task.poll() {
+                    ctx.request_repaint();
+                    let preview = result?;
+                    preview.check(&app.session)?;
+                    self.step = Step::Ready(Box::new(preview));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl StackDialog for CueDialog {
+    type Result = Preview;
+    fn id(&self) -> DialogId {
+        dialog_id("plugin.cues")
+    }
+    fn key(&self) -> Option<&str> {
+        Some("plugin.cues")
+    }
+    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<Preview>> {
+        let synthetic = craft::ui::runtime::windows::WindowHost::of(ui.ctx()).injected_pass();
+        if synthetic {
+            ui.disable();
+        }
+        let mut ready = self.ready();
+        let can_apply = ready;
+        let result = FormDialog::new(tl!("Captions and Markers"), Bind::bound(&mut ready))
+            .alt_resets(false)
+            .ok_label(tl!("Apply"))
+            .ok_enabled(can_apply)
+            .ok_reason(tl!("Review the proposed cues first."))
+            .show(ui, |ui, _, value| {
+                self.body(ui);
+                *value = self.ready();
+                *value
+            });
+        if synthetic {
+            self.action = None;
+            return None;
+        }
+        if result.accepted.is_some()
+            && self.ready()
+            && let Step::Ready(preview) = std::mem::replace(&mut self.step, Step::Choose)
+        {
+            return Some(DialogResult::Ok(*preview));
+        }
+        result.closed.map(|_| DialogResult::Cancel)
+    }
+}
+
+pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let host = super::dialogs::host(ctx);
+    if let Some(result) = host.with(|h| h.take::<CueDialog>()) {
+        if let DialogResult::Ok(preview) = result {
+            app.ui.status = if app.synthetic_pass {
+                tl!("Apply these cues in the editor window.").to_owned()
+            } else {
+                match preview.apply(&mut app.session) {
+                    Ok(()) => tl!("Added timeline cues. Undo removes the batch.").to_owned(),
+                    Err(e) => e,
+                }
+            };
+        }
+        app.session.clear_plugin_review();
+        ctx.request_repaint();
+        return;
+    }
+    host.with(|h| {
+        if let Some(dialog) = h.get_mut::<CueDialog>()
+            && let Err(e) = dialog.update(app, ctx)
+        {
+            app.session.clear_plugin_review();
+            dialog.browser = None;
+            if !matches!(dialog.step, Step::Stale) {
+                dialog.step = Step::Choose;
+            }
+            dialog.error = Some(e);
+            ctx.request_repaint();
+        }
+    });
+}
+
+pub(super) fn dismiss(ctx: &egui::Context) {
+    super::dialogs::host(ctx).with(|host| {
+        host.close_by_id(dialog_id("plugin.cues"));
+        let _ = host.take::<CueDialog>();
+    });
+}

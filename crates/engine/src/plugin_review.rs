@@ -32,3 +32,28 @@ impl Session {
         self.plugin_review.clear();
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub enum Package<'a> {
+    File(&'a std::path::Path),
+    Library(&'a crate::library::Entry),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Session {
+    pub(crate) fn open_tool(&mut self, package: Package<'_>) -> Result<craft_plugin_review::tool::ToolOffer, String> {
+        self.clear_plugin_review();
+        match package {
+            Package::File(path) => {
+                if !path.is_file() {
+                    return Err("Choose a local plug-in file.".into());
+                }
+                self.plugin_review.import_file(path)?;
+            }
+            Package::Library(entry) => {
+                self.import_library_entry(entry, crate::library::Route::Tool)?;
+            }
+        }
+        self.plugin_review.tool_offer(crate::library::Host::FilmCraft).inspect_err(|_| self.clear_plugin_review())
+    }
+}

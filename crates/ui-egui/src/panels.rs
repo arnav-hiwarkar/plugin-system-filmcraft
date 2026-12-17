@@ -15,6 +15,8 @@ pub mod clip_dialogs;
 pub mod clip_mismatch;
 pub mod color_dialogs;
 pub(crate) mod command_forms;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cue_plugin;
 pub mod dialogs;
 pub mod effect_controls;
 pub mod effects;

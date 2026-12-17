@@ -133,6 +133,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     super::audio_chain::pump(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
+    super::cue_plugin::pump(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
     super::grade_plugin::pump(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
     super::card_plugin::pump(app, ctx);
