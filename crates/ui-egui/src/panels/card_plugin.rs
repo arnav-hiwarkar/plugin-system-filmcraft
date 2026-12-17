@@ -125,7 +125,15 @@ impl CardDialog {
     }
 
     fn update(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
-        if let Some(enabled) = &self.enabled {
+        // Only an explicit new choice may retarget. Never transfer a pending
+        // picker response, proposed edit or grant to another graphic.
+        if matches!(self.action, Some(Action::Browse | Action::File)) && !app.synthetic_pass {
+            let action = self.action.take();
+            self.clear();
+            app.session.clear_plugin_review();
+            self.target = Target::capture(&app.session)?;
+            self.action = action;
+        } else if let Some(enabled) = &self.enabled {
             enabled.check(&app.session)?;
         } else {
             self.target.check(&app.session)?;
@@ -158,13 +166,9 @@ impl CardDialog {
         ctx.request_repaint();
         match action {
             Action::Browse => {
-                self.clear();
-                app.session.clear_plugin_review();
                 self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Card));
             }
             Action::File => {
-                self.clear();
-                app.session.clear_plugin_review();
                 let (tx, rx) = channel();
                 let request = PickRequest::open("plugin.card").title(tl!("Choose card package")).filter(tl!("Craft plug-in"), &["craftplugin"]);
                 let wake = ctx.clone();
