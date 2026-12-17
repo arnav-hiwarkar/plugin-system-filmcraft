@@ -79,6 +79,8 @@ impl FilmcraftApp {
             forms: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_browser: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            picture_write: None,
             mask_pen: None,
             eyedropper: Default::default(),
             graphics_tools: Default::default(),

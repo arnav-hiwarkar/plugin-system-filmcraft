@@ -30,6 +30,7 @@ pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::quiet_plugin::dismiss(ctx);
     super::card_plugin::dismiss(ctx);
     super::grade_plugin::dismiss(ctx);
+    super::picture_plugin::dismiss(ctx);
 }
 
 pub(crate) struct Browser {

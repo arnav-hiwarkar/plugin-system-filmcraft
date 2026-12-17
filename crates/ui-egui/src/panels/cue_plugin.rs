@@ -144,7 +144,7 @@ impl CueDialog {
             match action {
                 Action::Browse => {
                     app.session.clear_plugin_review();
-                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Tool));
+                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Cues));
                 }
                 Action::Choose | Action::Subtitle => {
                     let (request, consent) = if matches!(action, Action::Subtitle) {

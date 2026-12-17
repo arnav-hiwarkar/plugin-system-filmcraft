@@ -283,6 +283,8 @@ pub struct FilmcraftApp {
     pub(crate) forms: panels::command_forms::OpenForms,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) plugin_browser: Option<panels::plugin_library::Browser>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) picture_write: Option<filmcraft_engine::picture_plugin::Publication>,
     /// The mask pen in progress.
     pub(crate) mask_pen: Option<panels::masks::MaskPen>,
     /// The armed eyedropper.

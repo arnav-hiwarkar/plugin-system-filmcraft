@@ -60,6 +60,8 @@ mod palette;
 pub mod panels;
 pub mod paste_media;
 pub mod perf;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod picture_plugin;
 mod plugin_review;
 pub mod presets;
 pub mod previews;

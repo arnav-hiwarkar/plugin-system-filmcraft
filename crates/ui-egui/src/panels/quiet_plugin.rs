@@ -128,7 +128,7 @@ impl QuietDialog {
             match action {
                 Action::Browse => {
                     app.session.clear_plugin_review();
-                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Tool));
+                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Pauses));
                 }
                 Action::Choose => {
                     app.session.clear_plugin_review();

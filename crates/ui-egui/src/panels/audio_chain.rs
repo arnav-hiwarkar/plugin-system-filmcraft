@@ -153,7 +153,7 @@ impl AudioDialog {
                 Action::Browse => {
                     app.session.clear_plugin_review();
                     self.wet = 100;
-                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Tool));
+                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Audio));
                 }
                 Action::Choose => {
                     self.browser = None;
