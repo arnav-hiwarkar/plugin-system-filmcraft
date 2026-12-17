@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-craft-field = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3d9a37043c33f45f2061132b9e58a0dc3a20d49c", features = ["parallel-optics"] }
+craft-field = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "23bb1d603b3072dea10ebb655162721b869d5b97", features = ["parallel-optics"] }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }
