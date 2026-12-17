@@ -313,6 +313,7 @@ pub fn has_effects(item: &TrackItem) -> bool {
     chain_text(item).is_some() || !active(item).is_empty()
 }
 
+pub mod spectrum;
 pub use filmcraft_project::effect::AUDIO_CHAIN;
 pub const MAX_CHAIN_BYTES: usize = 16384;
 enum History {
@@ -428,7 +429,7 @@ fn cache() -> &'static Mutex<HashMap<Key, Vec<Chain>>> {
     C.get_or_init(Default::default)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct AudioKey {
     source: SourceIdentity,
     settings: Box<[u8]>,
@@ -452,11 +453,12 @@ impl AudioKey {
             item.reverse,
             item.frame_hold.map(|t| t.0),
             item.maintain_pitch,
+            item.multicam.is_some(),
             text,
         );
         serde_json::to_writer(&mut writer, &settings).ok()?;
         for effect in &item.effects {
-            if effect.effect == crate::remix::EFFECT || (effect.enabled && mapping(&effect.effect).is_some()) {
+            if effect.effect == crate::remix::EFFECT || effect.effect == "time_remap" || (effect.enabled && mapping(&effect.effect).is_some()) {
                 serde_json::to_writer(&mut writer, effect).ok()?;
             }
         }
@@ -542,6 +544,19 @@ pub(crate) fn process_for_source(
     let width = read(a0, 0).len().max(1);
     let text = chain_text(item);
     let audio_key = text.zip(source).and_then(|(text, source)| AudioKey::new(item, text, sr, width, source));
+    let spectral = text.and_then(|t| t.strip_prefix(spectrum::PREFIX));
+    let offline = spectral.filter(|_| width == 2).zip(source).and_then(|(t, src)| spectrum::playback(item, t, sr, src, audio_key.as_ref()));
+    if spectral.is_some() && filmcraft_media::cancel::cancelled() {
+        return vec![vec![0.; n]; width];
+    }
+    let audio_key = audio_key.filter(|_| spectral.is_none() || offline.is_some());
+    let read = |start: i64, count: usize| match &offline {
+        Some(samples) => spectrum::slice(samples, start.saturating_sub(item.start.to_units_floor(i64::from(sr))), count),
+        None => read(start, count),
+    };
+    if offline.is_some() && active(item).is_empty() {
+        return read(a0, n);
+    }
     let native_key = (item.id.0, if text.is_none() { structure_hash(item) } else { 0 }, sr, width, source.map(|s| SourceIdentity(Arc::downgrade(s))));
     let taken = if text.is_some() {
         let mut states = audio_states().lock().unwrap_or_else(|e| e.into_inner());
