@@ -136,3 +136,8 @@ signature, then skips the animation scan.
 Apply reopens the source to compare its file stamp and sampled
 fingerprint. A change confined to an unsampled part of a large movie with an
 unchanged timestamp and size can escape this check.
+
+For whole-file formats such as animated GIF, import, playback and export
+sample the same byte buffer passed to the decoder. A later read cannot
+supply a different fingerprint for those frames. Streaming movies still
+read their index and samples on demand and use the open reader for identity.

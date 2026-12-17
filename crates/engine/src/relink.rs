@@ -220,7 +220,7 @@ pub struct Candidate {
     #[serde(skip)]
     pub info: Option<MediaInfo>,
     /// The file as the check read it: where it was, its stamp and its identity, from the one open
-    /// [`Self::source`] reads (`MediaPool::open_input`). Linking records it as the item's record of
+    /// [`Self::source`] reads (`MediaPool::open_candidate`). Linking records it as the item's record of
     /// its original, so the record is of the candidate that passed the checks, whatever its path
     /// names by the time the link is made.
     #[serde(skip)]
@@ -259,7 +259,7 @@ pub fn check_candidate(s: &Session, item: ItemId, path: &str, o: &MatchOptions) 
     // one open of the file gives its identity for the check, its record and, past the checks, the
     // source the item reads
     let read = crate::media_pool::Input::open(path, &*s.services).and_then(|input| Ok((input.record(crate::media_pool::Identify::Required)?, input)));
-    let input = match read {
+    let (record, input) = match read {
         Ok((record, input)) => {
             if let (Some(want), Some(id)) = (m.identity, record.identity) {
                 let same = want == id;
@@ -272,8 +272,7 @@ pub fn check_candidate(s: &Session, item: ItemId, path: &str, o: &MatchOptions) 
                     });
                 }
             }
-            c.record = Some(record);
-            input
+            (record, input)
         }
         Err(e) => {
             c.problems.push(format!("can't read {path}: {e}"));
@@ -281,7 +280,7 @@ pub fn check_candidate(s: &Session, item: ItemId, path: &str, o: &MatchOptions) 
         }
     };
     if c.problems.is_empty() {
-        match s.media.open_input(path, input).and_then(crate::dolby_vision::showable) {
+        match s.media.open_candidate(path, input, &record).and_then(crate::dolby_vision::showable) {
             Ok(src) => {
                 let info = src.info().clone();
                 let fd = m.info.frame_rate().frame_duration();
@@ -320,6 +319,7 @@ pub fn check_candidate(s: &Session, item: ItemId, path: &str, o: &MatchOptions) 
             Err(e) => c.problems.push(format!("can't open {path}: {e}")),
         }
     }
+    c.record = Some(record);
     c.ok = c.problems.is_empty();
     c.score = u32::from(c.identity_match == Some(true)) * 8 + u32::from(name_ok) * 4 + u32::from(ext_ok) * 2 + u32::from(c.ok);
     Ok(c)

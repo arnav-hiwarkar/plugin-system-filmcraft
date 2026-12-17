@@ -555,3 +555,69 @@ fn reopened_decoder_must_match_even_for_a_rendered_shot_with_an_unchanged_stamp(
         assert!(!dir.path().join("refused000.png").exists());
     }
 }
+
+#[test]
+fn whole_gif_decoder_cannot_borrow_the_import_fingerprint_from_a_later_read() {
+    use filmcraft_export::{ExportError, ExportSettings, Format, GpuRendering, Progress, export};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SwitchingGif {
+        original: Vec<u8>,
+        modified: std::time::SystemTime,
+        reads: AtomicUsize,
+    }
+
+    impl filmcraft_media::ByteReader for SwitchingGif {
+        fn len(&self) -> u64 {
+            self.original.len() as u64
+        }
+        fn modified(&self) -> Option<std::time::SystemTime> {
+            Some(self.modified)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let start = offset as usize;
+            buf.copy_from_slice(&self.original[start..start + buf.len()]);
+            let read = self.reads.fetch_add(1, Ordering::Relaxed);
+            if read < 2 && start == 0 && buf.len() == self.original.len() {
+                buf[13] ^= 1;
+            }
+            Ok(())
+        }
+    }
+
+    struct Host(Arc<SwitchingGif>);
+    impl filmcraft_engine::Services for Host {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            std::fs::write(path, data)
+        }
+        fn reader(&self, _: &str) -> Option<std::io::Result<filmcraft_media::SharedReader>> {
+            Some(Ok(self.0.clone()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    let path = dir.path().join("flash.gif");
+    let reader =
+        Arc::new(SwitchingGif { original: std::fs::read(&path).unwrap(), modified: path.metadata().unwrap().modified().unwrap(), reads: AtomicUsize::new(0) });
+    s.services = Arc::new(Host(reader.clone()));
+    s.media.clear();
+    assert!(checked_shot(&s).unwrap_err().contains("opened movie"));
+    assert!(reader.reads.load(Ordering::Relaxed) <= 2);
+    s.media.clear();
+    reader.reads.store(0, Ordering::Relaxed);
+    let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).own_sources();
+    let settings = ExportSettings {
+        format: Format::PngSequence,
+        path: dir.path().join("refused.png").to_string_lossy().into_owned(),
+        include_audio: false,
+        gpu_rendering: GpuRendering::Off,
+        ..Default::default()
+    };
+    let result = export(&s.project, s.state.active_sequence.unwrap(), &settings, &provider, &Progress::default());
+    assert!(matches!(result, Err(ExportError::Render(message)) if message.contains("opened movie")));
+}

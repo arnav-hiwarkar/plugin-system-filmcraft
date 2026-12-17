@@ -91,7 +91,7 @@ pub(crate) struct Input {
 #[derive(Clone)]
 enum Bytes {
     Reader(SharedReader),
-    Whole(Arc<[u8]>),
+    Whole(Arc<[u8]>, Option<FileStamp>),
 }
 
 /// Whether a read must take the file's identity ([`Input::record`]).
@@ -110,7 +110,7 @@ impl Input {
         let file = crate::doc_path::spelled_out(path);
         let bytes = match services.reader(&file) {
             Some(r) => Bytes::Reader(r.map_err(io_error)?),
-            None => Bytes::Whole(services.read_file(&file).map_err(io_error)?.into()),
+            None => Bytes::Whole(services.read_file(&file).map_err(io_error)?.into(), None),
         };
         Ok(Self { file, bytes })
     }
@@ -121,7 +121,7 @@ impl Input {
     pub(crate) fn record(&self, identify: Identify) -> Result<FileRecord, MediaError> {
         let (stamp, identity) = match &self.bytes {
             Bytes::Reader(r) => (r.modified().map(|t| FileStamp::new(r.len(), t)), crate::relink::identity_of_reader(&**r)),
-            Bytes::Whole(b) => (None, Ok(crate::relink::identity_of_bytes(b))),
+            Bytes::Whole(b, stamp) => (*stamp, Ok(crate::relink::identity_of_bytes(b))),
         };
         let identity = match identify {
             Identify::Required => Some(identity.map_err(io_error)?),
@@ -141,7 +141,7 @@ impl Input {
                 let n = usize::try_from(len).map_err(|_| MediaError::Io(format!("{}: {len} bytes is too large to read whole", self.file)))?;
                 filmcraft_media::reader::read_range(&**r, 0, n).map_err(io_error)
             }
-            Bytes::Whole(b) => Ok(b.to_vec()),
+            Bytes::Whole(b, _) => Ok(b.to_vec()),
         }
     }
 }
@@ -812,7 +812,7 @@ impl MediaPool {
     /// Read and open a file through `services` (through its random-access reader when the host
     /// has one: containers then read only their index now and samples on demand).
     pub fn open_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
-        self.open_input(path, Input::open(path, services)?)
+        self.open_input(path, Input::open(path, services)?, u64::MAX)
     }
 
     /// [`Self::open_file`], and what the source reads ([`Input::record`]): the record of a file the
@@ -820,33 +820,43 @@ impl MediaPool {
     /// source reads, never from another look at its path. The source is opened first, so a file
     /// that opens is never refused for its identity alone where `identify` lets it be unknown.
     pub(crate) fn open_file_recorded(&self, path: &str, services: &dyn Services, identify: Identify) -> Result<(SharedSource, FileRecord), MediaError> {
-        let input = Input::open(path, services)?;
-        let src = self.decode_input(path, input.clone())?;
+        let mut input = Input::open(path, services)?;
+        let src = self.decode_input(path, &mut input, u64::MAX)?;
         let record = input.record(identify)?;
         Ok((recorded_source(src, &record), record))
     }
 
-    /// Open `input`, the file `path` as the host gives it.
-    pub(crate) fn open_input(&self, path: &str, input: Input) -> Result<SharedSource, MediaError> {
-        let src = self.decode_input(path, input.clone())?;
-        Self::bind_source(src, input)
+    pub(crate) fn open_candidate(&self, path: &str, mut input: Input, record: &FileRecord) -> Result<SharedSource, MediaError> {
+        let src = self.decode_input(path, &mut input, u64::MAX)?;
+        if matches!(input.bytes, Bytes::Whole(..)) && input.record(Identify::Required)?.identity != record.identity {
+            return Err(MediaError::Io(format!("{path}: file changed while opening")));
+        }
+        Ok(recorded_source(src, record))
     }
 
-    fn bind_source(src: SharedSource, input: Input) -> Result<SharedSource, MediaError> {
-        if needs_origin(src.info()) && matches!(&input.bytes, Bytes::Reader(r) if r.modified().is_some()) {
+    fn open_input(&self, path: &str, mut input: Input, max_whole: u64) -> Result<SharedSource, MediaError> {
+        let src = self.decode_input(path, &mut input, max_whole)?;
+        let stamped = match &input.bytes {
+            Bytes::Reader(r) => r.modified().is_some(),
+            Bytes::Whole(_, stamp) => stamp.is_some(),
+        };
+        if stamped && needs_origin(src.info()) {
             return Ok(recorded_source(src, &input.record(Identify::IfReadable)?));
         }
         Ok(src)
     }
 
-    fn decode_input(&self, path: &str, input: Input) -> Result<SharedSource, MediaError> {
-        match input.bytes {
-            Bytes::Reader(r) => {
-                let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
-                filmcraft_media::reader::open_reader(&file_name(path), r, &filmcraft_codecs::reader_openers(), &openers)
-            }
-            Bytes::Whole(bytes) => self.open_bytes(&file_name(path), bytes),
-        }
+    fn decode_input(&self, path: &str, input: &mut Input, max_whole: u64) -> Result<SharedSource, MediaError> {
+        let name = file_name(path);
+        let reader = match &input.bytes {
+            Bytes::Whole(bytes, _) => return self.open_bytes(&name, bytes.clone()),
+            Bytes::Reader(reader) => reader.clone(),
+        };
+        filmcraft_media::reader::open_reader_or(&name, reader.clone(), &filmcraft_codecs::reader_openers(), max_whole, |bytes| {
+            let stamp = reader.modified().map(|t| FileStamp::new(reader.len(), t));
+            input.bytes = Bytes::Whole(bytes.clone(), stamp);
+            self.open_bytes(&name, bytes)
+        })
     }
 
     /// Open a file to look at it (Media Browser properties and thumbnails), not to import it: a
@@ -1120,11 +1130,8 @@ impl MediaPool {
             self.open_media_file(m, &file, &p.item(item)?.name, services).ok()?
         } else {
             let reader = services.reader(&file)?.ok()?;
-            let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
             let whole = if private && m.info.kind == filmcraft_media::MediaKind::Still { PROBE_WHOLE_FILE_MAX } else { 0 };
-            let src =
-                filmcraft_media::reader::open_reader_within(&file_name(&file), reader.clone(), &filmcraft_codecs::reader_openers(), &openers, whole).ok()?;
-            Self::bind_source(src, Input { file, bytes: Bytes::Reader(reader) }).ok()?
+            self.open_input(&file, Input { file: file.clone(), bytes: Bytes::Reader(reader) }, whole).ok()?
         };
         let (source, state, _) = self.unsupported_as_slate(item, path, with_item_raw_settings(src, m, path));
         state.bound.store(seen, Ordering::Relaxed);
