@@ -180,17 +180,19 @@ impl Exchange {
         let same = |links| stage.metadata().is_ok_and(|a| path.symlink_metadata().is_ok_and(|b| (a.dev(), a.ino(), b.nlink()) == (b.dev(), b.ino(), links)));
         let mut handle = &stage;
         let result = (|| {
-            let mut check = Vec::new();
-            handle
-                .write_all(bytes)
-                .and_then(|_| handle.sync_all())
-                .and_then(|_| handle.rewind())
-                .and_then(|_| handle.take(bytes.len() as u64 + 1).read_to_end(&mut check))
-                .map_err(|e| e.to_string())?;
-            if check != bytes || file != &File::capture(&file.path, true)? || !same(1) {
-                return Err(STALE.into());
-            }
+            handle.write_all(bytes).and_then(|_| handle.sync_all()).map_err(|e| e.to_string())?;
+            let mut check = Vec::with_capacity(bytes.len() + 1);
+            let mut verify = || -> Result<(), String> {
+                check.clear();
+                handle.rewind().and_then(|_| (&mut handle).take(bytes.len() as u64 + 1).read_to_end(&mut check)).map_err(|e| e.to_string())?;
+                if check != bytes || file != &File::capture(&file.path, true)? || !same(1) {
+                    return Err(STALE.into());
+                }
+                Ok(())
+            };
+            verify()?;
             finish()?;
+            verify()?;
             fs::hard_link(&path, &file.path).map_err(|e| e.to_string())
         })();
         if same(if result.is_ok() { 2 } else { 1 }) {
@@ -213,6 +215,12 @@ fn final_cancel_and_late_collision_leave_no_staged_file() {
     let mut exchange = Exchange { export: true, start: Tick::ZERO, end: Tick(1), file: None };
     exchange.choose(&output).unwrap();
     assert!(exchange.publish(b"reviewed", || Err("Cancelled".into())).is_err());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let changed = exchange.publish(b"reviewed", || {
+        let staged = dir.path().read_dir().unwrap().next().unwrap().unwrap().path();
+        fs::write(staged, b"replaced").map_err(|e| e.to_string())
+    });
+    assert!(changed.is_err());
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     let result = exchange.publish(b"reviewed", || fs::write(&output, b"another writer").map_err(|e| e.to_string()));
     assert!(result.is_err());
