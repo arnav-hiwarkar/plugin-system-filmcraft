@@ -3,7 +3,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::curves_plugin::{Channel, Consent, Job, Package, Preview, Target};
+use filmcraft_engine::curves_plugin::{Channel, Consent, Job, Measurements, Package, Preview, Target};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -19,6 +19,7 @@ enum Step {
 enum Action {
     Choose,
     Browse,
+    Reference,
     Allow,
     Revise,
     Stop,
@@ -26,6 +27,7 @@ enum Action {
 
 struct CurvesDialog {
     target: Target,
+    frame: String,
     step: Step,
     browser: Option<super::plugin_library::Ticket>,
     action: Option<Action>,
@@ -37,10 +39,15 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     let target = Target::capture(&app.session)?;
     super::dialogs::host(ctx).with(|host| {
         if host.get::<CurvesDialog>().is_none() {
-            host.open(CurvesDialog { target, browser: None, step: Step::Choose, action: None, error: None });
+            host.open(CurvesDialog { target, frame: String::new(), browser: None, step: Step::Choose, action: None, error: None });
         }
     });
     Ok(json!({"dialog":"plugin.curves"}))
+}
+
+fn measured(ui: &mut egui::Ui, m: Measurements) {
+    ui.label(format!("{} {:?} · {} {:?}", tl!("Reference mean RGB"), m.reference_rgb, tl!("Target mean RGB"), m.target_rgb));
+    ui.label(format!("{} {:.0}% · {}", tl!("Confidence"), 100.0 * m.confidence, tl!("Based on visible pixels and channel spread.")));
 }
 
 impl CurvesDialog {
@@ -50,6 +57,7 @@ impl CurvesDialog {
 
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(480.);
+        ui.label(tl!("Target"));
         ui.strong(self.target.label());
 
         if let Some(error) = &self.error {
@@ -75,34 +83,71 @@ impl CurvesDialog {
                 ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
-                ui.label(tl!(
-                    "Preview the current sequence frame with a private copy of this clip. Add one Color Grading effect at the end of the clip’s effects."
-                ));
-                ui.label(tl!("Input and output levels in the range 0–255"));
-                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                    for (channel, label) in Channel::ALL.into_iter().zip([tl!("Luma"), tl!("Red"), tl!("Green"), tl!("Blue")]) {
-                        ui.strong(label);
-                        let row = consent.points().points(channel).to_vec();
-                        for (i, &[mut x, mut y]) in row.iter().enumerate() {
-                            let min = i.checked_sub(1).and_then(|j| row.get(j)).map_or(0, |p| p[0].saturating_add(1));
-                            let max = row.get(i + 1).map_or(255, |p| p[0].saturating_sub(1));
-                            ui.vertical(|ui| {
-                                let input = ui.add(egui::Slider::new(&mut x, min..=max).text(format!("{} {} {}", label, i + 1, tl!("input"))));
-                                let output = ui.add(egui::Slider::new(&mut y, 0..=255).text(format!("{} {} {}", label, i + 1, tl!("output"))));
-                                if (input.changed() || output.changed())
-                                    && let Err(e) = consent.set_control(channel, i, [x, y])
-                                {
-                                    self.error = Some(e.into());
-                                }
-                            });
+                if let Some(strength) = consent.match_strength() {
+                    ui.label(format!("{} {:.0}%", tl!("Match strength"), 100.0 * strength));
+                    ui.label(tl!("Measure both visible frames in sRGB SDR without captions. Only the target receives Color Grading. A selected mask limits the effect, not the measurement."));
+                    ui.horizontal(|ui| {
+                        let label = ui.label(tl!("Reference sequence frame"));
+                        if ui.add(egui::TextEdit::singleline(&mut self.frame).desired_width(85.)).labelled_by(label.id).changed() {
+                            consent.clear_reference();
+                            self.error = None;
                         }
+                        if ui.button(tl!("Select reference")).clicked() {
+                            self.action = Some(Action::Reference);
+                        }
+                    });
+                    if let Some(reference) = consent.reference() {
+                        ui.strong(format!("{} · {}", tl!("Reference"), reference));
                     }
-                });
-                if ui.button(tl!("Allow once and preview")).clicked() {
+                    if let Some(m) = consent.measurements() {
+                        measured(ui, m);
+                    }
+                } else {
+                    ui.label(tl!(
+                        "Preview the current sequence frame with a private copy of this clip. Add one Color Grading effect at the end of the clip’s effects."
+                    ));
+                }
+                if consent.match_strength().is_none() || consent.measurements().is_some() {
+                    ui.label(tl!("Input and output levels in the range 0–255"));
+                    egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                        for (channel, label) in Channel::ALL.into_iter().zip([tl!("Luma"), tl!("Red"), tl!("Green"), tl!("Blue")]) {
+                            ui.strong(label);
+                            let row = consent.points().points(channel).to_vec();
+                            for (i, &[mut x, mut y]) in row.iter().enumerate() {
+                                let min = i.checked_sub(1).and_then(|j| row.get(j)).map_or(0, |p| p[0].saturating_add(1));
+                                let max = row.get(i + 1).map_or(255, |p| p[0].saturating_sub(1));
+                                ui.vertical(|ui| {
+                                    let input = ui.add(egui::Slider::new(&mut x, min..=max).text(format!("{} {} {}", label, i + 1, tl!("input"))));
+                                    let output = ui.add(egui::Slider::new(&mut y, 0..=255).text(format!("{} {} {}", label, i + 1, tl!("output"))));
+                                    if (input.changed() || output.changed())
+                                        && let Err(e) = consent.set_control(channel, i, [x, y])
+                                    {
+                                        self.error = Some(e.into());
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
+                if consent.match_strength().is_some() {
+                    if consent.reference().is_some() && self.action.is_none() && ui.button(tl!("Approve both listed frames and preview")).clicked() {
+                        self.action = Some(Action::Allow);
+                    }
+                } else if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
-            Step::Ready(_, textures) => {
+            Step::Ready(preview, textures) => {
+                if let (Some(reference), Some(m)) = (preview.reference(), preview.measurements()) {
+                    ui.strong(format!("{} · {}", tl!("Reference"), reference));
+                    measured(ui, m);
+                    egui::ScrollArea::vertical().max_height(95.).show(ui, |ui| {
+                        for (channel, label) in Channel::ALL.into_iter().zip([tl!("Luma"), tl!("Red"), tl!("Green"), tl!("Blue")]) {
+                            let levels = preview.points().points(channel).iter().map(|[x, y]| format!("{x}→{y}")).collect::<Vec<_>>().join("  ");
+                            ui.label(format!("{label}  {levels}"));
+                        }
+                    });
+                }
                 if ui.button(tl!("Edit points and review again")).clicked() {
                     self.action = Some(Action::Revise);
                 }
@@ -165,6 +210,18 @@ impl CurvesDialog {
                         wake.request_repaint();
                     })?;
                     self.step = Step::Picking(rx);
+                }
+                Action::Reference => {
+                    if let Step::Review(mut consent) = previous {
+                        let result = self
+                            .frame
+                            .trim()
+                            .parse::<i64>()
+                            .map_err(|_| tl!("Enter a whole sequence frame.").to_owned())
+                            .and_then(|frame| consent.select_reference(&app.session, frame));
+                        self.error = result.err();
+                        self.step = Step::Review(consent);
+                    }
                 }
                 Action::Allow => {
                     if let Step::Review(consent) = previous {
