@@ -25,10 +25,18 @@ preview and approval. Choose the package again to review the new ranges.
    The sequence and each source show seconds and exact ticks. The first
    tick is included and the last is excluded.
    **Allow once and preview** permits private decoding of the two clips.
-   The package supplies softness, slant and horizontal mirroring. The editor
+   Adjust softness, slant and horizontal mirroring before approval.
+   **Reset to package settings** restores the package values and the midpoint.
+   Duration and alignment stay as chosen. The editor
    reads each clip at its own source time, including its handle.
 3. Inspect the three samples, labeled by frame offset from the start.
-   Quarter, half and three-quarter positions round down to whole frames.
+   Select a frame button to enlarge that sample. The defaults are quarter,
+   half and three-quarter positions rounded down to whole frames. Move
+   **Comparison frame offset** to any interior frame. The outer samples move
+   if needed to keep one earlier and one later. When settings differ, compare
+   package defaults (or saved settings for an edit) beside proposed settings.
+   Both use the proposed timing and the same source clocks. **Adjust settings
+   and review again** discards Apply access until you approve another preview.
    The counter advances per completed frame. **Stop preview** or cancel to discard the proposal. Cancellation is
    cooperative and may wait for a decoder. If the edit, selection, media
    status or file stamps change, reopen the review.
@@ -36,6 +44,34 @@ preview and approval. Choose the package again to review the new ranges.
    Audio stays untouched. Undo removes it in one step. Save and reopen normally.
    The project stores both clip IDs and the three parameters. Playback and
    export use the editor’s CPU wipe renderer without reopening the package.
+
+## Edit a saved WindowSweep
+
+Select the transition itself in the timeline and choose **Clip → Package
+Wipe…** again. Selecting the clips starts a new placement and never replaces
+an overlapping transition. Check the saved package ID, version and digest.
+Choose the same package file or its exact local library entry, including
+when several tools share a suite. Review the saved settings, adjust them
+or the timing, and allow a fresh preview. Apply keeps the transition ID
+and replaces that instance in one undo step. Redo restores the revision.
+
+If the package is missing or changed, playback and export still use the
+saved native transition. No package loads on project open. Restore the
+original package for review. Earlier wipes without a record, unsupported
+records, copies with new IDs and manually changed transitions or inputs
+stay native and cannot be adopted by package review. Undo the independent
+change or remove the transition and review a new placement if desired.
+
+New wipes carry a private version 1 JSON text parameter
+`craft_wipe_instance` capped at 2,048 bytes. It records package identity,
+transition and input IDs, timing, settings and two 64-bit change detectors
+covering the clips, resolved source paths, stamps, interpretation, media
+information and sequence settings. This conservative check can also refuse
+a renamed clip or moved source. It detects accidental edits and does not
+authenticate project files. The record contains no paths, package bytes,
+preview pixels or approval. File and library identities are checked before
+preview and again on Apply. Changing selection and returning to it also
+invalidates an open review.
 
 ## Limits
 

@@ -20,6 +20,7 @@ enum Action {
     Choose,
     Browse,
     Timing(Timing),
+    Revise,
     Allow,
     Stop,
 }
@@ -28,6 +29,7 @@ struct WipeDialog {
     sequence: filmcraft_engine::cue_plugin::Target,
     target: Result<Target, String>,
     timing: Timing,
+    focus: usize,
     step: Step,
     browser: Option<super::plugin_library::Ticket>,
     action: Option<Action>,
@@ -38,9 +40,10 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     super::plugin_library::begin(app, ctx);
     let sequence = filmcraft_engine::cue_plugin::Target::capture(&app.session)?;
     let target = Target::capture(&app.session);
+    let timing = target.as_ref().map(Target::timing).unwrap_or_default();
     super::dialogs::host(ctx).with(|host| {
         if host.get::<WipeDialog>().is_none() {
-            host.open(WipeDialog { sequence, target, timing: Timing::default(), browser: None, step: Step::Choose, action: None, error: None });
+            host.open(WipeDialog { sequence, target, timing, focus: 1, browser: None, step: Step::Choose, action: None, error: None });
         }
     });
     Ok(json!({"dialog":"plugin.wipe"}))
@@ -74,6 +77,10 @@ impl WipeDialog {
         }
         match &self.target {
             Ok(target) => {
+                if let Some(identity) = target.original() {
+                    ui.strong(tl!("Edit selected wipe · choose the original package"));
+                    ui.label(identity);
+                }
                 ui.strong(target.label());
             }
             Err(reason) => {
@@ -106,24 +113,56 @@ impl WipeDialog {
                 ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
+                let (wipe, offset) = consent.controls();
+                ui.add(egui::Slider::new(&mut wipe.softness, 0.000001..=1.0).max_decimals(6).text(tl!("Softness")));
+                ui.add(egui::Slider::new(&mut wipe.slant, -1.0..=1.0).text(tl!("Slant")));
+                ui.checkbox(&mut wipe.reverse, tl!("Mirror horizontally"));
+                ui.add(egui::Slider::new(offset, 1..=self.timing.frames - 2).text(tl!("Comparison frame offset")));
+                if ui.button(tl!("Reset to package settings")).clicked() {
+                    consent.reset();
+                }
                 ui.label(consent.settings());
                 ui.label(tl!("Read both clips over the listed ranges. Preview three frames of this track over black."));
                 if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
-            Step::Ready(_, textures) => {
-                ui.columns(3, |columns| {
-                    for ((col, texture), offset) in columns.iter_mut().zip(textures.iter()).zip(self.timing.offsets()) {
-                        col.label(tlf!("Frame +{offset}", offset));
-                        col.add(
-                            egui::Image::from_texture(texture)
-                                .max_size(egui::vec2(col.available_width(), 150.0))
-                                .alt_text(tlf!("Wipe at frame +{offset}", offset)),
-                        );
+            Step::Ready(preview, textures) => {
+                ui.label(preview.consent().settings());
+                let offsets = preview.consent().offsets();
+                ui.horizontal(|ui| {
+                    for (index, offset) in offsets.into_iter().enumerate() {
+                        ui.selectable_value(&mut self.focus, index, tlf!("Frame +{offset}", offset));
                     }
                 });
-                ui.label(tl!("Apply adds this wipe in one undo step. Audio stays unchanged."));
+                let offset = offsets[self.focus];
+                let image = |ui: &mut egui::Ui, index: usize, name: &str| {
+                    ui.label(name);
+                    if let Some(texture) = textures.get(index) {
+                        ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(ui.available_width(), 200.0)).alt_text(tlf!(
+                            "{name} at frame +{offset}",
+                            name,
+                            offset
+                        )));
+                    }
+                };
+                if preview.comparison().is_empty() {
+                    image(ui, self.focus, tl!("Reviewed wipe"));
+                } else {
+                    ui.columns(2, |cols| {
+                        let original = if preview.consent().editing() { tl!("Saved settings") } else { tl!("Package defaults") };
+                        image(&mut cols[0], self.focus + 3, original);
+                        image(&mut cols[1], self.focus, tl!("Proposed settings"));
+                    });
+                }
+                if ui.button(tl!("Adjust settings and review again")).clicked() {
+                    self.action = Some(Action::Revise);
+                }
+                ui.label(if preview.consent().editing() {
+                    tl!("Apply replaces only this wipe in one undo step.")
+                } else {
+                    tl!("Apply adds this wipe in one undo step. Audio stays unchanged.")
+                });
             }
             Step::Choose => {
                 ui.label(tl!("Choose a Wipe package for this edit."));
@@ -188,6 +227,11 @@ impl WipeDialog {
                         self.step = Step::Rendering(consent.preview(&app.session, move || wake.request_repaint())?);
                     }
                 }
+                Action::Revise => {
+                    if let Step::Ready(preview, _) = previous {
+                        self.step = Step::Review(Box::new(preview.revise()));
+                    }
+                }
                 Action::Stop => app.session.clear_plugin_review(),
             }
         }
@@ -216,10 +260,12 @@ impl WipeDialog {
                     let textures = preview
                         .samples()
                         .iter()
+                        .chain(preview.comparison())
                         .map(|(size, rgba)| {
                             ctx.load_texture("wipe sample", egui::ColorImage::from_rgba_unmultiplied(*size, rgba), egui::TextureOptions::LINEAR)
                         })
                         .collect();
+                    self.focus = 1;
                     self.step = Step::Ready(Box::new(preview), textures);
                 }
             }
@@ -250,7 +296,7 @@ impl StackDialog for WipeDialog {
             .ok_enabled(can_apply)
             .ok_reason(tl!("Review the proposed wipe first."))
             .show(ui, |ui, _, value| {
-                self.body(ui);
+                egui::ScrollArea::vertical().max_height(ui.available_height().min(520.0)).show(ui, |ui| self.body(ui));
                 *value = self.ready();
                 *value
             });
@@ -276,7 +322,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 tl!("Apply this wipe in the editor window.").to_owned()
             } else {
                 match preview.apply(&mut app.session) {
-                    Ok(()) => tl!("Added Package Wipe. Undo removes the transition.").to_owned(),
+                    Ok(()) => tl!("Applied Package Wipe. Undo restores the previous edit.").to_owned(),
                     Err(e) => e,
                 }
             };
