@@ -171,6 +171,34 @@ fn audio_chain_def() -> &'static EffectDef {
     })
 }
 
+// Package-only definition. Keep it out of the stock transition browser.
+pub const PACKAGE_WIPE: &str = "craft_wipe";
+
+pub fn package_wipe_def() -> &'static EffectDef {
+    static DEF: OnceLock<EffectDef> = OnceLock::new();
+    DEF.get_or_init(|| {
+        let mut params = vec![
+            fs("softness", "Softness", 0.15, (0.000001, 1.0), (0.000001, 1.0), "", 6),
+            fs("slant", "Slant", 0.2, (-1.0, 1.0), (-1.0, 1.0), "", 6),
+            b("mirror", "Mirror horizontally", false),
+        ];
+        for p in &mut params {
+            p.animatable = false;
+        }
+        EffectDef {
+            id: PACKAGE_WIPE,
+            name: "Package Wipe",
+            kind: EffectKind::VideoTransition,
+            category: &["Video Transitions", "Wipe"],
+            params,
+            intrinsic: false,
+            accelerated: false,
+            float32: true,
+            yuv: false,
+        }
+    })
+}
+
 pub const OPTICAL_STACK: &str = "optical_stack";
 pub const OPTICAL_STRENGTH: &str = "strength";
 
@@ -261,6 +289,7 @@ pub fn unpack_steps(s: &str) -> Option<Vec<[f32; 4]>> {
 impl EffectInstance {
     pub fn def(&self) -> Option<&'static EffectDef> {
         match self.effect.as_str() {
+            PACKAGE_WIPE => Some(package_wipe_def()),
             AUDIO_CHAIN => Some(audio_chain_def()),
             OPTICAL_STACK => Some(optical_stack_def()),
             _ => find_effect(&self.effect),

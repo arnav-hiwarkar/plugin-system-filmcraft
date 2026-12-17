@@ -80,7 +80,7 @@ pub fn preview(
     let tc = format_time(time, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
     let opts = RenderOptions { scale, ..Default::default() };
     let (w, h) = crate::output_size(seq, scale);
-    let request = LayerRequest { opts, want: LayerWant { tc: &tc, allow_region: false }, review: Some(review) };
+    let request = LayerRequest { opts, want: LayerWant { tc: &tc, allow_region: false }, review: Some(review), require_online: true };
     let layer = crate::item_layer_with_review(project, seq, item, time, sources, request)?;
     if cancelled() {
         return Err("Preview cancelled.".into());
@@ -151,6 +151,10 @@ pub fn checked_frame<T>(sources: &dyn SourceProvider, render: impl FnOnce(&dyn S
     impl SourceProvider for CheckedSources<'_> {
         fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
             self.original.source(item)
+        }
+
+        fn wipe_failure(&self, error: &str) {
+            self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Package Wipe: {error}"));
         }
 
         fn optical_failure(&self, clip: ClipId, error: &str) {

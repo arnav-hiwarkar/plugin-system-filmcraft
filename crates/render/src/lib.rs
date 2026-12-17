@@ -28,6 +28,7 @@ pub mod mixer;
 pub mod multicam;
 pub mod offline;
 pub mod optics;
+pub mod package_wipe;
 pub mod plan;
 pub mod preview;
 pub mod remix;
@@ -51,6 +52,10 @@ pub use image::Image;
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {
     fn source(&self, item: ItemId) -> Option<SharedSource>;
+
+    fn wipe_failure(&self, error: &str) {
+        log::warn!("FilmCraft package wipe: {error}");
+    }
 
     fn optical_failure(&self, clip: ClipId, error: &str) {
         log::warn!("FilmCraft optical stack on clip {}: {error}", clip.0);
@@ -266,6 +271,14 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
         }
         // transition covering t?
         if let Some(tr) = track.transitions.iter().find(|tr| tr.range().contains(t)) {
+            if tr.effect.effect == filmcraft_project::effect::PACKAGE_WIPE {
+                match package_wipe::frame(project, seq, tr, t, opts, sources, &filmcraft_media::cancel::cancelled) {
+                    Ok(image) => blend::composite(canvas.get(), &image, 1.0, Blend::Normal),
+                    Err(error) if !filmcraft_media::cancel::cancelled() => sources.wipe_failure(&error),
+                    Err(_) => {}
+                }
+                continue;
+            }
             let a = tr.from.and_then(|id| track.item(id)).filter(|i| i.enabled);
             let b = tr.to.and_then(|id| track.item(id)).filter(|i| i.enabled);
             // An adjustment layer has no picture of its own: in a transition it is the frame below
@@ -609,7 +622,7 @@ pub(crate) fn item_layer_ex(
     sources: &dyn SourceProvider,
     want: LayerWant<'_>,
 ) -> Option<Layer> {
-    match item_layer_with_review(project, seq, item, t, sources, LayerRequest { opts, want, review: None }) {
+    match item_layer_with_review(project, seq, item, t, sources, LayerRequest { opts, want, review: None, require_online: false }) {
         Ok(layer) => layer,
         Err(error) => {
             optics::report_failure(sources, item.id, &error);
@@ -622,6 +635,7 @@ struct LayerRequest<'a> {
     opts: RenderOptions,
     want: LayerWant<'a>,
     review: Option<optics::Review<'a>>,
+    require_online: bool,
 }
 
 fn item_layer_with_review(
@@ -632,13 +646,13 @@ fn item_layer_with_review(
     sources: &dyn SourceProvider,
     request: LayerRequest<'_>,
 ) -> Result<Option<Layer>, String> {
-    let LayerRequest { opts, want, review } = request;
+    let LayerRequest { opts, want, review, require_online } = request;
     let LayerWant { tc, allow_region } = want;
     let (w, h) = output_size(seq, opts.scale);
     // `mt`: where effects and Motion/Opacity are evaluated (differs from the shown frame's media
     // time inside a frame hold without Hold Filters).
     let mt = item.effect_time_at(t);
-    let optical = review.is_some() || (opts.effects && optics::enabled_on(item));
+    let optical = require_online || review.is_some() || (opts.effects && optics::enabled_on(item));
     let Some(src_size) = source_size(project, item.item) else {
         return if optical { Err("The optical clip's source size is unavailable.".into()) } else { Ok(None) };
     };
@@ -725,7 +739,7 @@ fn item_layer_with_review(
                     if filmcraft_media::cancel::cancelled() {
                         return Ok(None);
                     }
-                    if review.is_some() {
+                    if require_online || review.is_some() {
                         return Err(error.into());
                     }
                     optics::report_failure(sources, item.id, error);
