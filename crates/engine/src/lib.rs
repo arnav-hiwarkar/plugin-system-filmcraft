@@ -15,6 +15,8 @@ pub mod aaf_omf;
 pub mod audio_chain;
 pub mod autosave;
 pub mod captions;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod card_plugin;
 pub mod clip_ops;
 pub mod color;
 pub mod commands;
