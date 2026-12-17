@@ -1198,6 +1198,16 @@ impl PoolProvider {
 
 impl filmcraft_render::SourceProvider for PoolProvider {
     fn source(&self, item: ItemId) -> Option<SharedSource> {
+        self.resolve_source(item, self.full_res)
+    }
+
+    fn repair_source(&self, item: ItemId) -> Option<SharedSource> {
+        self.resolve_source(item, true)
+    }
+}
+
+impl PoolProvider {
+    fn resolve_source(&self, item: ItemId, full_res: bool) -> Option<SharedSource> {
         let allowed = self.own.as_ref().and_then(|sources| sources.allowed.as_ref());
         if allowed.is_some_and(|items| !items.contains(&item)) {
             return None;
@@ -1208,7 +1218,7 @@ impl filmcraft_render::SourceProvider for PoolProvider {
         let src = match own {
             Some(copy) => Some(copy.source),
             None if allowed.is_some() => None,
-            None if self.full_res => self.pool.full_res_source(&self.project, item, &*self.services),
+            None if full_res => self.pool.full_res_source(&self.project, item, &*self.services),
             None => self.pool.source_for(&self.project, item, &*self.services),
         };
         if let (Some(used), Some(media)) = (&self.used, media) {

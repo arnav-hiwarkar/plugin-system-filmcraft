@@ -376,6 +376,11 @@ struct JobProvider {
 }
 
 impl filmcraft_render::SourceProvider for JobProvider {
+    fn repair_source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
+        // Avoid monitor substitutes, including the damaged-frame slate.
+        self.inner.repair_source(item)
+    }
+
     fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
         let s = self.inner.pool.monitor_source(item, self.inner.source(item)?);
         Some(Arc::new(TimedSource(s, item)))

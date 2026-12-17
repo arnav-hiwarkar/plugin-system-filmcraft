@@ -105,7 +105,7 @@ fn resize(img: Image, w: usize, h: usize) -> Image {
 
 /// Effects that read other frames (skipped when rendering another frame for one of them).
 pub fn is_temporal(id: &str) -> bool {
-    matches!(id, "posterize_time" | "echo" | "warp_stabilizer" | "auto_reframe")
+    matches!(id, filmcraft_project::effect::PACKAGE_REPAIR | "posterize_time" | "echo" | "warp_stabilizer" | "auto_reframe")
 }
 
 /// Whether `item` has an enabled Auto Reframe on the sequence's aspect, with no mask. Rendering with

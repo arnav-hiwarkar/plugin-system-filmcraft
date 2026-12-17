@@ -32,6 +32,7 @@ pub mod package_wipe;
 pub mod plan;
 pub mod preview;
 pub mod remix;
+pub mod repair;
 pub mod scene;
 mod stretch;
 pub mod track;
@@ -52,6 +53,16 @@ pub use image::Image;
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {
     fn source(&self, item: ItemId) -> Option<SharedSource>;
+
+    /// Original media for a full-grid, online temporal window. Monitor proxies
+    /// and offline slates cannot stand in for the reviewed source.
+    fn repair_source(&self, item: ItemId) -> Option<SharedSource> {
+        self.source(item)
+    }
+
+    fn repair_failure(&self, clip: ClipId, error: &str) {
+        log::warn!("Temporal Repair on clip {}: {error}", clip.0);
+    }
 
     fn wipe_failure(&self, error: &str) {
         log::warn!("FilmCraft package wipe: {error}");
@@ -625,7 +636,13 @@ pub(crate) fn item_layer_ex(
     match item_layer_with_review(project, seq, item, t, sources, LayerRequest { opts, want, review: None, require_online: false }) {
         Ok(layer) => layer,
         Err(error) => {
-            optics::report_failure(sources, item.id, &error);
+            if repair::enabled(item).is_some() {
+                if !filmcraft_media::cancel::cancelled() && !filmcraft_media::pending::is_set() {
+                    sources.repair_failure(item.id, &error);
+                }
+            } else {
+                optics::report_failure(sources, item.id, &error);
+            }
             None
         }
     }
@@ -652,7 +669,8 @@ fn item_layer_with_review(
     // `mt`: where effects and Motion/Opacity are evaluated (differs from the shown frame's media
     // time inside a frame hold without Hold Filters).
     let mt = item.effect_time_at(t);
-    let optical = require_online || review.is_some() || (opts.effects && optics::enabled_on(item));
+    let repair_effect = repair::enabled(item).filter(|_| opts.effects);
+    let optical = repair_effect.is_some() || require_online || review.is_some() || (opts.effects && optics::enabled_on(item));
     let Some(src_size) = source_size(project, item.item) else {
         return if optical { Err("The optical clip's source size is unavailable.".into()) } else { Ok(None) };
     };
@@ -699,7 +717,9 @@ fn item_layer_with_review(
         // anything else takes the general path below, with the frame already fetched
         fetched = Some((src, frame, n));
     }
-    let mut layer = if optical {
+    let mut layer = if let Some(e) = repair_effect {
+        repair::frame(project, seq, item, t, repair::settings(item, e)?, sources, &filmcraft_media::cancel::cancelled)?.1
+    } else if optical {
         media_layer(project, seq, item, t, sources, MediaDecode { want, src_size, optical }).map_err(|error| error.to_string())?
     } else {
         let layer = match fetched {
@@ -733,6 +753,9 @@ fn item_layer_with_review(
         for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
             if filmcraft_media::cancel::cancelled() {
                 return Ok(None);
+            }
+            if e.effect == filmcraft_project::effect::PACKAGE_REPAIR {
+                continue;
             }
             if media_clip {
                 if let Err(error) = optics::apply_clip_effect(&mut layer, e, &cx, &seq.settings.color) {

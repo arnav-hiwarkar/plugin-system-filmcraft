@@ -199,6 +199,33 @@ pub fn package_wipe_def() -> &'static EffectDef {
     })
 }
 
+pub const PACKAGE_REPAIR: &str = "craft_repair";
+
+pub fn package_repair_def() -> &'static EffectDef {
+    static DEF: OnceLock<EffectDef> = OnceLock::new();
+    DEF.get_or_init(|| {
+        let mut params = vec![
+            fs("threshold", "Threshold", 0.2, (0.0, 131008.0), (0.0, 1.0), "", 6),
+            fs("tolerance", "Tolerance", 0.05, (0.0, 131008.0), (0.0, 1.0), "", 6),
+            fs("strength", "Strength", 1.0, (0.0, 1.0), (0.0, 1.0), "", 6),
+        ];
+        for p in &mut params {
+            p.animatable = false;
+        }
+        EffectDef {
+            id: PACKAGE_REPAIR,
+            name: "Temporal Repair",
+            kind: EffectKind::Video,
+            category: COLOR_CORR,
+            params,
+            intrinsic: false,
+            accelerated: false,
+            float32: true,
+            yuv: false,
+        }
+    })
+}
+
 pub const OPTICAL_STACK: &str = "optical_stack";
 pub const OPTICAL_STRENGTH: &str = "strength";
 
@@ -290,6 +317,7 @@ impl EffectInstance {
     pub fn def(&self) -> Option<&'static EffectDef> {
         match self.effect.as_str() {
             PACKAGE_WIPE => Some(package_wipe_def()),
+            PACKAGE_REPAIR => Some(package_repair_def()),
             AUDIO_CHAIN => Some(audio_chain_def()),
             OPTICAL_STACK => Some(optical_stack_def()),
             _ => find_effect(&self.effect),

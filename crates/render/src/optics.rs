@@ -153,6 +153,14 @@ pub fn checked_frame<T>(sources: &dyn SourceProvider, render: impl FnOnce(&dyn S
             self.original.source(item)
         }
 
+        fn repair_source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
+            self.original.repair_source(item)
+        }
+
+        fn repair_failure(&self, clip: ClipId, error: &str) {
+            self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Temporal Repair on clip {}: {error}", clip.0));
+        }
+
         fn wipe_failure(&self, error: &str) {
             self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Package Wipe: {error}"));
         }

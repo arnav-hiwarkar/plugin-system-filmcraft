@@ -139,6 +139,7 @@ pub(crate) struct Pipeline {
     #[cfg(target_os = "macos")]
     transfer_failed: std::sync::atomic::AtomicBool,
     gpu_requested: bool,
+    repair_window: bool,
     render_size: (usize, usize),
     cpu_used: std::sync::atomic::AtomicBool,
     pub seq: ItemId,
@@ -210,6 +211,11 @@ impl Pipeline {
     }
 
     pub(crate) fn render_batch_limit(&self, requested: i64) -> i64 {
+        // A 4K repair can retain 540 MiB of working pixels. Limit outer
+        // frame jobs before parallel decoding, never block a Rayon worker.
+        if self.repair_window {
+            return 1;
+        }
         let requested = requested.max(1);
         self.renderer.as_ref().map_or(requested, |pool| requested.min(i64::try_from(pool.capacity).unwrap_or(i64::MAX)))
     }
@@ -268,7 +274,29 @@ impl Pipeline {
             && geom.offset == (0, 0)
             && (w, h) == (r.width, r.height)
             && geom.content.is_none_or(|c| c == (w as usize, h as usize));
+        let mut pending = vec![seq];
+        let mut seen = std::collections::HashSet::new();
+        let mut repair_window = false;
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(sequence) = project.sequence(id) else { continue };
+            for clip in sequence.video_tracks.iter().flat_map(|track| &track.items) {
+                if clip.effects.iter().any(|e| e.enabled && e.effect == filmcraft_project::effect::PACKAGE_REPAIR) {
+                    repair_window = true;
+                    break;
+                }
+                if project.sequence(clip.item).is_some() {
+                    pending.push(clip.item);
+                }
+            }
+            if repair_window {
+                break;
+            }
+        }
         Ok(Pipeline {
+            repair_window,
             #[cfg(target_os = "macos")]
             surfaces: None,
             #[cfg(target_os = "macos")]
