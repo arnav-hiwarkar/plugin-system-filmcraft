@@ -266,6 +266,70 @@ fn reopen_reapprove_compare_and_retime_only_the_selected_instance() {
 }
 
 #[test]
+fn window_sweep_close_reopen_retires_preview_and_preserves_manual_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    let package = dir.path().join("wipe.craftplugin");
+    let tool = Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.window-sweep".into(),
+        version: [1, 0, 0],
+        title: "Window Sweep".into(),
+        command: Command::Wipe(Wipe { softness: 0.18, slant: 0.35, reverse: false }),
+    };
+    std::fs::write(&package, tool.pack().unwrap()).unwrap();
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    let project = dir.path().join("sweep.fcproj");
+    s.execute("file.saveAs", json!({"path":project})).unwrap();
+    select_wipe(&mut s);
+    let record = record_text(&s).to_owned();
+    let cut = Tick::from_units(1, 1);
+    let pixels = |s: &Session| s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8();
+    let saved = pixels(&s);
+    let mut edit = Target::capture(&s).unwrap().open(&mut s, Package::File(&package)).unwrap();
+    edit.controls().0.reverse = true;
+    let pending = render_review(&s, edit);
+    let reopen = |s: &mut Session| {
+        s.execute("file.closeProject", json!({})).unwrap();
+        assert!(s.plugin_review_status().is_none());
+        s.execute("file.open", json!({"path":project})).unwrap();
+        select_wipe(s);
+        assert!(s.plugin_review_status().is_none());
+    };
+    reopen(&mut s);
+    assert!(pending.apply(&mut s).is_err());
+    std::fs::remove_file(&package).unwrap();
+    let target = Target::capture(&s).unwrap();
+    assert!(target.open(&mut s, Package::File(&package)).is_err());
+    replacement(&package, &tool.id, [1, 1, 0]);
+    assert!(target.open(&mut s, Package::File(&package)).is_err());
+    assert_eq!(record_text(&s), record);
+    assert_eq!(pixels(&s), saved);
+    let update = target.open_update(&mut s, Package::File(&package)).unwrap();
+    let pending = render_review(&s, update);
+    let id = s.active_sequence().unwrap().video_tracks[0].transitions[0].id;
+    s.execute("sequence.setTransition", json!({"transition":id.0,"params":{"mirror":true}})).unwrap();
+    let manual = pixels(&s);
+    assert_ne!(manual, saved);
+    assert!(pending.apply(&mut s).is_err());
+    s.execute("file.save", json!({})).unwrap();
+    reopen(&mut s);
+    assert!(Target::capture(&s).is_err());
+    assert_eq!(record_text(&s), record);
+    assert_eq!(pixels(&s), manual);
+    s.edit_sequence("Remove the optional record", |q, _, _| {
+        q.video_tracks[0].transitions[0].effect.params.remove("craft_wipe_instance").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("file.save", json!({})).unwrap();
+    reopen(&mut s);
+    assert!(Target::capture(&s).is_err());
+    assert!(!s.active_sequence().unwrap().video_tracks[0].transitions[0].effect.params.contains_key("craft_wipe_instance"));
+    assert_eq!(pixels(&s), manual);
+}
+
+#[test]
 fn selection_round_trip_or_replaced_package_cannot_commit_a_preview() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = scene(dir.path());
@@ -550,6 +614,9 @@ fn future_records_and_inconsistent_clocks_remain_native() {
     let pixels = s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8();
     for text in [
         saved.replace(r#""schema":2"#, r#""schema":3,"future":true"#),
+        saved.replace("studio.example.wipe-test", "studio..wipe-test"),
+        saved.replace(r#""digest":""#, r#""digest":"!"#),
+        saved.replace(r#""version":[1,0,0]"#, r#""version":[4294967296,0,0]"#),
         saved.replace(r#""numerator":25"#, r#""numerator":24"#),
         saved.replace(&format!(r#""ticks_per_frame":{}"#, s.sequence_rate().frame_duration().0), r#""ticks_per_frame":1"#),
         saved.replace(r#""schema":2"#, r#""schema":1"#),
@@ -563,6 +630,11 @@ fn future_records_and_inconsistent_clocks_remain_native() {
             let path = dir.path().join("future.fcproj");
             s.execute("file.saveAs", json!({"path":path})).unwrap();
             let mut reopened = Session::default();
+            reopened.execute("file.open", json!({"path":path})).unwrap();
+            select_wipe(&mut reopened);
+            assert!(Target::capture(&reopened).is_err());
+            reopened.execute("file.save", json!({})).unwrap();
+            reopened.execute("file.closeProject", json!({})).unwrap();
             reopened.execute("file.open", json!({"path":path})).unwrap();
             assert_eq!(record_text(&reopened), text);
             assert!(reopened.plugin_review_status().is_none());

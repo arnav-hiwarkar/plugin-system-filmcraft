@@ -42,6 +42,16 @@ impl Session {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn valid_saved_identity(id: &str, digest: &str) -> bool {
+    id.len() <= 64
+        && id.contains('.')
+        && id.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+        && id.split('.').all(|part| part.starts_with(|c: char| c.is_ascii_alphanumeric()) && part.ends_with(|c: char| c.is_ascii_alphanumeric()))
+        && digest.len() == 64
+        && digest.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub enum Package<'a> {
     File(&'a std::path::Path),
     Library(&'a crate::library::Entry),

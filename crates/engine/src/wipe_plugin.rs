@@ -292,9 +292,6 @@ impl Target {
                     && offer.tool.schema == "craft.tool.1"
                     && candidate.id == saved.id
                     && candidate.version > saved.version
-                    && saved.version.iter().all(|&part| u32::try_from(part).is_ok())
-                    && saved.digest.len() == 64
-                    && saved.digest.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
                     && candidate.digest != saved.digest
             }) {
                 s.clear_plugin_review();

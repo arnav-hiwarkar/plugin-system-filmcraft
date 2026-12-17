@@ -32,13 +32,13 @@ impl Timebase {
 #[serde(deny_unknown_fields)]
 pub(super) struct Identity {
     pub id: String,
-    pub version: [u64; 3],
+    pub version: [u32; 3],
     pub digest: String,
 }
 
 impl Identity {
     pub fn read(status: &crate::PluginReviewStatus) -> Self {
-        Self { id: status.id.clone(), version: status.version.map(|v| v as u64), digest: status.digest.clone() }
+        Self { id: status.id.clone(), version: status.version, digest: status.digest.clone() }
     }
     pub fn check(&self, source: &Source) -> Result<(), String> {
         let status = source.current()?;
@@ -206,9 +206,7 @@ impl Record {
         if record.track != track
             || Some(record.sequence) != s.state.active_sequence
             || !(3..=i64::from(i32::MAX)).contains(&record.timing.frames)
-            || record.package.id.is_empty()
-            || record.package.digest.is_empty()
-            || record.package.id.chars().chain(record.package.digest.chars()).any(char::is_control)
+            || !crate::plugin_review::valid_saved_identity(&record.package.id, &record.package.digest)
             || !record.matches(tr)?
         {
             return Err(CHANGED.into());

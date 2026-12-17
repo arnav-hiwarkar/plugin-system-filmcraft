@@ -74,6 +74,13 @@ preview pixels or approval. File and library identities are checked before
 preview and again on Apply. Changing selection and returning to it also
 invalidates an open review.
 
+Closing the project discards a pending preview. After reopening, a
+missing package, a malformed package identity or an absent or newer
+editing record leaves the native wipe playable. Saving again keeps any
+unrecognized record intact. If you change a native control in Effect
+Controls, the changed wipe stays in the project and package editing and
+updates stop until you restore the recorded settings.
+
 Version 2 also stores the exact sequence frame rate as a numerator and
 denominator, ticks per second and the native duration of one frame in ticks.
 FilmCraft checks all four against the sequence before package review. A

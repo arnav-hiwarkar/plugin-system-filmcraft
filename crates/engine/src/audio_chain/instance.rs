@@ -67,15 +67,7 @@ impl Saved {
             return Err(format!("Audio record v{} needs a newer FilmCraft. Keep the native sound or review a replacement.", header.schema));
         }
         let saved: Self = serde_json::from_str(text).map_err(|_| UNKNOWN)?;
-        if saved.schema != SCHEMA
-            || saved.wet > 100
-            || saved.id.len() > 64
-            || !saved.id.contains('.')
-            || saved.id.split('.').any(|part| !part.starts_with(|c: char| c.is_ascii_alphanumeric()) || !part.ends_with(|c: char| c.is_ascii_alphanumeric()))
-            || !saved.id.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
-            || saved.digest.len() != 64
-            || !saved.digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
+        if saved.schema != SCHEMA || saved.wet > 100 || !crate::plugin_review::valid_saved_identity(&saved.id, &saved.digest) {
             return Err(UNKNOWN.into());
         }
         Ok(Some(saved))
