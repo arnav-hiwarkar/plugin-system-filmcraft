@@ -117,7 +117,7 @@ pub(super) fn close_dialogue(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if let Some(index) = app.forms.forms.iter().position(|entry| entry.key == "dialogue") {
         let mut entry = app.forms.forms.remove(index);
         super::dialogs::host(ctx).with(|host| {
-            host.close_by_id(entry.id);
+            host.cancel_by_id(ctx, entry.id);
             let _ = host.take_by_id::<HostedParamDialog>(entry.id);
         });
         entry.owner.closed(app, false);
@@ -130,6 +130,13 @@ pub(crate) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.forms.serial = forms.serial;
     let dialogs = super::dialogs::host(ctx);
     forms.forms.retain_mut(|entry| {
+        // Leave Dialogue intact behind Save Changes, including its pending answer.
+        #[cfg(not(target_arch = "wasm32"))]
+        if entry.key == "dialogue"
+            && (app.save_prompt.is_some() || app.quit_confirmed || app.plugin_window.as_ref().is_some_and(|(epoch, _)| *epoch != app.session.document_epoch))
+        {
+            return true;
+        }
         let mut action_close = false;
         let mut path = None;
         let mut accepted = None;

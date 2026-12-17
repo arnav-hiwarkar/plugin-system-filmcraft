@@ -282,6 +282,9 @@ pub struct FilmcraftApp {
     /// The open hosted forms.
     pub(crate) forms: panels::command_forms::OpenForms,
     #[cfg(not(target_arch = "wasm32"))]
+    // Retain the owning window for hidden ticks and eframe's context-free on_exit.
+    pub(crate) plugin_window: Option<(u64, egui::Context)>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) plugin_browser: Option<panels::plugin_library::Browser>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) picture_write: Option<filmcraft_engine::picture_plugin::Publication>,

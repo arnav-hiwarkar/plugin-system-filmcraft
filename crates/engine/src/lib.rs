@@ -848,12 +848,21 @@ impl Default for Session {
 impl Session {
     /// Replacing a document invalidates all outstanding work and its backing revision.
     fn begin_document(&mut self) {
+        self.retire_plugin_work();
         self.project_instance = Arc::new(());
         self.document_epoch = self.document_epoch.wrapping_add(1);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.folder = None;
         }
+    }
+
+    /// Revoke the import and invalidate even unconsented targets on confirmed exit.
+    /// Applied effects, history and independent render jobs belong to the host.
+    pub fn retire_plugin_work(&mut self) {
+        self.clear_plugin_review();
+        self.advance_plugin_selection();
+        self.plugin_frame_epoch = self.plugin_frame_epoch.wrapping_add(1);
     }
 
     pub fn new(services: Arc<dyn Services>) -> Self {
@@ -980,6 +989,7 @@ impl Session {
     /// Clean shutdown: flush and stop the worker. Unsaved changes stay in the journal (offered on
     /// the next launch); otherwise the session's journal directory is removed.
     pub fn shutdown(&mut self) {
+        self.retire_plugin_work();
         self.sync_persistence();
         if let Some(p) = self.persistence.take() {
             p.close();

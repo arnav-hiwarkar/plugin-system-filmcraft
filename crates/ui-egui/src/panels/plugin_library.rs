@@ -17,10 +17,34 @@ use std::sync::{
 const KEY: &str = "plugin.library";
 
 pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    sync_document(app);
+    dismiss(app, ctx);
+    app.plugin_window = Some((app.session.document_epoch, ctx.clone()));
+}
+
+/// Run outside the dialog host lock, before any owner can consume an answer.
+/// A new review opened in the same pass gets its own epoch in begin().
+pub(crate) fn sync_document(app: &mut FilmcraftApp) {
+    if let Some((_, ctx)) = app.plugin_window.take_if(|(epoch, _)| app.quit_confirmed || *epoch != app.session.document_epoch) {
+        dismiss(app, &ctx);
+        super::delivery_plugin::forget_restore(&ctx);
+        ctx.request_repaint();
+    }
+}
+
+// Cancel synchronously and drain each typed answer. A deferred close
+// needs another paint and can otherwise hit a newly opened dialog.
+fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    // Publication lives outside the hosted dialog. Never poll it to dispose
+    // of a stage: polling a current result can perform the final link.
+    if let Some(job) = app.picture_write.take() {
+        job.cancel();
+    }
     app.session.clear_plugin_review();
+    app.forget_plugin_pick(ctx);
     app.plugin_browser = None;
     super::dialogs::host(ctx).with(|host| {
-        host.close_by_id(dialog_id(KEY));
+        host.cancel_by_id(ctx, dialog_id(KEY));
         let _ = host.take::<Browser>();
     });
     super::command_forms::close_dialogue(app, ctx);
@@ -140,13 +164,15 @@ pub(super) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::dialogs::host(ctx).with(|host| {
         let _ = host.take::<Browser>();
         if let Some(browser) = app.plugin_browser.take() {
-            host.close_by_id(dialog_id(KEY));
+            host.cancel_by_id(ctx, dialog_id(KEY));
+            let _ = host.take::<Browser>();
             host.open(browser);
             ctx.request_repaint();
         }
         if let Some(browser) = host.get_mut::<Browser>() {
             if browser.owner.upgrade().is_none() {
-                host.close_by_id(dialog_id(KEY));
+                host.cancel_by_id(ctx, dialog_id(KEY));
+                let _ = host.take::<Browser>();
             } else if let Err(error) = browser.update(app, ctx) {
                 browser.error = Some(error);
                 ctx.request_repaint();

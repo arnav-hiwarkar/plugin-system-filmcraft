@@ -127,6 +127,19 @@ fn check_keyed_optics(version: u8) {
     fresh.execute("file.open", json!({"path":saved})).unwrap();
     assert_eq!(effects(&fresh), applied);
     assert!(fresh.plugin_review_status().is_none());
+
+    if version == 7 {
+        // Reuse the same session and clip IDs. The applied effect survives
+        // Save, while a new, unapplied review cannot cross the reopen.
+        s.import_plugin_for_review(&std::fs::read(&path).unwrap()).unwrap();
+        s.execute("file.save", json!({})).unwrap();
+        assert!(s.plugin_review_status().is_some());
+        s.execute("file.closeProject", json!({})).unwrap();
+        assert!(s.plugin_review_status().is_none());
+        s.execute("file.open", json!({"path":saved})).unwrap();
+        assert_eq!(effects(&s), applied);
+        assert!(s.plugin_review_status().is_none());
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -158,4 +171,28 @@ fn failed_card_open_retires_a_library_grade() {
     enabled.check(&s).unwrap();
     assert!(CardPackage::from_entry(&mut s, &entry).is_err());
     assert!(enabled.check(&s).is_err());
+}
+
+#[test]
+fn review_survives_save_and_refusal_but_never_a_document_boundary() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.fcproj");
+    let package = Package::encode("org.example.glow", [0, 1, 0], SDK_PIN, &["exact", "EC255", "PC255"]).unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Original","width":320,"height":180})).unwrap();
+    let status = s.import_plugin_for_review(package.bytes()).unwrap();
+    assert!(s.execute("file.closeProject", json!({})).is_err());
+    assert!(s.execute("file.open", json!({"path":path})).is_err());
+    assert_eq!(s.plugin_review_status().as_ref(), Some(&status));
+    s.execute("file.saveAs", json!({"path":path})).unwrap();
+    assert_eq!(s.plugin_review_status(), Some(status));
+    for (command, params) in [("file.open", json!({"path":path})), ("file.newProject", json!({})), ("file.closeProject", json!({}))] {
+        s.execute(command, params).unwrap();
+        assert!(s.plugin_review_status().is_none(), "{command}");
+        s.import_plugin_for_review(package.bytes()).unwrap();
+    }
+    s.shutdown();
+    assert!(s.plugin_review_status().is_none());
 }

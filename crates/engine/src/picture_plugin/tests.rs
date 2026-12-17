@@ -87,6 +87,23 @@ fn one_review_one_new_file_no_document_edit() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "package and private stage");
         job
     };
+    // A completed private stage cannot be adopted after shutdown even if
+    // the project and playhead have not moved.
+    let mut quitting = session();
+    let pending = ready(&mut quitting);
+    quitting.shutdown();
+    assert!(pending.ticket.is_cancelled());
+    assert!(pending.poll(&quitting).unwrap().is_err());
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let mut closing = session();
+    let pending = ready(&mut closing);
+    closing.execute("file.closeProject", serde_json::json!({"force":true})).unwrap();
+    assert!(pending.ticket.is_cancelled());
+    drop(pending);
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     let stale = ready(&mut s);
     s.set_playhead(s.sequence_rate().tick_of(4));
     assert!(stale.poll(&s).unwrap().is_err());

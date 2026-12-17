@@ -78,6 +78,8 @@ impl FilmcraftApp {
             history_prompt: None,
             forms: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            plugin_window: None,
+            #[cfg(not(target_arch = "wasm32"))]
             plugin_browser: None,
             #[cfg(not(target_arch = "wasm32"))]
             picture_write: None,
@@ -325,6 +327,13 @@ impl FilmcraftApp {
         }
     }
 
+    pub(crate) fn confirm_quit(&mut self) {
+        self.quit_confirmed = true;
+        self.session.retire_plugin_work();
+        #[cfg(not(target_arch = "wasm32"))]
+        panels::plugin_library::sync_document(self);
+    }
+
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
     }
@@ -429,6 +438,8 @@ impl FilmcraftApp {
         // the last UI time (which is stale there), so `now()` never runs behind the host clock.
         self.ui_clock = self.ui_clock.max(ctx.input(|i| i.time));
         // a native file dialog's answer first, so the panels draw what it chose (#260)
+        #[cfg(not(target_arch = "wasm32"))]
+        panels::plugin_library::sync_document(self);
         self.poll_native_dialog(ctx);
         // A monitor sets its scrub flag only while it paints a picture. Drop it once the drag has
         // ended, so a monitor that stopped painting (hidden, no picture) cannot hold thumbnails back.
@@ -448,6 +459,8 @@ impl FilmcraftApp {
         self.logic_background(ctx, now);
         self.logic_session_events();
         self.logic_os_requests(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        panels::plugin_library::sync_document(self);
         self.advance_playback(ctx);
         // Help's example plays in its private monitor while that shows in Source.
         if panels::script::with_example_monitor(self, |preview| preview.advance_source_playback(ctx)).is_none() {
@@ -555,6 +568,7 @@ impl eframe::App for FilmcraftApp {
     /// Shut the session down so its recovery journal is flushed or removed, and start an
     /// update that waits for the exit.
     fn on_exit(&mut self) {
+        self.confirm_quit();
         self.cancel_control();
         self.remember_layout();
         self.keep_timeline_setup(false, true);

@@ -739,7 +739,7 @@ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest)
         // (`FilmcraftApp::start_resize`) and it never reaches this table.
         "app.quit" => {
             // scripted quits don't wait on the save prompt; unsaved changes stay in the recovery journal
-            app.quit_confirmed = true;
+            app.confirm_quit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ok(Value::Null)
         }

@@ -332,9 +332,13 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     });
 }
 
+pub(super) fn forget_restore(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<Arc<Restore>>(undo_key()));
+}
+
 pub(super) fn dismiss(ctx: &egui::Context) {
     super::dialogs::host(ctx).with(|h| {
-        h.close_by_id(dialog_id(KEY));
+        h.cancel_by_id(ctx, dialog_id(KEY));
         let _ = h.take::<Dialog>();
     });
 }

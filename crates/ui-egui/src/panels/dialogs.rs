@@ -129,30 +129,28 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if std::mem::take(&mut app.offer_recovery) {
         super::recovery::offer(app, ctx);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    super::plugin_library::sync_document(app);
     command_forms::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::audio_chain::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::cue_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::curves_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::repair_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::delivery_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::wipe_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::quiet_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::grade_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::card_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::picture_plugin::pump(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
-    super::plugin_library::pump(app, ctx);
     super::save_prompts::pump(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Both a form and a Save Changes answer can replace the document.
+        super::plugin_library::sync_document(app);
+        if app.save_prompt.is_none() && !app.quit_confirmed {
+            super::audio_chain::pump(app, ctx);
+            super::cue_plugin::pump(app, ctx);
+            super::curves_plugin::pump(app, ctx);
+            super::repair_plugin::pump(app, ctx);
+            super::delivery_plugin::pump(app, ctx);
+            super::wipe_plugin::pump(app, ctx);
+            super::quiet_plugin::pump(app, ctx);
+            super::grade_plugin::pump(app, ctx);
+            super::card_plugin::pump(app, ctx);
+            super::picture_plugin::pump(app, ctx);
+            super::plugin_library::pump(app, ctx);
+        }
+    }
     command_forms::colors(app, ctx);
     super::marker_properties::poll(app, ctx);
     super::custom_colors::poll(app, ctx);
@@ -169,4 +167,6 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::monitor_view::poll_guides(app, ctx);
     super::workspaces::dialogs(app, ctx);
     super::misc::history_dialogs(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    super::plugin_library::sync_document(app);
 }

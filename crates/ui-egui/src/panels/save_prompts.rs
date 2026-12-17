@@ -151,7 +151,11 @@ pub(crate) fn waiting_to_create(app: &FilmcraftApp, request: &Arc<new_project::R
 
 /// Holds a window close until the save decision is answered.
 pub(crate) fn intercept_quit(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
-    if app.quit_confirmed || !app.session.is_dirty() {
+    if app.quit_confirmed {
+        return false;
+    }
+    if !app.session.is_dirty() {
+        app.confirm_quit();
         return false;
     }
     if !app.save_prompt.as_ref().is_some_and(|p| p.after == After::Quit) {
@@ -180,7 +184,7 @@ fn finish(app: &mut FilmcraftApp, ctx: &egui::Context, after: After, discard: bo
             {
                 app.ui.status = e.to_string();
             }
-            app.quit_confirmed = true;
+            app.confirm_quit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }

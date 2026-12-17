@@ -328,7 +328,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
 pub(super) fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
     stop_output(app, ctx);
     super::dialogs::host(ctx).with(|host| {
-        host.close_by_id(dialog_id("plugin.quiet"));
+        host.cancel_by_id(ctx, dialog_id("plugin.quiet"));
         let _ = host.take::<QuietDialog>();
     });
 }

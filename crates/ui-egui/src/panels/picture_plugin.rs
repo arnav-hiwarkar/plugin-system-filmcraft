@@ -40,6 +40,8 @@ struct Dialog {
     writing: bool,
 }
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    // A replacement and the next Snapshot command can share a control tick.
+    super::plugin_library::sync_document(app);
     if app.synthetic_pass || app.picture_write.is_some() {
         return Err(tl!("Open QOI Snapshot in the editor after the current export finishes.").into());
     }
@@ -283,7 +285,63 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
 
 pub(super) fn dismiss(ctx: &egui::Context) {
     super::dialogs::host(ctx).with(|h| {
-        h.close_by_id(dialog_id(KEY));
+        h.cancel_by_id(ctx, dialog_id(KEY));
         let _ = h.take::<Dialog>();
     });
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::panels::{dialogs, plugin_library, save_prompts};
+    use filmcraft_engine::{Session, library::Route};
+
+    #[test]
+    fn cancel_quit_keeps_snapshot_and_replacement_closes_it_and_its_browser() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut session = Session::default();
+        session.execute("file.newSequence", json!({"width":128,"height":72,"fps":24})).unwrap();
+        let mut app = FilmcraftApp::new(session, &ctx);
+        let host = dialogs::host(&ctx);
+        open(&mut app, &ctx).unwrap();
+        assert!(save_prompts::intercept_quit(&mut app, &ctx));
+        let prompt = app.save_prompt.as_ref().unwrap().id;
+        host.with(|h| h.cancel_by_id(&ctx, prompt));
+        save_prompts::pump(&mut app, &ctx);
+        assert!(app.save_prompt.is_none() && !app.quit_confirmed);
+        pump(&mut app, &ctx);
+        assert!(host.with(|h| h.get::<Dialog>().is_some()));
+        // Reopening immediately must not inherit the previous owner's Cancel.
+        open(&mut app, &ctx).unwrap();
+        pump(&mut app, &ctx);
+        assert!(host.with(|h| h.get::<Dialog>().is_some()));
+        let _ticket = plugin_library::Ticket::open(&mut app, Route::Snapshot);
+        plugin_library::pump(&mut app, &ctx);
+        assert!(host.with(|h| h.get::<plugin_library::Browser>().is_some()));
+        app.pick(PickRequest::folder("plugin.library"), |_, _| panic!("retired picker answered")).unwrap();
+        app.session.execute("file.newProject", json!({"force":true})).unwrap();
+        plugin_library::sync_document(&mut app);
+        assert!(!app.pending_pick());
+        host.with(|h| {
+            assert!(h.get::<Dialog>().is_none());
+            assert!(h.get::<plugin_library::Browser>().is_none());
+            assert!(h.take::<Dialog>().is_none());
+        });
+    }
+
+    #[test]
+    fn clean_quit_dismisses_snapshot_without_another_paint() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut session = Session::default();
+        session.execute("file.newSequence", json!({"width":128,"height":72,"fps":24})).unwrap();
+        session.saved_revision = session.revision;
+        let mut app = FilmcraftApp::new(session, &ctx);
+        open(&mut app, &ctx).unwrap();
+        app.pick(PickRequest::save("export"), |_, _| {}).unwrap();
+        assert!(!save_prompts::intercept_quit(&mut app, &ctx));
+        assert!(app.pending_pick());
+        assert!(dialogs::host(&ctx).with(|h| h.get::<Dialog>().is_none()));
+    }
 }

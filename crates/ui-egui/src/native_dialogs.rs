@@ -42,6 +42,8 @@ enum Submission {
 
 /// The pick the app waits for: its request until the host's `Files` has it, then its ticket.
 pub(crate) struct PendingDialog {
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin: bool,
     request: Option<Submission>,
     id: Option<PickId>,
     then: Continuation,
@@ -81,7 +83,16 @@ impl FilmcraftApp {
         if self.pending_pick() {
             return Err(tl!("A file dialog is already open").into());
         }
-        self.native_dialog = Some(PendingDialog { request: Some(submission), id: None, then, handles: None });
+        #[cfg(not(target_arch = "wasm32"))]
+        let plugin = matches!(&submission, Submission::Pick(r) if r.purpose.starts_with("plugin.") || r.purpose == "dialogue");
+        self.native_dialog = Some(PendingDialog {
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin,
+            request: Some(submission),
+            id: None,
+            then,
+            handles: None,
+        });
         Ok(json!({"dialog": "open"}))
     }
 
@@ -89,6 +100,18 @@ impl FilmcraftApp {
     pub fn pick_ui(&mut self, request: PickRequest, then: impl FnOnce(&mut FilmcraftApp, Picked) + Send + 'static) {
         if let Err(e) = self.pick(request, then) {
             self.ui.status = e;
+        }
+    }
+
+    /// A retired review cannot hold input or report a late picker failure.
+    /// Keep project saves and independent export destinations in the slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forget_plugin_pick(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.native_dialog.take_if(|pending| pending.plugin)
+            && let Some(id) = pending.id
+            && let Some(host) = craft::host::Host::try_of_ctx(ctx)
+        {
+            host.files().forget(id);
         }
     }
 

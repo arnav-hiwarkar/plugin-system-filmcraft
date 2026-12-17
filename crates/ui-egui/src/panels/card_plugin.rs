@@ -271,7 +271,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
 
 pub(super) fn dismiss(ctx: &egui::Context) {
     super::dialogs::host(ctx).with(|host| {
-        host.close_by_id(dialog_id("plugin.card"));
+        host.cancel_by_id(ctx, dialog_id("plugin.card"));
         let _ = host.take::<CardDialog>();
     });
 }
