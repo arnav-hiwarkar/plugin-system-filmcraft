@@ -1,6 +1,6 @@
 # Generate Loop
 
-1. Open a sequence with an unlocked video track. Show the destination bin in the Project panel.
+1. Open a sequence with an unlocked video track. Select the destination bin in the Project panel. With no bin selected or with media selected, the current Project view supplies the bin.
 2. Choose **Clip → Generate Loop…** (`plugin.generateLoop`). Choose a local
    `.craftplugin` file or **Browse local plug-ins…** and select a loop.
 3. Check the sequence size and frame rate, bin, package ID, version, digest,

@@ -36,9 +36,18 @@ struct LoopDialog {
     error: Option<String>,
 }
 
+fn destination(app: &FilmcraftApp) -> filmcraft_project::BinId {
+    if app.session.state.project_selection.is_empty()
+        && let Some(id) = app.ui.project_panel.selected_bin
+    {
+        return filmcraft_project::BinId(id);
+    }
+    app.import_bin()
+}
+
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
     super::plugin_library::begin(app, ctx);
-    let target = Target::capture(&app.session, app.import_bin())?;
+    let target = Target::capture(&app.session, destination(app))?;
     super::dialogs::host(ctx).with(|host| {
         host.open(LoopDialog { target, step: Step::Choose, frame: 0, frames: 0, browser: None, action: None, error: None });
     });
@@ -47,7 +56,7 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
 
 impl LoopDialog {
     fn ready(&self) -> bool {
-        matches!(&self.step,Step::Ready(preview,_) if preview.frame()==self.frame) && self.action.is_none()
+        matches!(&self.step, Step::Ready(preview, _) if preview.frame() == self.frame) && self.action.is_none()
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -120,7 +129,7 @@ impl LoopDialog {
         if matches!(self.step, Step::Stale) {
             return Ok(());
         }
-        let bin = app.import_bin();
+        let bin = destination(app);
         if let Err(e) = self.target.check(&app.session, bin) {
             self.step = Step::Stale;
             self.action = None;
@@ -252,9 +261,12 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
             app.ui.status = if app.synthetic_pass {
                 tl!("Apply this loop in the editor window.").to_owned()
             } else {
-                let bin = app.import_bin();
+                let bin = destination(app);
                 match preview.apply(&mut app.session, bin) {
-                    Ok(_) => tl!("Added the loop to the bin. Undo removes it.").to_owned(),
+                    Ok(_) => {
+                        app.ui.project_panel.selected_bin = None;
+                        tl!("Added the loop to the bin. Undo removes it.").to_owned()
+                    }
                     Err(e) => e,
                 }
             };
