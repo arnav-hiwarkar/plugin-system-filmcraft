@@ -34,7 +34,7 @@ filmcraft-time = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3e9436eb6d8ad182aca93e619457a20e9f7fa61b" }
+craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "8a57220ebfaaa4209a4ac7197653ea15cc883916" }
 # pthread_set_qos_class_self_np for background job threads (thread_priority; MIT OR Apache-2.0,
 # already in the lockfile)
 libc = "0.2"
