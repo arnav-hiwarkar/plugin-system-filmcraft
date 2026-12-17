@@ -102,12 +102,15 @@ impl AudioDialog {
                     }
                 });
                 ui.add(egui::Slider::new(&mut self.wet, 0..=100).suffix("%").text(tl!("Wet")));
+                if ui.add_enabled(self.wet != 100, egui::Button::new(tl!("Reset Wet to 100%"))).clicked() {
+                    self.wet = 100;
+                }
                 if consent.is_spectrum() {
                     ui.label(tl!(
                         "Read this entire clip privately for spectrum analysis and listening. Apply replaces its audio chain once. No media file is written."
                     ));
                 } else {
-                    ui.label(tl!("Read up to two seconds of this clip for a private waveform preview. Apply can replace its audio chain once for the entire clip. No audio leaves the editor."));
+                    ui.label(tl!("Read the first two seconds or less for private waveforms and listening. Apply replaces the chain on the entire clip. No media file is written."));
                 }
                 if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
@@ -119,23 +122,23 @@ impl AudioDialog {
                 let seconds = format!("{:.2}", preview.seconds);
                 if consent.is_spectrum() {
                     ui.label(tlf!("Entire clip · {seconds} s before effects and gain", seconds));
-                    if self.listening.is_some() {
-                        if ui.button(tl!("Stop audition")).clicked() {
-                            self.action = Some(Action::Silence);
-                        }
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button(tl!("Listen to source")).clicked() {
-                            self.action = Some(Action::Listen(false));
-                        }
-                        if ui.button(tl!("Listen to mix")).clicked() {
-                            self.action = Some(Action::Listen(true));
-                        }
-                    });
                 } else {
                     ui.label(tlf!("First {seconds} s · linear peaks before clip effects and gain", seconds));
                 }
+                if self.listening.is_some() {
+                    if ui.button(tl!("Stop audition")).clicked() {
+                        self.action = Some(Action::Silence);
+                    }
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(tl!("Listen to source")).clicked() {
+                        self.action = Some(Action::Listen(false));
+                    }
+                    if ui.button(tl!("Listen to mix")).clicked() {
+                        self.action = Some(Action::Listen(true));
+                    }
+                });
                 let scale = preview.before.iter().chain(&preview.after).copied().fold(1.0f32, f32::max);
                 waveform(ui, tl!("Source"), &preview.before, scale);
                 waveform(ui, tl!("With chain"), &preview.after, scale);
@@ -189,7 +192,8 @@ impl AudioDialog {
             ctx.request_repaint();
             if let Action::Listen(processed) = action {
                 if let Step::Ready(preview, _) = &self.step {
-                    match listen(app, ctx, preview, processed) {
+                    let audio = preview.audition(&app.session)?;
+                    match listen(app, ctx, audio, preview.seconds, processed) {
                         Ok(state) => self.listening = Some(state),
                         Err(error) => self.error = Some(error),
                     }
@@ -326,11 +330,16 @@ fn stop_output(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 }
 
-fn listen(app: &mut FilmcraftApp, ctx: &egui::Context, preview: &Preview, processed: bool) -> Result<(Arc<AtomicBool>, f64), String> {
+fn listen(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    audio: Weak<filmcraft_engine::audio_chain::Audition>,
+    seconds: f32,
+    processed: bool,
+) -> Result<(Arc<AtomicBool>, f64), String> {
     if app.transport_running() || app.playback.tts_preview || app.synthetic_pass {
         return Err(tl!("Stop playback or recording before auditioning.").into());
     }
-    let audio = preview.audition(&app.session)?;
     let prefs = &app.session.prefs.audio_hardware;
     let map = [prefs.map_left, prefs.map_right];
     app.release_scrub_output();
@@ -359,7 +368,7 @@ fn listen(app: &mut FilmcraftApp, ctx: &egui::Context, preview: &Preview, proces
         }
     }
     ctx.data_mut(|d| d.insert_temp(output_id(), token));
-    Ok((done, app.now() + f64::from(preview.seconds) + 2.))
+    Ok((done, app.now() + f64::from(seconds) + 2.))
 }
 
 pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {

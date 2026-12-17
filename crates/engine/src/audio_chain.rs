@@ -1,16 +1,16 @@
 use crate::{EngineError, Session};
-use craft_field::audio::{Chain, Format, Pcm, Stage};
+use craft_field::audio::{Chain, Format, Stage};
 use craft_field::spectrum::Spectrum;
 pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::{
     library::Entry,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
 };
-use filmcraft_project::{EffectInstance, FileStamp, ItemId, MediaRef, Project, TrackId, TrackItem};
+use filmcraft_project::{EffectInstance, FileStamp, ItemId, MediaIdentity, MediaRef, Project, TrackId, TrackItem};
 use filmcraft_render::audio_fx::spectrum::Offline;
 use filmcraft_render::{
     SourceProvider,
-    audio_fx::{AUDIO_CHAIN, MAX_CHAIN_BYTES, blend_audio_sample, encode_audio_chain},
+    audio_fx::{AUDIO_CHAIN, MAX_CHAIN_BYTES, encode_audio_chain, preview_audio_chain},
 };
 use std::{
     io::Read,
@@ -287,7 +287,12 @@ impl Consent {
             return Err(STALE.into());
         }
         let (text, offline) = match &self.recipe {
-            Recipe::Chain(chain) => (encode_audio_chain(chain, wet_percent)?, None),
+            Recipe::Chain(chain) => {
+                if target.clip.frame_hold.is_some() {
+                    return Err("Choose audio without a frame hold.".into());
+                }
+                (encode_audio_chain(chain, wet_percent)?, None)
+            }
             Recipe::Spectrum(settings) => {
                 let effect = target.offline(s, settings, wet_percent)?;
                 (effect.encode()?, Some(effect))
@@ -311,54 +316,43 @@ impl Consent {
                     return Err("Preview cancelled.".into());
                 }
                 let src = provider.source(target.clip.item).ok_or("Cannot open a private audio reader for this file.")?;
-                let rate = target.format.sample_rate();
-                if let Some(effect) = offline {
-                    let (dry, wet) = effect.render(&target.clip, &src, provider.audio_media(target.clip.item).ok_or(STALE)?, cancelled)?;
-                    let before = peaks(&dry);
-                    let after = peaks(&wet);
-                    let seconds = (wet.len() / 2) as f32 / rate as f32;
-                    let audition = Some(Arc::new(Audition { dry, wet, rate, cancellation: cancellation.ok_or(STALE)?, requests: requests.clone(), current }));
-                    return Ok(Preview { requests, current, target, stamp, text, wet_percent, approval, before, after, seconds, audition });
-                }
-                let Recipe::Chain(chain) = self.recipe else {
+                // Bind the decoder itself, even when the playback pool still holds
+                // the original reader and the replacement has an identical stamp.
+                let media = provider.audio_media(target.clip.item).ok_or(STALE)?;
+                let record = media.last_read.as_ref().ok_or(STALE)?;
+                let identity = record.identity.ok_or("Refresh or relink the audio to verify its identity.")?;
+                let origin = filmcraft_media::AudioOrigin { size: identity.size, fingerprint: identity.fingerprint, modified: stamp.1.modified };
+                if record.stamp != Some(stamp.1) || identity.size != stamp.1.size || src.is_offline_slate() || src.audio_origin() != Some(origin) {
                     return Err(STALE.into());
+                }
+                let rate = target.format.sample_rate();
+                let (dry, wet) = if let Some(effect) = offline {
+                    effect.render(&target.clip, &src, media, cancelled)?
+                } else {
+                    let start = target.clip.start.to_units_floor(rate as i64);
+                    let frames = target.clip.end().to_units_floor(rate as i64).saturating_sub(start).clamp(0, 2 * rate as i64) as usize;
+                    if frames == 0 {
+                        return Err("The selected clip is shorter than one sample.".into());
+                    }
+                    let mut pcm = Vec::with_capacity(frames * 2);
+                    for offset in (0..frames).step_by(4096) {
+                        if cancelled() {
+                            return Err("Preview cancelled.".into());
+                        }
+                        pcm.extend(filmcraft_render::audio::audio_chain_input(&target.clip, &src, start + offset as i64, (frames - offset).min(4096), rate)?);
+                    }
+                    let wet = preview_audio_chain(&text, rate, start, &pcm, cancelled)?;
+                    (pcm, wet)
                 };
-                let start = target.clip.start.to_units_floor(rate as i64);
-                let frames = target.clip.end().to_units_floor(rate as i64).saturating_sub(start).clamp(0, 2 * rate as i64) as usize;
-                if frames == 0 {
-                    return Err("The selected clip is shorter than one sample.".into());
-                }
-                let mut pcm = Vec::with_capacity(frames * 2);
-                for offset in (0..frames).step_by(4096) {
-                    if cancelled() {
-                        return Err("Preview cancelled.".into());
-                    }
-                    pcm.extend(filmcraft_render::audio::audio_chain_input(&target.clip, &src, start + offset as i64, (frames - offset).min(4096), rate)?);
-                }
-                let before = peaks(&pcm);
-                let dry = (wet_percent != 100).then(|| pcm.clone());
-                chain.render(&mut Pcm::new(target.format, &mut pcm)?, || !cancelled())?;
-                if let Some(dry) = dry {
-                    for (sample, original) in pcm.iter_mut().zip(dry) {
-                        *sample = blend_audio_sample(original, *sample, wet_percent);
-                    }
-                }
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
-                Ok(Preview {
-                    audition: None,
-                    requests,
-                    current,
-                    target,
-                    stamp,
-                    text,
-                    wet_percent,
-                    approval,
-                    before,
-                    after: peaks(&pcm),
-                    seconds: frames as f32 / rate as f32,
-                })
+                let before = peaks(&dry);
+                let after = peaks(&wet);
+                let seconds = (wet.len() / 2) as f32 / rate as f32;
+                let lease = Arc::new(());
+                let audition = Arc::new(Audition { dry, wet, rate, cancellation, requests: requests.clone(), current, lease: Arc::downgrade(&lease) });
+                Ok(Preview { requests, current, target, stamp, identity, text, wet_percent, approval, before, after, seconds, audition, _lease: lease })
             },
             wake,
         )
@@ -373,7 +367,9 @@ pub struct Audition {
     dry: Vec<f32>,
     wet: Vec<f32>,
     rate: u32,
-    cancellation: craft_plugin_review::Cancellation,
+    cancellation: Option<craft_plugin_review::Cancellation>,
+    // Even a callback retaining a strong PCM reference loses permission on close.
+    lease: Weak<()>,
     requests: Arc<AtomicUsize>,
     current: usize,
 }
@@ -381,14 +377,18 @@ pub struct Audition {
 impl Audition {
     pub fn fill(&self, processed: bool, device_rate: u32, cursor: &mut u64, output: &mut [f32], channels: usize, map: [u32; 2]) -> bool {
         output.fill(0.);
-        if self.cancellation.is_cancelled() || self.requests.load(Ordering::Acquire) != self.current || channels == 0 || !(8000..=192000).contains(&device_rate)
+        if self.lease.strong_count() == 0
+            || self.cancellation.as_ref().is_some_and(|c| c.is_cancelled())
+            || self.requests.load(Ordering::Acquire) != self.current
+            || channels == 0
+            || !(8000..=192000).contains(&device_rate)
         {
             return true;
         }
         let samples = if processed { &self.wet } else { &self.dry };
         let count = samples.len() / 2;
         let rate = u64::from(device_rate);
-        let total = count as u64 * rate / u64::from(self.rate);
+        let total = (count as u64 * rate).div_ceil(u64::from(self.rate));
         for frame in output.chunks_exact_mut(channels) {
             if *cursor >= total {
                 return true;
@@ -405,11 +405,13 @@ impl Audition {
 }
 
 pub struct Preview {
-    audition: Option<Arc<Audition>>,
+    audition: Arc<Audition>,
+    _lease: Arc<()>,
     requests: Arc<AtomicUsize>,
     current: usize,
     target: Target,
     stamp: (String, FileStamp),
+    identity: MediaIdentity,
     text: String,
     wet_percent: u8,
     approval: Option<Approval>,
@@ -421,7 +423,7 @@ pub struct Preview {
 impl Preview {
     pub fn audition(&self, s: &Session) -> Result<Weak<Audition>, String> {
         self.check(s)?;
-        self.audition.as_ref().map(Arc::downgrade).ok_or_else(|| "Preview a spectrum package first.".into())
+        Ok(Arc::downgrade(&self.audition))
     }
 
     pub fn check(&self, s: &Session) -> Result<(), String> {
@@ -442,6 +444,12 @@ impl Preview {
         self.check(s)?;
         let current = Target::capture(s)?;
         if current != self.target {
+            return Err(STALE.into());
+        }
+        // Reopen the path once at commit time. The cheap stamp checks used
+        // during listening cannot detect a same-size, same-mtime replacement.
+        let record = crate::media_pool::read_record(&self.stamp.0, &*s.services, crate::media_pool::Identify::Required).map_err(|_| STALE)?;
+        if record.stamp != Some(self.stamp.1) || record.identity != Some(self.identity) {
             return Err(STALE.into());
         }
         if let Some(approval) = self.approval {

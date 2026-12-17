@@ -39,6 +39,7 @@ fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
     let mut pcm = vec![0.0; 3 * 48000 * 2];
     pcm[200] = 0.8;
     pcm[201] = -0.4;
+    pcm[2 * 48000 * 2 + 100] = 0.6; // Beyond the approved excerpt.
     std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&pcm, 48000)).unwrap();
     let mut s = Session::default();
     s.execute("file.newSequence", json!({"name":"Sound","audio":2,"video":1})).unwrap();
@@ -81,12 +82,26 @@ fn audio_chain_private_preview_clip_mix_seek_undo_and_reopen() {
     assert!(stale.apply(&mut s).is_err());
     let result = preview(&s, &path);
     assert!(result.seconds < 3.0 && result.before.len() <= 64);
+    let excerpt = result.audition(&s).unwrap().upgrade().unwrap();
+    let mut dry = vec![1.; pcm.len()];
+    assert!(excerpt.fill(false, 48000, &mut 0, &mut dry, 2, [0, 1]));
+    assert_eq!(&dry[..2 * 48000 * 2], &pcm[..2 * 48000 * 2]);
+    assert!(dry[2 * 48000 * 2..].iter().all(|&x| x == 0.));
+    let mut wet = vec![0.; 24000 * 2];
+    let mut cursor = 0;
+    for block in wet.chunks_mut(514) {
+        assert!(!excerpt.fill(true, 48000, &mut cursor, block, 2, [0, 1]));
+    }
     assert_ne!(result.before, result.after);
     assert_eq!(mix(&s, 0, 24000), before);
     std::fs::remove_file(&path).unwrap();
     result.apply(&mut s).unwrap();
     let after = mix(&s, 0, 24000);
     assert_ne!(before, after);
+    assert!(wet.chunks_exact(2).zip(&after).all(|(pair, &sample)| (pair[0] - sample).abs() < 1e-6));
+    let mut stopped = [1.; 256];
+    assert!(excerpt.fill(false, 48000, &mut 0, &mut stopped, 2, [0, 1]));
+    assert_eq!(stopped, [0.; 256]);
     assert!(after[11000..14000].iter().any(|x| x.abs() > 0.001));
     assert_eq!(mix(&s, 10000, 4000), after[10000..14000]);
     let mut split = mix(&s, 0, 7777);
@@ -205,7 +220,11 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
     let consent = target.choose(&mut s, &path).unwrap();
     assert!(!consent.package().unwrap().status.enabled);
     let earlier = approved_mix(&s, consent.clone(), 25);
+    let old_audio = earlier.audition(&s).unwrap().upgrade().unwrap();
     let latest = approved_mix(&s, consent.clone(), 75);
+    let mut stopped = [1.; 256];
+    assert!(old_audio.fill(true, 48000, &mut 0, &mut stopped, 2, [0, 1]));
+    assert_eq!(stopped, [0.; 256]);
     assert!(earlier.check(&s).is_err());
     assert!(earlier.apply(&mut s).is_err());
     latest.check(&s).unwrap();
@@ -230,6 +249,11 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
     let consent = Target::capture(&s).unwrap().from_entry(&mut s, &entry).unwrap();
     let result = approved_mix(&s, consent, 50);
     let ratio = 0.5 * (1.0 + 10f32.powf(-12.0 / 20.0));
+    let audio = result.audition(&s).unwrap().upgrade().unwrap();
+    let mut swapped = vec![0.; pcm.len()];
+    assert!(audio.fill(true, 48000, &mut 0, &mut swapped, 2, [1, 0]));
+    assert!((swapped[200] - pcm[201] * ratio).abs() < 1e-6);
+    assert!((swapped[201] - pcm[200] * ratio).abs() < 1e-6);
     assert!(result.before[0] > 0.1);
     assert!((result.after[0] - result.before[0] * ratio).abs() < 1e-6);
     std::fs::remove_file(&path).unwrap();
@@ -257,7 +281,12 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
     let provider = fresh.media.provider(fresh.project.clone(), fresh.services.clone());
     export(&fresh.project, fresh.state.active_sequence.unwrap(), &settings, &provider, &Progress::default()).unwrap();
     let source = filmcraft_codecs::open_bytes("mix.wav", std::fs::read(output).unwrap().into()).unwrap();
-    assert_eq!(source.audio(0, 4800, 48000).unwrap().channels[0], after);
+    let exported = source.audio(0, 4800, 48000).unwrap();
+    assert_eq!(exported.channels[0], after);
+    for (frame, pair) in swapped.chunks_exact(2).take(4800).enumerate() {
+        assert!((exported.channels[0][frame] - pair[1]).abs() < 1e-6);
+        assert!((exported.channels[1][frame] - pair[0]).abs() < 1e-6);
+    }
 }
 
 #[test]
@@ -411,6 +440,18 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
         assert_ne!(filmcraft_render::preview::audio_segments(&changed, seq)[0].hash, filmcraft_render::preview::audio_segments(&fresh.project, seq)[0].hash);
     }
 
+    fresh.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let voice = dir.path().join("voice.craftplugin");
+    let tool = Tool {
+        id: "studio.example.voice".into(),
+        title: "Voice".into(),
+        command: Command::Audio(serde_json::from_str(r#"{"version":1,"stages":[{"HighPass":{"hz":85}},{"Gain":{"db":-3}}]}"#).unwrap()),
+        schema: "craft.tool.1".into(),
+        version: [1, 0, 0],
+    };
+    std::fs::write(&voice, tool.pack().unwrap()).unwrap();
+    let consent = Target::capture(&fresh).unwrap().choose(&mut fresh, &voice).unwrap();
+    let pending = approved_mix(&fresh, consent, 75);
     let replacement = dir.path().join("replacement.wav");
     std::fs::write(&replacement, filmcraft_engine::previews::write_wav_f32(&vec![0.25; pcm.len()], 48000)).unwrap();
     // Keep the pool and project warm. Replace the path with the same format,
@@ -420,6 +461,22 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
     std::fs::rename(&wav, &original).unwrap();
     std::fs::rename(&replacement, &wav).unwrap();
+    let history = fresh.history.undo.len();
+    assert!(pending.apply(&mut fresh).is_err());
+    assert_eq!(fresh.history.undo.len(), history);
+    // A new approval must also reject the replacement before rendering it.
+    {
+        let _slot = AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let consent = Target::capture(&fresh).unwrap().choose(&mut fresh, &voice).unwrap();
+        let (send, recv) = mpsc::channel();
+        let task = consent
+            .preview(&fresh, move || {
+                let _ = send.send(());
+            })
+            .unwrap();
+        recv.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert!(task.poll().unwrap().is_err());
+    }
     {
         let job = fresh.media.full_res_provider(fresh.project.clone(), fresh.services.clone()).own_sources();
         let opened = job.source(trial.item).unwrap();
