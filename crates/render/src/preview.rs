@@ -316,6 +316,11 @@ fn hash_item(h: &mut Fnv128, project: &Project, it: &TrackItem, origin: Tick, ki
         c.name.clear();
     }
     h.json(&c);
+    // Spectrum approval depends on fields intentionally omitted from MediaContent.
+    if kind == TrackKind::Audio && crate::audio_fx::spectrum::attached(it, false) {
+        let media = project.item(it.item).and_then(|i| i.as_media());
+        h.json(&(it.item, media.map(|m| (&m.last_read, m.proxy.is_some()))));
+    }
     hash_source(h, project, it.item, kind, depth);
 }
 

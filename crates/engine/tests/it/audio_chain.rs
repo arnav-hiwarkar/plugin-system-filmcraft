@@ -303,8 +303,8 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":1.0})).unwrap()["clips"][0].as_u64().unwrap();
     s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
     let mut trial = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
-    let info = &s.project.item(trial.item).unwrap().as_media().unwrap().info;
-    let eligible = |item: &filmcraft_project::TrackItem, settings| Offline::new(settings, item, info, 48000, 75).is_ok();
+    let media = s.project.item(trial.item).unwrap().as_media().unwrap();
+    let eligible = |item: &filmcraft_project::TrackItem, settings| Offline::new(settings, item, media, 48000, 75).is_ok();
     assert!(eligible(&trial, settings.clone()));
     let mut invalid = settings.clone();
     invalid.noise_print.as_mut().unwrap().end_ms = 1001;
@@ -318,21 +318,21 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     assert!(!eligible(&trial, settings.clone()));
     trial.source_in = Tick::from_units(4800, 48000);
     trial.duration = Tick::from_units(38400, 48000);
-    let trimmed = Offline::new(settings.clone(), &trial, info, 48000, 75).unwrap();
+    let trimmed = Offline::new(settings.clone(), &trial, media, 48000, 75).unwrap();
     let reader = s.media.provider(s.project.clone(), s.services.clone()).source(trial.item).unwrap();
     let calls = std::cell::Cell::new(0);
     assert!(
         trimmed
-            .render(&trial, &reader, || {
+            .render(&trial, &reader, media, || {
                 calls.set(calls.get() + 1);
                 calls.get() > 1
             })
             .is_err()
     );
     assert_eq!(calls.get(), 2);
-    assert_eq!(trimmed.render(&trial, &reader, || false).unwrap().0, pcm[9600..86400]);
+    assert_eq!(trimmed.render(&trial, &reader, media, || false).unwrap().0, pcm[9600..86400]);
     trial.source_in = Tick::from_units(4799, 48000);
-    assert!(trimmed.render(&trial, &reader, || false).is_err());
+    assert!(trimmed.render(&trial, &reader, media, || false).is_err());
     trial.source_in = Tick::ZERO;
     trial.duration = Tick::from_units(11, 1);
     assert!(!eligible(&trial, settings.clone()));
@@ -388,4 +388,40 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     export(&fresh.project, fresh.state.active_sequence.unwrap(), &export_settings, &provider, &Progress::default()).unwrap();
     let source = filmcraft_codecs::open_bytes("range.wav", std::fs::read(output).unwrap().into()).unwrap();
     assert_eq!(source.audio(0, 12000, 48000).unwrap().channels[0], after[12000..24000]);
+
+    // Keep both the source Arc and the clip settings fixed across a warm cache lookup.
+    let seq = fresh.state.active_sequence.unwrap();
+    let reader = provider.source(trial.item).unwrap();
+    let same_reader = |_| Some(reader.clone());
+    let checked = |project: &filmcraft_project::Project| {
+        filmcraft_render::optics::checked_frame(&same_reader, |sources| {
+            filmcraft_render::audio::mix_sequence(project, project.sequence(seq).unwrap(), 60000, 256, sources)
+        })
+    };
+    assert_eq!(checked(&fresh.project).unwrap().channels[0], after[12000..12256]);
+    for change_stamp in [false, true] {
+        let mut changed = (*fresh.project).clone();
+        let record = changed.item_mut(trial.item).unwrap().as_media_mut().unwrap().last_read.as_mut().unwrap();
+        if change_stamp {
+            record.stamp.as_mut().unwrap().modified ^= 1;
+        } else {
+            record.identity.as_mut().unwrap().fingerprint ^= 1;
+        }
+        assert!(checked(&changed).err().unwrap().contains("Spectrum"));
+        assert_ne!(filmcraft_render::preview::audio_segments(&changed, seq)[0].hash, filmcraft_render::preview::audio_segments(&fresh.project, seq)[0].hash);
+    }
+
+    let replacement = dir.path().join("replacement.wav");
+    std::fs::write(&replacement, filmcraft_engine::previews::write_wav_f32(&vec![0.25; pcm.len()], 48000)).unwrap();
+    fresh.execute("media.relink", json!({"item":item,"path":replacement,"force":true,"relinkOthers":false})).unwrap();
+    assert_eq!(mix(&fresh, 60000, 256), vec![0.; 256]);
+    let relinked = fresh.media.provider(fresh.project.clone(), fresh.services.clone());
+    for measure in [false, true] {
+        export_settings.effects.loudness.enabled = measure;
+        export_settings.path = dir.path().join(format!("stale-{measure}.wav")).to_string_lossy().into_owned();
+        let error = export(&fresh.project, seq, &export_settings, &relinked, &Progress::default()).err().unwrap();
+        assert!(matches!(error, filmcraft_export::ExportError::Render(message) if message.contains("Spectrum")));
+    }
+    fresh.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mix(&fresh, 60000, 256), after[12000..12256]);
 }

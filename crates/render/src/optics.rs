@@ -161,6 +161,14 @@ pub fn checked_frame<T>(sources: &dyn SourceProvider, render: impl FnOnce(&dyn S
             self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| reason.into());
         }
 
+        fn audio_media(&self, item: ItemId) -> Option<&filmcraft_project::MediaClip> {
+            self.original.audio_media(item)
+        }
+
+        fn spectrum_failure(&self, clip: ClipId, error: &str) {
+            self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Spectrum on clip {}: {error}", clip.0));
+        }
+
         fn repair_failure(&self, clip: ClipId, error: &str) {
             self.failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("Temporal Repair on clip {}: {error}", clip.0));
         }

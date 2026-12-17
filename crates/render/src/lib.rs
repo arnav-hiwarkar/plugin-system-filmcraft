@@ -64,6 +64,15 @@ pub trait SourceProvider: Sync {
     /// reject the entire composite, even when another track covers the gap.
     fn frame_failure(&self, _reason: &'static str) {}
 
+    /// Clip-only analysis has no sequence project argument.
+    fn audio_media(&self, _item: ItemId) -> Option<&filmcraft_project::MediaClip> {
+        None
+    }
+
+    fn spectrum_failure(&self, clip: ClipId, error: &str) {
+        log::warn!("Spectrum on clip {}: {error}", clip.0);
+    }
+
     fn repair_failure(&self, clip: ClipId, error: &str) {
         log::warn!("Temporal Repair on clip {}: {error}", clip.0);
     }

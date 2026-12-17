@@ -717,7 +717,7 @@ impl Exporter {
             return Ok(Step::Progress);
         }
         let finishing = web_time::Instant::now();
-        let mixed = self.audio.as_mut().and_then(|a| a.rest(sources));
+        let mixed = self.audio.as_mut().map(|a| a.rest(sources)).transpose()?.flatten();
         if progress.cancel.load(Ordering::Relaxed) {
             return Err(ExportError::Cancelled);
         }
@@ -886,7 +886,7 @@ impl Exporter {
                     return Err(ExportError::Cancelled);
                 }
                 let until = self.sample_at_frame(g, sr);
-                mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
+                mixed.push(self.audio.as_mut().map(|a| a.pull(until, sources)).transpose()?.flatten());
             }
             if filmcraft_media::cancel::cancelled() {
                 return Err(ExportError::Cancelled);

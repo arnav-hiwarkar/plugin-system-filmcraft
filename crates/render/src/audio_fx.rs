@@ -310,7 +310,7 @@ fn active(item: &TrackItem) -> Vec<(&EffectInstance, Mapping)> {
 
 /// Whether the item has audio effects that change its signal.
 pub fn has_effects(item: &TrackItem) -> bool {
-    chain_text(item).is_some() || !active(item).is_empty()
+    chain_text(item).is_some() || spectrum::attached(item, false) || !active(item).is_empty()
 }
 
 pub mod spectrum;
@@ -541,15 +541,49 @@ pub(crate) fn process_for_source(
     source: Option<&SharedSource>,
     valid: &dyn Fn() -> bool,
 ) -> Vec<Vec<f32>> {
+    process_reviewed(item, crate::audio::Window { start: a0, frames: n, sr }, read, source, valid, None)
+}
+
+pub(crate) struct Review<'a> {
+    pub project: Option<&'a filmcraft_project::Project>,
+    pub sources: &'a dyn crate::SourceProvider,
+}
+
+pub(crate) fn process_reviewed(
+    item: &TrackItem,
+    span: crate::audio::Window,
+    read: &dyn Fn(i64, usize) -> Vec<Vec<f32>>,
+    source: Option<&SharedSource>,
+    valid: &dyn Fn() -> bool,
+    review: Option<Review<'_>>,
+) -> Vec<Vec<f32>> {
+    let crate::audio::Window { start: a0, frames: n, sr } = span;
     let width = read(a0, 0).len().max(1);
     let text = chain_text(item);
     let audio_key = text.zip(source).and_then(|(text, source)| AudioKey::new(item, text, sr, width, source));
-    let spectral = text.and_then(|t| t.strip_prefix(spectrum::PREFIX));
-    let offline = spectral.filter(|_| width == 2).zip(source).and_then(|(t, src)| spectrum::playback(item, t, sr, src, audio_key.as_ref()));
-    if spectral.is_some() && filmcraft_media::cancel::cancelled() {
-        return vec![vec![0.; n]; width];
-    }
-    let audio_key = audio_key.filter(|_| spectral.is_none() || offline.is_some());
+    let offline = if spectrum::attached(item, false) {
+        let media = review.as_ref().and_then(|r| match r.project {
+            Some(project) => project.item(item.item).and_then(|i| i.as_media()),
+            None => r.sources.audio_media(item.item),
+        });
+        let result = source
+            .zip(media)
+            .ok_or("Missing reviewed audio source.")
+            .and_then(|(src, media)| spectrum::playback(item, sr, width, src, media, audio_key.as_ref()));
+        match result {
+            Ok(samples) => Some(samples),
+            Err(error) => {
+                if let Some(review) = review {
+                    review.sources.spectrum_failure(item.id, error);
+                } else {
+                    log::warn!("Spectrum on clip {}: {error}", item.id.0);
+                }
+                return vec![vec![0.; n]; width];
+            }
+        }
+    } else {
+        None
+    };
     let read = |start: i64, count: usize| match &offline {
         Some(samples) => spectrum::slice(samples, start.saturating_sub(item.start.to_units_floor(i64::from(sr))), count),
         None => read(start, count),

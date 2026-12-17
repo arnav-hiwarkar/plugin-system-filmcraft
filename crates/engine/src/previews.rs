@@ -802,7 +802,8 @@ pub fn render_audio(s: &mut Session, p: &Value) -> Result<Value> {
                         return Ok(None);
                     }
                     let n = (g.first_sample + g.samples - pos).min(sr) as usize;
-                    let buf = filmcraft_render::audio::mix_sequence(&project, q, pos, n, &provider);
+                    let buf = filmcraft_render::optics::checked_frame(&provider, |checked| filmcraft_render::audio::mix_sequence(&project, q, pos, n, checked))
+                        .map_err(std::io::Error::other)?;
                     floats.clear();
                     for i in 0..n {
                         floats.push(buf.channels[0][i]);

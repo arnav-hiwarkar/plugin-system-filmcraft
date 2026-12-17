@@ -182,7 +182,10 @@ impl Target {
         {
             return Err("Choose online audio without proxies, interpretation or transition handles.".into());
         }
-        Ok(Offline::new(settings.clone(), clip, &media.info, self.format.sample_rate(), wet)?)
+        if media.last_read.as_ref().and_then(|r| r.stamp) != Some(self.stamp(s)?.1) {
+            return Err(STALE.into());
+        }
+        Ok(Offline::new(settings.clone(), clip, media, self.format.sample_rate(), wet)?)
     }
 
     pub(super) fn stamp(&self, s: &Session) -> Result<(String, FileStamp), String> {
@@ -310,7 +313,7 @@ impl Consent {
                 let src = provider.source(target.clip.item).ok_or("Cannot open a private audio reader for this file.")?;
                 let rate = target.format.sample_rate();
                 if let Some(effect) = offline {
-                    let (dry, wet) = effect.render(&target.clip, &src, cancelled)?;
+                    let (dry, wet) = effect.render(&target.clip, &src, provider.audio_media(target.clip.item).ok_or(STALE)?, cancelled)?;
                     let before = peaks(&dry);
                     let after = peaks(&wet);
                     let seconds = (wet.len() / 2) as f32 / rate as f32;

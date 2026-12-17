@@ -1201,6 +1201,10 @@ impl filmcraft_render::SourceProvider for PoolProvider {
         self.resolve_source(item, self.full_res)
     }
 
+    fn audio_media(&self, item: ItemId) -> Option<&filmcraft_project::MediaClip> {
+        self.project.item(item).and_then(|i| i.as_media())
+    }
+
     fn repair_source(&self, item: ItemId) -> Option<SharedSource> {
         self.resolve_source(item, true)
     }
