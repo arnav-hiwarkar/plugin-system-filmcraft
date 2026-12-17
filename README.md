@@ -14,6 +14,10 @@
 
 <h1 align="center">FilmCraft</h1>
 
+> **Plugin development build** · This independent repository builds on [Storytold’s FilmCraft](https://github.com/storytold/filmcraft). Use the `plugin-system` branch for the features described in the [editor guide](docs/control-protocol.md). The upstream download links below refer to standard releases.
+>
+> [Plugin workspace](https://github.com/arnav-hiwarkar/plugin-system) · [SDK and Studio](https://github.com/arnav-hiwarkar/plugin-system-sdk) · [Try the showcase](https://github.com/arnav-hiwarkar/plugin-system-sdk/blob/plugin-system/docs/showcase.md#filmcraft)
+
 <p align="center">
   <b>Video editing, color and sound; an open-source, professional non-linear video editor, built in pure Rust.</b>
 </p>
