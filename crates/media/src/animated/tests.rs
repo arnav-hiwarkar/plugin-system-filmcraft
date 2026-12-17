@@ -380,3 +380,35 @@ fn animated_frame_cache_decodes_later_merged_frame_and_recaches_intermediate() {
     drop(s);
     assert_eq!(cache.bytes(), 0);
 }
+
+#[test]
+fn review_charges_repeats_and_rejects_a_partial_timeline() {
+    let a = picture([255, 0, 0], 255);
+    let b = picture([0, 0, 255], 255);
+    let budget = 3 * a.len();
+    let bytes: Arc<[u8]> = gif(&[(a.clone(), 40), (b.clone(), 40), (b, 40), (a, 40)]).into();
+    assert!(matches!(review::decode("a.gif", bytes.clone(), &|| false, budget), Err(MediaError::Unsupported(_))));
+    let source = review::decode("a.gif", bytes, &|| false, 4 * budget / 3).unwrap();
+    assert_eq!(source.info().duration, ms(160));
+    assert_eq!(source.frame_start(2), Some(ms(120)));
+    assert!(!Arc::ptr_eq(&source.cache, &CACHE));
+    assert!((0..source.frame_count()).all(|i| source.is_cached(i)));
+}
+
+#[test]
+fn review_cancels_even_after_a_playable_prefix() {
+    let frames: Vec<_> = (0..20).map(|i| (picture([i, 0, 255], 255), 40)).collect();
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 6
+    };
+    assert!(matches!(open_review_gif("a.gif", gif(&frames).into(), &stop), Err(MediaError::Cancelled)));
+}
+
+#[test]
+fn review_refuses_oversized_logical_screen_before_frame_decode() {
+    let mut bytes = gif(&[(picture([1, 2, 3], 255), 40)]);
+    bytes[6..10].fill(255);
+    assert!(matches!(open_review_gif("a.gif", bytes.into(), &|| false), Err(MediaError::Unsupported(_))));
+}

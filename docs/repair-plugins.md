@@ -66,7 +66,7 @@ Each preview checks the opened movie’s size, modification time and sampled
 fingerprint, even if every requested picture overlaps. HalfStep can reuse
 the next picture as the new current picture. DustGuard can reuse two
 pictures between adjacent interior windows. At a trimmed edge only the
-listed pictures remain eligible. No extra frames are prefetched.
+listed pictures remain eligible. Only the listed pictures can be read by the repair pass.
 
 One review keeps at most three decoded CPU frames (128 MiB total) between
 requests. Device surfaces and frames that do not fit are decoded again.
@@ -116,8 +116,23 @@ memory. Export limits parallel frame batches to one for sequences containing
 repair. Playback and export can be slower on large footage.
 
 Temporal review accepts streaming movies and animated GIFs of at most 8 MiB.
-GIF decoding can load the whole compressed file under the existing animation
-decoder limits. The private frame window is still restricted to the approved
-samples. Apply reopens the source to compare its file stamp and sampled
+When a GIF picture is missing, review reads the compressed file from the
+verified reader and checks the sampled fingerprint again on those bytes.
+It scans the animation for timing and disposal, checking cancellation
+between frames. The canvas must fit in 16 MiB of RGBA and be at most
+16,384 pixels per side. Review accepts at most 10,000 raw frames and
+64 MiB of decoded RGBA in total, counting repeated pictures. A damaged
+frame or an over-limit animation fails review instead of shortening the shot.
+For larger GIFs, convert to a streaming movie before review.
+
+The private GIF cache and three approved frames together hold at most
+112 MiB of pixels per review, including during a window change. Decoder
+scratch, the previous picture for comparison and one possible extra canvas
+to detect overflow are separate from that cache. Only approved frames and
+metadata survive a preview. When all requested frames overlap, FilmCraft
+still opens the file and checks its stamp, sampled fingerprint and GIF
+signature, then skips the animation scan.
+
+Apply reopens the source to compare its file stamp and sampled
 fingerprint. A change confined to an unsampled part of a large movie with an
 unchanged timestamp and size can escape this check.

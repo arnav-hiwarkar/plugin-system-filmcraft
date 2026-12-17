@@ -16,6 +16,9 @@
 //! frames decoded before it. A file that turns out not to be animated (one frame, or no frame that
 //! decodes) is left to the still decoders, which is what happened to every animated image before.
 
+mod review;
+pub use review::{MAX_REVIEW_GIF_BYTES, open_review_gif};
+
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -181,7 +184,7 @@ impl AnimatedSource {
         name: &str,
         format: Format,
         bytes: Arc<[u8]>,
-        frames: Frames<'_>,
+        frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
         cache: Arc<FrameCache<(u64, usize)>>,
         max_decoded: usize,
     ) -> Option<Self> {

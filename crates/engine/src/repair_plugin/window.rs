@@ -3,8 +3,13 @@
 use super::{STALE, Target};
 use crate::media_pool::PoolProvider;
 use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
+use filmcraft_media::{
+    ByteReader,
+    animated::{MAX_REVIEW_GIF_BYTES, open_review_gif},
+    reader::read_range,
+};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, SharedSource};
-use filmcraft_project::{FileStamp, ItemId};
+use filmcraft_project::{FileStamp, ItemId, MediaIdentity};
 use filmcraft_render::SourceProvider;
 use filmcraft_time::Tick;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,11 +17,15 @@ use std::sync::{Arc, Mutex, Weak};
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 type Frames = Vec<(Tick, Arc<VideoFrame>)>;
 pub(crate) type WindowStore = Arc<Mutex<Frames>>;
-pub(super) struct Lease(Weak<Mutex<Frames>>);
+pub(super) struct Lease {
+    store: Weak<Mutex<Frames>>,
+    // Metadata only. No reader, encoded file or animation cache survives publication.
+    gif: Option<(MediaIdentity, MediaInfo)>,
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(store) = self.0.upgrade() {
+        if let Some(store) = self.store.upgrade() {
             store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
     }
@@ -24,19 +33,19 @@ impl Drop for Lease {
 
 impl Lease {
     pub(super) fn new(store: &WindowStore) -> Self {
-        Self(Arc::downgrade(store))
+        Self { store: Arc::downgrade(store), gif: None }
     }
 
     fn take(&self, reads: &[Tick]) -> Result<Frames, String> {
         let mut frames = {
-            let store = self.0.upgrade().ok_or(STALE)?;
+            let store = self.store.upgrade().ok_or(STALE)?;
             std::mem::take(&mut *store.lock().map_err(|_| STALE)?)
         };
         frames.retain(|(t, _)| reads.contains(t));
         Ok(frames)
     }
 
-    pub(super) fn open(&self, provider: &PoolProvider, target: &Target, reads: Vec<Tick>, stop: &dyn Fn() -> bool) -> Result<Window, String> {
+    pub(super) fn open(&mut self, provider: &PoolProvider, target: &Target, reads: Vec<Tick>, stop: &dyn Fn() -> bool) -> Result<Window, String> {
         let frames = self.take(&reads)?;
         if provider.pool.offline_status(target.item).is_some() || stop() {
             return Err(STALE.into());
@@ -54,18 +63,12 @@ impl Lease {
             return Err(STALE.into());
         }
         let name = target.path.rsplit(['/', '\\']).next().ok_or(STALE)?;
-        // Animated GIF is a byte-backed movie. Keep unknown containers streaming-only.
-        let whole_limit = if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif")) {
-            let magic = filmcraft_media::reader::read_range(&*reader, 0, 6).map_err(|_| STALE)?;
-            if magic != b"GIF87a" && magic != b"GIF89a" {
-                return Err(STALE.into());
-            }
-            8 << 20
+        let mut source = if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif")) {
+            self.gif_source(name, &*reader, expected, &reads, &frames, stop)?
         } else {
-            0
+            filmcraft_media::reader::open_reader_within(name, reader, &filmcraft_codecs::reader_openers(), &[], 0)
+                .map_err(|e| format!("Cannot open the repair movie · {e}"))?
         };
-        let mut source = filmcraft_media::reader::open_reader_within(name, reader, &filmcraft_codecs::reader_openers(), &[], whole_limit)
-            .map_err(|e| format!("Cannot open the repair movie · {e}"))?;
         if let Some(raw) = &movie.interpret.raw {
             source = source.with_raw_settings(raw).ok_or(STALE)?;
         }
@@ -74,8 +77,42 @@ impl Lease {
         Ok(Window(target.item, Arc::new(Reader { source, reads, frames: Mutex::new(frames) })))
     }
 
+    fn gif_source(
+        &mut self,
+        name: &str,
+        reader: &dyn ByteReader,
+        expected: MediaIdentity,
+        reads: &[Tick],
+        frames: &[(Tick, Arc<VideoFrame>)],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<SharedSource, String> {
+        let len = usize::try_from(reader.len()).map_err(|_| STALE)?;
+        if len > MAX_REVIEW_GIF_BYTES {
+            return Err("GIF review supports files up to 8 MiB.".into());
+        }
+        let magic = read_range(reader, 0, 6).map_err(|_| STALE)?;
+        if (magic != b"GIF87a" && magic != b"GIF89a") || stop() {
+            return Err(STALE.into());
+        }
+        if let Some((identity, info)) = &self.gif {
+            if *identity != expected {
+                return Err(STALE.into());
+            }
+            if reads.iter().all(|t| frames.iter().any(|(cached, _)| cached == t)) {
+                return Ok(Arc::new(CachedGif(info.clone())));
+            }
+        }
+        let bytes = read_range(reader, 0, len).map_err(|_| STALE)?;
+        if stop() || crate::relink::identity_of_bytes(&bytes) != expected {
+            return Err(STALE.into());
+        }
+        let source = open_review_gif(name, bytes.into(), stop).map_err(|e| format!("Cannot open the repair movie · {e}"))?;
+        self.gif = Some((expected, source.info().clone()));
+        Ok(Arc::new(source))
+    }
+
     pub(super) fn publish(&self, window: Window, stop: &dyn Fn() -> bool) -> Result<(), String> {
-        let store = self.0.upgrade().ok_or(STALE)?;
+        let store = self.store.upgrade().ok_or(STALE)?;
         let mut slot = store.lock().map_err(|_| STALE)?;
         if stop() {
             return Err("Preview cancelled.".into());
@@ -89,6 +126,22 @@ pub(super) struct Window(ItemId, Arc<Reader>);
 impl SourceProvider for Window {
     fn source(&self, item: ItemId) -> Option<SharedSource> {
         if item == self.0 { Some(self.1.clone()) } else { None }
+    }
+}
+
+// On complete overlap the outer Reader serves every approved tick. Fail
+// closed if a missing picture nevertheless reaches the metadata source.
+struct CachedGif(MediaInfo);
+
+impl MediaSource for CachedGif {
+    fn info(&self) -> &MediaInfo {
+        &self.0
+    }
+    fn video_frame(&self, _: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        Err(MediaError::NoStream("video"))
+    }
+    fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<AudioBuffer> {
+        Err(MediaError::NoStream("audio"))
     }
 }
 
@@ -200,5 +253,35 @@ mod tests {
         let fresh = session.repair_window.insert(WindowStore::default());
         assert!(old.publish(late, &|| false).is_err());
         assert!(fresh.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gif_revisions_skip_decode_only_for_complete_overlap_and_matching_identity() {
+        use filmcraft_media::reader::MemReader;
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for red in [0, 255] {
+                encoder.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([red, 0, 0, 255])))).unwrap();
+            }
+        }
+        let expected = crate::relink::identity_of_bytes(&bytes);
+        let reader = MemReader(bytes.into());
+        let store = WindowStore::default();
+        let mut lease = Lease::new(&store);
+        let reads = [Tick::ZERO];
+        let source = lease.gif_source("a.gif", &reader, expected, &reads, &[], &|| false).unwrap();
+        let request = FrameRequest::full(Tick::ZERO);
+        let first = source.video_frame(request).unwrap();
+        let frames = vec![(Tick::ZERO, first.clone())];
+        let hit = lease.gif_source("a.gif", &reader, expected, &reads, &frames, &|| false).unwrap();
+        assert_eq!(hit.info(), source.info());
+        assert!(hit.video_frame(request).is_err(), "no decoder behind a complete hit");
+        let window = Reader { source: hit, reads: reads.to_vec(), frames: Mutex::new(frames.clone()) };
+        assert!(Arc::ptr_eq(&first, &window.video_frame(request).unwrap()));
+        let partial = lease.gif_source("a.gif", &reader, expected, &[Tick::ZERO, Tick(1)], &frames, &|| false).unwrap();
+        assert!(partial.video_frame(FrameRequest::full(Tick(1))).is_ok());
+        let changed = crate::relink::identity_of_bytes(b"GIF89a");
+        assert!(lease.gif_source("a.gif", &reader, changed, &reads, &frames, &|| false).is_err());
     }
 }
