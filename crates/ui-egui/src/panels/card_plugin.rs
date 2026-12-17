@@ -98,7 +98,7 @@ impl CardDialog {
                 let original = enabled.original();
                 let headline = &original.headline;
                 let visibility = if original.badge { tl!("visible") } else { tl!("hidden") };
-                ui.label(tlf!("Current text “{headline}” · badge {visibility}"));
+                ui.label(tlf!("Current text “{headline}” · badge {visibility}", headline, visibility));
             }
             let label = ui.label(format!("{} · {} / {} B", card.headline.label, values.headline.len(), card.headline.max_bytes));
             let text = ui.add(egui::TextEdit::singleline(&mut values.headline)).labelled_by(label.id);
