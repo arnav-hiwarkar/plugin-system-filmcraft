@@ -150,3 +150,16 @@ fn display_copies_stay_small_even_on_skinny_frames() {
         assert_eq!(bytes, vec![7; size[0] * size[1] * 4]);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_folder_at_the_same_path_changes_its_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("frames");
+    std::fs::create_dir(&original).unwrap();
+    let target = original.join("image.qoi");
+    let before = destination::folder(&target).unwrap();
+    std::fs::rename(&original, dir.path().join("before")).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    assert_ne!(destination::folder(&target).unwrap(), before);
+}

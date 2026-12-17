@@ -213,3 +213,27 @@ fn changed_speed_is_refused_before_review_and_after_apply() {
     .unwrap();
     assert!(Target::capture(&s).is_err());
 }
+
+#[test]
+fn attached_transition_outside_shot_still_uses_its_handles() {
+    use filmcraft_project::{Transition, TransitionAlign, TransitionId, effect::package_wipe_def};
+    for outgoing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = scene(dir.path());
+        let id = s.state.active_sequence.unwrap();
+        let duration = s.sequence_rate().tick_of(1);
+        let track = &mut std::sync::Arc::make_mut(&mut s.project).sequence_mut(id).unwrap().video_tracks[0];
+        let c = &track.items[0];
+        track.transitions.push(Transition {
+            id: TransitionId(900),
+            effect: package_wipe_def().instance(),
+            start: if outgoing { c.end() } else { c.start - duration },
+            duration,
+            from: outgoing.then_some(c.id),
+            to: (!outgoing).then_some(c.id),
+            align: if outgoing { TransitionAlign::StartAtCut } else { TransitionAlign::EndAtCut },
+            reverse: false,
+        });
+        assert!(Target::capture(&s).is_err());
+    }
+}

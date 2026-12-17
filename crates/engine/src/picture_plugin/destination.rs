@@ -80,3 +80,18 @@ fn local_volume(_: &Path) -> bool {
 fn trusted(_: &Path, _: &Path) -> bool {
     false
 }
+
+#[cfg(unix)]
+pub(super) fn folder(path: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path.parent().ok_or(LOCAL)?).map_err(|_| LOCAL)?;
+    if !meta.is_dir() {
+        return Err(LOCAL.into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+pub(super) fn folder(_: &Path) -> Result<(u64, u64), String> {
+    Err(LOCAL.into())
+}

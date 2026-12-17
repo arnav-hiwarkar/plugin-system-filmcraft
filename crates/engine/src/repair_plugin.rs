@@ -39,8 +39,10 @@ impl Target {
         if selected.next().is_some() || track.locked || !track.enabled || !clip.range().contains(time) {
             return Err(SELECT.into());
         }
-        if clip.has_standard_effects() || track.transitions.iter().any(|tr| tr.start < clip.end() && clip.start < tr.end()) {
-            return Err("Remove added effects and overlapping transitions before repair.".into());
+        if clip.has_standard_effects()
+            || track.transitions.iter().any(|tr| tr.from == Some(clip.id) || tr.to == Some(clip.id) || (tr.start < clip.end() && clip.start < tr.end()))
+        {
+            return Err("Remove added effects and attached or overlapping transitions before repair.".into());
         }
         let rate = q.settings.frame_rate;
         if clip.duration < rate.tick_of(3) {

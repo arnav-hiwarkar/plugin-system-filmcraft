@@ -76,6 +76,7 @@ impl Target {
 struct Scope {
     target: Target,
     destination: PathBuf,
+    folder: (u64, u64),
     settings: Picture,
 }
 pub struct Offer {
@@ -112,7 +113,7 @@ impl Offer {
     }
     pub fn preview(self, s: &Session, path: &Path, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Review>, String> {
         self.target.check(s)?;
-        let scope = Scope { target: self.target, destination: destination::chosen(path)?, settings: self.settings };
+        let scope = Scope { target: self.target, destination: destination::chosen(path)?, folder: destination::folder(path)?, settings: self.settings };
         let grant = s.plugin_review.enable_tool(&self.tool, scope.clone())?;
         let ticket = grant.begin(&s.plugin_review, &scope)?;
         let project = s.project.clone();
@@ -144,7 +145,7 @@ impl Offer {
                 let frame =
                     Frame { width: u32::try_from(w).map_err(|_| STALE)?, height: u32::try_from(h).map_err(|_| STALE)?, profile: Profile::Srgb, rgba: &rgba };
                 let preview = scope.settings.preview(frame, &scope.destination, cancelled)?;
-                if preview.receipt().destination != scope.destination {
+                if preview.receipt().destination != scope.destination || destination::folder(&scope.destination)? != scope.folder {
                     return Err("The folder changed.".into());
                 }
                 Ok(Review { scope, grant, ticket, tool: self.tool, preview })
@@ -182,7 +183,7 @@ impl Review {
     pub fn publish(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<Publication, String> {
         self.check(s)?;
         let receipt = self.preview.receipt();
-        if destination::chosen(&receipt.destination)? != self.scope.destination {
+        if destination::chosen(&receipt.destination)? != self.scope.destination || destination::folder(&receipt.destination)? != self.scope.folder {
             return Err("Choose the destination again.".into());
         }
         // finish consumes the preview grant and revokes its ticket. Bind the
@@ -223,7 +224,7 @@ impl Publication {
         let result = self.task.poll()?;
         Some(current.and_then(|()| {
             let staged = result?;
-            if destination::chosen(&scope.destination)? != scope.destination {
+            if destination::chosen(&scope.destination)? != scope.destination || destination::folder(&scope.destination)? != scope.folder {
                 return Err("Choose the destination again.".into());
             }
             if self.ticket.is_cancelled() || s.media.last_change() != scope.target.media {
