@@ -64,7 +64,7 @@ fn scene(dir: &Path) -> Session {
 
 fn review(s: &mut Session, dir: &Path) -> Preview {
     let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let target = Target::capture(s).unwrap();
+    let target = Target::capture_for_review(s).unwrap();
     assert_eq!(target.affected().len(), 3);
     assert!(target.affected().iter().any(|row| row.downstream && row.start == ms(6000)));
     let consent = target.open(s, Package::File(&dir.join("pause.craftplugin"))).unwrap();
@@ -217,6 +217,7 @@ fn replacement_of_either_reviewed_source_invalidates_the_proposal() {
         let history = s.history.undo.len();
         let before = s.project.clone();
         std::fs::write(dir.path().join(source), b"changed").unwrap();
+        assert!(ready.audition(&s, 0, 48000, || {}).is_err());
         assert!(ready.apply(&mut s).is_err());
         assert!(Arc::ptr_eq(&before, &s.project));
         assert_eq!(s.history.undo.len(), history);
@@ -242,4 +243,145 @@ fn quiet_refuses_subframe_link_boundaries_before_sampling() {
         let error = Target::capture(&s).err().unwrap();
         assert!(error.contains("Align both ends"), "{error}");
     }
+}
+
+#[test]
+fn audition_is_one_approved_splice_with_original_handles_and_no_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    let before = s.project.clone();
+    let history = s.history.undo.len();
+    let mut p = review(&mut s, dir.path());
+    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(p.audition(&s, 2, 48000, || {}).is_err());
+    let (tx, rx) = mpsc::channel();
+    let task = p
+        .audition(&s, 0, 48000, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let sound = task.poll().unwrap().unwrap();
+    // Start at the clip in point, end at the next selected pause.
+    assert_eq!(sound.original[0].len(), 1120 * 48);
+    assert!(sound.original[0][0] > 0.7 && sound.original[1][0] < -0.7);
+    for (dry, cut) in sound.original.iter().zip(&sound.shortened) {
+        assert_eq!(cut.len(), 640 * 48);
+        assert_eq!(&cut[..240 * 48], &dry[..240 * 48]);
+        assert_eq!(&cut[240 * 48..], &dry[720 * 48..]);
+    }
+    *p.rows().next().unwrap().1 = false;
+    assert!(p.audition(&s, 0, 48000, || {}).is_err());
+    s.clear_plugin_review();
+    assert!(sound.cancelled());
+    assert!(p.audition(&s, 1, 48000, || {}).is_err());
+    assert!(Arc::ptr_eq(&before, &s.project));
+    assert_eq!(s.history.undo.len(), history);
+}
+
+fn add_lanes(s: &mut Session) {
+    s.edit_sequence("Caption fixture", |q, ctx, _| {
+        for n in 0..4 {
+            let id = TrackId(900 + n);
+            q.caption_tracks.push(CaptionTrack::new(id, format!("Lane {n}"), Default::default()));
+            for (start, end) in [(1000, 2240), (2300, 2500), (2600, 2800), (2900, 3800), (5000, 5500)] {
+                filmcraft_edit::captions::add_caption(q, id, ms(start), ms(end - start), "fixture", ctx).unwrap();
+            }
+            let t = q.caption_tracks.last_mut().unwrap();
+            t.captions[2].speaker = Some("Narrator".into());
+            t.locked = n == 2;
+            t.sync_lock = n != 3;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn caption_decisions_are_required_per_track_and_specific_to_the_cut_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    add_lanes(&mut s);
+    let before = s.project.clone();
+    let history = s.history.undo.len();
+    let mut p = review(&mut s, dir.path());
+    assert!(!p.captions_reviewed());
+    assert!(p.review_captions(TrackId(902), true).is_err());
+    assert!(p.review_captions(TrackId(903), true).is_err());
+    assert!(p.review_captions(TrackId(999), true).is_err());
+    p.review_captions(TrackId(900), true).unwrap();
+    assert!(!p.captions_reviewed());
+    p.review_captions(TrackId(901), false).unwrap();
+    assert!(p.captions_reviewed());
+    *p.rows().next().unwrap().1 = false;
+    assert!(!p.captions_reviewed());
+    assert!(p.apply(&mut s).is_err());
+    assert!(Arc::ptr_eq(&before, &s.project));
+    assert_eq!(s.history.undo.len(), history);
+}
+
+#[test]
+fn caption_crossings_deletion_and_shifts_round_trip_with_one_linked_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    add_lanes(&mut s);
+    let before = s.active_sequence().unwrap().clone();
+    let history = s.history.undo.len();
+    let target = Target::capture_for_review(&s).unwrap();
+    let mut p = review(&mut s, dir.path());
+    let ripple = p.ripple();
+    let changes: Vec<_> = ripple.changes(&target.captions()[0]).collect();
+    assert_eq!(changes.len(), 4);
+    assert_eq!(changes.iter().filter(|c| c.crosses()).count(), 3);
+    assert_eq!(changes[0].to.0, changes[0].to.1);
+    p.review_captions(TrackId(900), true).unwrap();
+    p.review_captions(TrackId(901), false).unwrap();
+    p.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let after = s.active_sequence().unwrap().clone();
+    assert_eq!(&after.caption_tracks[1..], &before.caption_tracks[1..]);
+    let cues = &after.caption_tracks[0].captions;
+    let old = &before.caption_tracks[0].captions;
+    assert_eq!(cues.len(), 4);
+    assert_eq!(cues[0], old[0]);
+    assert_eq!(cues[1].id, old[2].id);
+    assert_eq!(cues[1].speaker, old[2].speaker);
+    assert_eq!((cues[1].start, cues[1].end()), (ms(2240), ms(2320)));
+    assert_eq!((cues[2].start, cues[2].end()), (ms(2420), ms(2720)));
+    assert_eq!(cues[3].start, ms(3920));
+    let file = dir.path().join("caption-review.fcproj");
+    s.execute("file.saveAs", json!({"path":file})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap(), &before);
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":file})).unwrap();
+    assert_eq!(fresh.active_sequence().unwrap(), &after);
+}
+
+#[test]
+fn one_cue_across_both_cuts_joins_once_and_a_new_lock_invalidates_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    let id = TrackId(900);
+    s.edit_sequence("Spanning cue", |q, ctx, _| {
+        q.caption_tracks.push(CaptionTrack::new(id, "Spanning".into(), Default::default()));
+        filmcraft_edit::captions::add_caption(q, id, ms(2200), ms(1600), "one thought", ctx).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let mut p = review(&mut s, dir.path());
+    let target = Target::capture_for_review(&s).unwrap();
+    let ripple = p.ripple();
+    let change = ripple.changes(&target.captions()[0]).next().unwrap();
+    assert!(change.crosses());
+    assert_eq!(change.to, (ms(2200), ms(2720)));
+    p.review_captions(id, true).unwrap();
+    s.edit_sequence("Lock reviewed track", |q, _, _| {
+        q.caption_tracks[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let locked = s.project.clone();
+    assert!(p.apply(&mut s).is_err());
+    assert!(Arc::ptr_eq(&s.project, &locked));
 }

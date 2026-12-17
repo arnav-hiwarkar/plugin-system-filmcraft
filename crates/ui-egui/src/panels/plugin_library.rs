@@ -30,7 +30,7 @@ pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
     super::repair_plugin::dismiss(ctx);
     super::delivery_plugin::dismiss(ctx);
     super::wipe_plugin::dismiss(ctx);
-    super::quiet_plugin::dismiss(ctx);
+    super::quiet_plugin::dismiss(app, ctx);
     super::card_plugin::dismiss(ctx);
     super::grade_plugin::dismiss(ctx);
     super::picture_plugin::dismiss(ctx);

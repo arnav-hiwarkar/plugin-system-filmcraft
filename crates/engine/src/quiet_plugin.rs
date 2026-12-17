@@ -9,7 +9,10 @@ use craft_plugin_review::{
 use filmcraft_project::{ClipId, FileStamp, MediaRef, ParamValue, Sequence, TrackId, TrackItem};
 use filmcraft_render::SourceProvider;
 use filmcraft_time::{FrameRate, Tick, TimeRange};
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::Ordering},
+};
 
 const STALE: &str = "The linked clips, media or sequence changed. Reopen Shorten Pauses.";
 const PAIR: &str = "Select exactly one linked picture and audio pair with matching sequence bounds.";
@@ -24,6 +27,7 @@ pub struct Target {
     files: [(String, FileStamp); 2],
     rate: FrameRate,
     affected: Vec<Affected>,
+    captions: Vec<CaptionLane>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -50,6 +54,16 @@ fn normal(clip: &TrackItem) -> bool {
 
 impl Target {
     pub fn capture(s: &Session) -> Result<Self, String> {
+        let target = Self::capture_for_review(s)?;
+        if target.captions.iter().any(|t| t.editable() && !t.cues.is_empty()) {
+            return Err(COLLATERAL.into());
+        }
+        Ok(target)
+    }
+
+    /// The desktop review can request a separate caption decision. Legacy
+    /// callers that never display that decision continue to fail closed.
+    pub fn capture_for_review(s: &Session) -> Result<Self, String> {
         let audio = Audio::capture(s)?;
         let a = &audio.clip;
         let q = s.active_sequence().ok_or(PAIR)?;
@@ -78,11 +92,14 @@ impl Target {
         let mut files = Vec::new();
         for clip in [p, a] {
             let media = s.project.item(clip.item).and_then(|it| it.as_media()).ok_or("Choose online file-backed clips.")?;
-            let MediaRef::File { path } = &media.media else { return Err("Choose file-backed media.".into()) };
+            let MediaRef::File { path } = &media.media else {
+                return Err("Choose file-backed media.".into());
+            };
             if media.offline
                 || s.media.offline_status(clip.item).is_some()
                 || media.info.kind == filmcraft_media::MediaKind::ImageSequence
                 || media.interpret.frame_rate.is_some()
+                || (clip.id == a.id && media.interpret.audio_channels.is_some())
                 || (clip.id == p.id && media.info.video.is_none())
                 || clip.source_in.0.checked_add(clip.duration.0).is_none_or(|end| end > media.info.duration.0)
             {
@@ -94,6 +111,22 @@ impl Target {
         }
         let tracks = [video.id, q.find_item(a.id).ok_or(PAIR)?.0];
         let affected = affected(q, tracks, p, a)?;
+        let mut track_ids: HashSet<_> = q.all_tracks().map(|t| t.id).collect();
+        let mut ids: HashSet<_> = q.all_tracks().flat_map(|t| t.items.iter().map(|i| i.id)).collect();
+        let mut captions = Vec::new();
+        for t in &q.caption_tracks {
+            t.check()?;
+            if !track_ids.insert(t.id) || t.captions.iter().any(|c| !ids.insert(c.id)) {
+                return Err(COLLATERAL.into());
+            }
+            captions.push(CaptionLane {
+                id: t.id,
+                name: t.name.clone(),
+                locked: t.locked,
+                sync_lock: t.sync_lock,
+                cues: t.captions.iter().filter(|c| c.end() > a.start).map(|c| (c.id, c.start, c.end())).collect(),
+            });
+        }
         Ok(Self {
             sequence: s.project.item(s.state.active_sequence.ok_or(PAIR)?).ok_or(PAIR)?.name.clone(),
             picture: p.clone(),
@@ -102,6 +135,7 @@ impl Target {
             files: files.try_into().map_err(|_| PAIR)?,
             rate: q.settings.frame_rate,
             affected,
+            captions,
         })
     }
 
@@ -114,11 +148,15 @@ impl Target {
     }
 
     fn current(&self, s: &Session) -> Result<Self, String> {
-        let live = Self::capture(s)?;
+        let live = Self::capture_for_review(s)?;
         if *self != live {
             return Err(STALE.into());
         }
         Ok(live)
+    }
+
+    pub fn captions(&self) -> &[CaptionLane] {
+        &self.captions
     }
 
     pub fn sequence(&self) -> &str {
@@ -151,7 +189,7 @@ fn affected(q: &Sequence, tracks: [TrackId; 2], p: &TrackItem, a: &TrackItem) ->
     let mut shifted = HashSet::new();
     let mut stationary = HashSet::new();
     let mut rows = Vec::new();
-    if tracks[0] == tracks[1] || q.caption_tracks.iter().any(|t| !t.locked && t.sync_lock && t.captions.iter().any(|c| c.end() > a.start)) {
+    if tracks[0] == tracks[1] {
         return Err(COLLATERAL.into());
     }
     for t in q.all_tracks() {
@@ -211,7 +249,9 @@ impl Consent {
         format!("{} · {} · source ticks [{}, {})", t.audio.label(), t.files[1].0, t.audio.clip.source_in.0, (t.audio.clip.source_in + t.audio.clip.duration).0)
     }
     pub fn settings(&self) -> String {
-        let Command::Quiet(q) = &self.offer.tool.command else { return String::new() };
+        let Command::Quiet(q) = &self.offer.tool.command else {
+            return String::new();
+        };
         format!(
             "Enter {} · leave {} · {} ms windows · minimum {} ms · keep {} ms after and {} ms before speech",
             q.enter, q.leave, q.window_ms, q.min_pause_ms, q.after_ms, q.before_ms
@@ -219,7 +259,9 @@ impl Consent {
     }
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
         let target = self.target.current(s)?;
-        let Command::Quiet(settings) = self.offer.tool.command.clone() else { return Err(STALE.into()) };
+        let Command::Quiet(settings) = self.offer.tool.command.clone() else {
+            return Err(STALE.into());
+        };
         settings.validate()?;
         let grant = s.plugin_review.enable_tool(&self.offer, self.target)?;
         let ticket = grant.begin(&s.plugin_review, &target)?;
@@ -277,7 +319,7 @@ impl Consent {
                     return Err("No qualifying pauses. Nothing changed.".into());
                 }
                 let included = vec![true; cuts.len()];
-                Ok(Preview { target, grant, ticket, cuts, included })
+                Ok(Preview { target, grant, ticket: Arc::new(ticket), cuts, included, decisions: Default::default(), rate, channels })
             },
             wake,
         )
@@ -287,7 +329,10 @@ impl Consent {
 pub struct Preview {
     target: Target,
     grant: ToolGrant<Target>,
-    ticket: Ticket,
+    ticket: Arc<Ticket>,
+    rate: u32,
+    channels: usize,
+    decisions: std::collections::HashMap<TrackId, (Vec<bool>, bool)>,
     cuts: Vec<Span>,
     included: Vec<bool>,
 }
@@ -311,8 +356,14 @@ impl Preview {
         if shift == Tick::ZERO {
             return Err("Include at least one pause.".into());
         }
+        if !self.captions_reviewed() {
+            return Err("Review each affected caption track for these cuts.".into());
+        }
         let original = s.active_sequence().ok_or(STALE)?;
         let mut staged = original.clone();
+        // Extract normally ripples every sync-locked caption lane. Isolate
+        // lanes kept at their original times without changing any lock.
+        let mut captions = std::mem::take(&mut staged.caption_tracks);
         let mut next = s.project.next_id;
         next.checked_add(6 * self.cuts.len() as u64).ok_or(STALE)?;
         let mut ctx = filmcraft_edit::EditCtx {
@@ -330,6 +381,21 @@ impl Preview {
                 return Err(COLLATERAL.into());
             }
         }
+        for track in &mut captions {
+            if self.decision(track.id) == Some(true) {
+                if track.locked || !track.sync_lock {
+                    return Err(COLLATERAL.into());
+                }
+                for span in self.selected().rev() {
+                    if self.ticket.is_cancelled() {
+                        return Err(STALE.into());
+                    }
+                    filmcraft_edit::captions::extract_range(track, TimeRange::from_bounds(Tick(span.start), Tick(span.end)));
+                }
+                track.check()?;
+            }
+        }
+        staged.caption_tracks = captions;
         for track in staged.all_tracks_mut().filter(|t| !t.transitions.is_empty()) {
             filmcraft_edit::remove_orphan_transitions(track);
         }
@@ -353,6 +419,17 @@ impl Preview {
     // fresh piece IDs and paired link IDs may differ from the originals.
     fn verify(&self, original: &Sequence, staged: &Sequence, shift: Tick) -> Result<(), String> {
         let mut expected = original.clone();
+        let ripple = self.ripple();
+        for t in &mut expected.caption_tracks {
+            if self.decision(t.id) == Some(true) {
+                t.captions.retain_mut(|c| {
+                    let end = ripple.map(c.end());
+                    c.start = ripple.map(c.start);
+                    c.duration = end - c.start;
+                    c.duration > Tick::ZERO
+                });
+            }
+        }
         let mut links = Vec::new();
         let mut ids = HashSet::<ClipId>::new();
         let mut seen = HashSet::new();
@@ -402,5 +479,203 @@ impl Preview {
             return Err(COLLATERAL.into());
         }
         Ok(())
+    }
+}
+
+/// Only timing and identity are needed for review. No caption text goes to the detector.
+#[derive(Clone, PartialEq)]
+pub struct CaptionLane {
+    pub id: TrackId,
+    pub name: String,
+    pub locked: bool,
+    pub sync_lock: bool,
+    cues: Vec<(ClipId, Tick, Tick)>,
+}
+
+impl CaptionLane {
+    pub fn editable(&self) -> bool {
+        self.sync_lock && !self.locked
+    }
+    pub fn count(&self) -> usize {
+        self.cues.len()
+    }
+}
+
+/// Sorted input spans and cumulative removed time before each span.
+pub struct Ripple(Vec<(Span, i64)>);
+
+impl Ripple {
+    fn map(&self, time: Tick) -> Tick {
+        let n = self.0.partition_point(|(cut, _)| cut.start < time.0);
+        if n == 0 {
+            return time;
+        }
+        let (cut, before) = self.0[n - 1];
+        Tick(time.0 - before - (time.0.min(cut.end) - cut.start))
+    }
+    pub fn changes<'a>(&'a self, lane: &'a CaptionLane) -> impl Iterator<Item = CaptionChange> + 'a {
+        lane.cues.iter().filter_map(move |&(id, start, end)| {
+            let to = (self.map(start), self.map(end));
+            (to != (start, end)).then_some(CaptionChange { id, start, end, to })
+        })
+    }
+}
+
+pub struct CaptionChange {
+    pub id: ClipId,
+    pub start: Tick,
+    pub end: Tick,
+    pub to: (Tick, Tick),
+}
+
+impl CaptionChange {
+    pub fn crosses(&self) -> bool {
+        self.to.1 - self.to.0 < self.end - self.start
+    }
+}
+
+impl Preview {
+    pub fn ripple(&self) -> Ripple {
+        let mut sum = 0;
+        Ripple(
+            self.selected()
+                .map(|cut| {
+                    let before = sum;
+                    sum += cut.end - cut.start;
+                    (cut, before)
+                })
+                .collect(),
+        )
+    }
+    pub fn decision(&self, id: TrackId) -> Option<bool> {
+        self.decisions.get(&id).filter(|(mask, _)| *mask == self.included).map(|(_, move_cues)| *move_cues)
+    }
+    /// Bind an explicit keep/remap decision to exactly the displayed cut mask.
+    pub fn review_captions(&mut self, id: TrackId, remap: bool) -> Result<(), String> {
+        let lane = self.target.captions.iter().find(|t| t.id == id).ok_or(STALE)?;
+        if !lane.editable() || self.ripple().changes(lane).next().is_none() {
+            return Err(COLLATERAL.into());
+        }
+        self.decisions.insert(id, (self.included.clone(), remap));
+        Ok(())
+    }
+    pub fn captions_reviewed(&self) -> bool {
+        let ripple = self.ripple();
+        self.target.captions.iter().all(|lane| !lane.editable() || ripple.changes(lane).next().is_none() || self.decision(lane.id).is_some())
+    }
+}
+
+/// One local comparison, in device-rate stereo. The output callback never
+/// opens media or consults project playback, proxies, effects or the mixer.
+pub struct Audition {
+    pub original: [Vec<f32>; 2],
+    pub shortened: [Vec<f32>; 2],
+    pub rate: u32,
+    ticket: Arc<Ticket>,
+}
+
+impl Audition {
+    pub fn cancelled(&self) -> bool {
+        self.ticket.is_cancelled()
+    }
+}
+
+impl Preview {
+    pub fn audition(&self, s: &Session, index: usize, device_rate: u32, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Audition>, String> {
+        self.check(s)?;
+        if self.included.get(index) != Some(&true) || self.ticket.is_cancelled() {
+            return Err("Choose a checked pause.".into());
+        }
+        if !(8000..=192000).contains(&device_rate) || !(8000..=192000).contains(&self.rate) || !(1..=2).contains(&self.channels) {
+            return Err("Audition requires mono or stereo and supported sample rates.".into());
+        }
+        let a = &self.target.audio.clip;
+        let cut = self.cuts[index];
+        let previous = self.selected().take_while(|c| c.end <= cut.start).last().map_or(a.start.0, |c| c.end);
+        let next = self.selected().find(|c| c.start >= cut.end).map_or(a.end().0, |c| c.start);
+        let second = filmcraft_time::Tick::from_units(1, 1).0;
+        let start = previous.max(cut.start.saturating_sub(second));
+        let end = next.min(cut.end.saturating_add(second));
+        if end - start > 30 * second {
+            return Err("This pause and its handles exceed the 30-second audition limit.".into());
+        }
+        let rate = self.rate;
+        let channels = self.channels;
+        let sample = |tick| (a.source_in + (Tick(tick) - a.start)).to_units_floor(i64::from(rate));
+        let first = sample(start);
+        let frames = (sample(end) - first) as usize;
+        let left = (sample(cut.start) - first) as usize;
+        let right = (sample(cut.end) - first) as usize;
+        if left >= right || right > frames || (left == 0 && right == frames) {
+            return Err("There is no retained audio to compare at this cut.".into());
+        }
+        let item = a.item;
+        let (path, stamp) = self.target.files[1].clone();
+        let services = s.services.clone();
+        let provider = s.media.full_res_provider(s.project.clone(), services.clone()).private_sources([item]);
+        let ticket = self.ticket.clone();
+        let source_end = a.source_in + a.duration;
+        PreviewTask::start_interruptible(
+            move |stop| {
+                let check = || {
+                    if stop.load(Ordering::Acquire) || ticket.is_cancelled() || services.file_stamp(&path).ok().flatten().as_ref() != Some(&stamp) {
+                        Err(STALE.to_owned())
+                    } else {
+                        Ok(())
+                    }
+                };
+                check()?;
+                let src = provider.source(item).ok_or(STALE)?;
+                let info = src.audio_info().ok_or(STALE)?;
+                if src.is_offline_slate() || src.info().duration < source_end || info.sample_rate != rate || info.channels as usize != channels {
+                    return Err(STALE.into());
+                }
+                let mut pcm = [Vec::with_capacity(frames), Vec::with_capacity(frames)];
+                for offset in (0..frames).step_by(8192) {
+                    check()?;
+                    let n = (frames - offset).min(8192);
+                    let block = src.audio(first + offset as i64, n, rate).map_err(|e| e.to_string())?;
+                    if block.sample_rate != rate
+                        || block.channels.len() != channels
+                        || block.channels.iter().any(|plane| plane.len() != n || plane.iter().any(|x| !x.is_finite()))
+                    {
+                        return Err("Invalid or incomplete audition audio.".into());
+                    }
+                    for (i, out) in pcm.iter_mut().enumerate() {
+                        out.extend_from_slice(&block.channels[i.min(channels - 1)]);
+                    }
+                }
+                // Render both versions from the very same approved samples. Use
+                // integer phase so rounding cannot accumulate across the splice.
+                let render = |skip: usize| -> Result<[Vec<f32>; 2], String> {
+                    let len = frames - skip;
+                    let count = (len as u64 * u64::from(device_rate) / u64::from(rate)) as usize;
+                    if count == 0 {
+                        return Err("Audition is shorter than one output sample.".into());
+                    }
+                    let mut out = [Vec::with_capacity(count), Vec::with_capacity(count)];
+                    let at = |i: usize| if i < left { i } else { i + skip };
+                    for i in 0..count {
+                        if i % 8192 == 0 && (stop.load(Ordering::Acquire) || ticket.is_cancelled()) {
+                            return Err(STALE.into());
+                        }
+                        let phase = i as u64 * u64::from(rate);
+                        let j = (phase / u64::from(device_rate)) as usize;
+                        let f = (phase % u64::from(device_rate)) as f32 / device_rate as f32;
+                        for (dst, src) in out.iter_mut().zip(&pcm) {
+                            let a = src[at(j)];
+                            let b = src[at((j + 1).min(len - 1))];
+                            dst.push(a * (1.0 - f) + b * f);
+                        }
+                    }
+                    Ok(out)
+                };
+                let original = render(0)?;
+                let shortened = render(right - left)?;
+                check()?;
+                Ok(Audition { original, shortened, rate: device_rate, ticket })
+            },
+            wake,
+        )
     }
 }
