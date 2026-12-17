@@ -15,6 +15,11 @@ pub fn attached(item: &TrackItem, include_disabled: bool) -> bool {
     })
 }
 
+pub(crate) fn matches_reader(media: &MediaClip, src: &SharedSource) -> bool {
+    let Ok((id, stamp)) = reviewed(media) else { return false };
+    !src.is_offline_slate() && src.audio_origin() == Some(filmcraft_media::AudioOrigin { size: id.size, fingerprint: id.fingerprint, modified: stamp.modified })
+}
+
 fn reviewed(media: &MediaClip) -> Result<(MediaIdentity, FileStamp), &'static str> {
     if media.offline
         || !matches!(media.media, MediaRef::File { .. })
@@ -122,7 +127,7 @@ impl Offline {
     }
 
     fn verify(&self, item: &TrackItem, src: &SharedSource, media: &MediaClip) -> Result<(), &'static str> {
-        if reviewed(media)? != (self.identity, self.stamp) {
+        if reviewed(media)? != (self.identity, self.stamp) || !matches_reader(media, src) {
             return Err("The reviewed audio file changed. Review Spectrum again.");
         }
         let live = Self::validate(self.spectrum.clone(), item, src.info(), self.rate, self.wet_percent, self.identity, self.stamp)?;

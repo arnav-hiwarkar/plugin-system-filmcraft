@@ -18,6 +18,7 @@ const KEY: &str = "plugin.library";
 
 pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
     sync_document(app);
+    app.session.clear_plugin_review();
     dismiss(app, ctx);
     app.plugin_window = Some((app.session.document_epoch, ctx.clone()));
 }
@@ -26,6 +27,9 @@ pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
 /// A new review opened in the same pass gets its own epoch in begin().
 pub(crate) fn sync_document(app: &mut FilmcraftApp) {
     if let Some((_, ctx)) = app.plugin_window.take_if(|(epoch, _)| app.quit_confirmed || *epoch != app.session.document_epoch) {
+        if app.quit_confirmed {
+            app.session.clear_plugin_review();
+        }
         dismiss(app, &ctx);
         super::delivery_plugin::forget_restore(&ctx);
         ctx.request_repaint();
@@ -40,7 +44,8 @@ fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if let Some(job) = app.picture_write.take() {
         job.cancel();
     }
-    app.session.clear_plugin_review();
+    // Session::begin_document already revoked the outgoing import. The new
+    // document may have imported its own package before this UI pass.
     app.forget_plugin_pick(ctx);
     app.plugin_browser = None;
     super::dialogs::host(ctx).with(|host| {
@@ -179,4 +184,27 @@ pub(super) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filmcraft_engine::{Session, multicam::dialogue};
+
+    #[test]
+    fn retiring_old_windows_preserves_import_in_replacement_document() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = FilmcraftApp::new(Session::default(), &ctx);
+        begin(&mut app, &ctx);
+        dialogue::import_bundled(&mut app.session).unwrap();
+        app.session.execute("file.newProject", serde_json::json!({"force":true})).unwrap();
+        assert!(app.session.plugin_review_status().is_none());
+        dialogue::import_bundled(&mut app.session).unwrap();
+        sync_document(&mut app);
+        assert!(app.plugin_window.is_none());
+        assert!(app.session.plugin_review_status().is_some());
+        begin(&mut app, &ctx);
+        assert!(app.session.plugin_review_status().is_none());
+    }
 }

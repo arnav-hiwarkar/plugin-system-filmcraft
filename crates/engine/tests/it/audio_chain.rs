@@ -368,7 +368,7 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
     assert_eq!(mix(&s, 47999, 1), [0.]);
     assert_eq!(mix(&s, 48000 + 8177, 1057), after[8177..9234]);
     assert_eq!(mix(&s, 96000, 1), [0.]);
-    assert_eq!(std::fs::read(wav).unwrap(), bytes);
+    assert_eq!(std::fs::read(&wav).unwrap(), bytes);
     let saved = dir.path().join("room.fcproj");
     s.execute("file.saveAs", json!({"path":saved})).unwrap();
     s.execute("edit.undo", json!({})).unwrap();
@@ -413,6 +413,29 @@ fn spectrum_private_interval_audition_seek_export_and_reopen() {
 
     let replacement = dir.path().join("replacement.wav");
     std::fs::write(&replacement, filmcraft_engine::previews::write_wav_f32(&vec![0.25; pcm.len()], 48000)).unwrap();
+    // Keep the pool and project warm. Replace the path with the same format,
+    // length and mtime so only the new reader's fingerprint distinguishes it.
+    let original = dir.path().join("original.wav");
+    let modified = std::fs::metadata(&wav).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+    std::fs::rename(&wav, &original).unwrap();
+    std::fs::rename(&replacement, &wav).unwrap();
+    {
+        let job = fresh.media.full_res_provider(fresh.project.clone(), fresh.services.clone()).own_sources();
+        let opened = job.source(trial.item).unwrap();
+        let old = reader.audio_origin().unwrap();
+        let new = opened.audio_origin().unwrap();
+        assert_eq!((old.size, old.modified), (new.size, new.modified));
+        assert_ne!(old.fingerprint, new.fingerprint);
+        let segments = fresh.previews.audio_segments(&fresh.project, seq);
+        assert!(segments[0].matches_sources(&fresh.project, &provider));
+        assert!(!segments[0].matches_sources(&fresh.project, &job));
+        export_settings.path = dir.path().join("external.wav").to_string_lossy().into_owned();
+        let error = export(&fresh.project, seq, &export_settings, &job, &Progress::default()).err().unwrap();
+        assert!(matches!(error, filmcraft_export::ExportError::Render(message) if message.contains("Spectrum")));
+    }
+    std::fs::rename(&wav, &replacement).unwrap();
+    std::fs::rename(&original, &wav).unwrap();
     fresh.execute("media.relink", json!({"item":item,"path":replacement,"force":true,"relinkOthers":false})).unwrap();
     assert_eq!(mix(&fresh, 60000, 256), vec![0.; 256]);
     let relinked = fresh.media.provider(fresh.project.clone(), fresh.services.clone());

@@ -441,7 +441,7 @@ impl PreviewStore {
         while pos < end {
             let i = segs.partition_point(|g| g.first_sample <= pos);
             let seg = i.checked_sub(1).map(|i| &segs[i]).filter(|g| pos < g.first_sample + g.samples);
-            let preview = seg.filter(|g| self.has_audio(&g.hash)).and_then(|g| self.load_audio(&g.hash).map(|a| (g, a)));
+            let preview = seg.filter(|g| self.has_audio(&g.hash) && g.matches_sources(project, sources)).and_then(|g| self.load_audio(&g.hash).map(|a| (g, a)));
             let next = match seg {
                 Some(g) => (g.first_sample + g.samples).min(end),
                 None => segs.get(i).map(|g| g.first_sample).unwrap_or(end).min(end),

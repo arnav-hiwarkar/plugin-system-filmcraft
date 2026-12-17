@@ -221,6 +221,21 @@ pub struct AudioSegment {
     pub first_sample: i64,
     pub samples: i64,
     pub hash: String,
+    #[serde(skip)]
+    spectrum_sources: Vec<ItemId>,
+}
+
+impl AudioSegment {
+    /// A project hash alone cannot tell which bytes a new decoder opened.
+    pub fn matches_sources(&self, project: &Project, sources: &dyn crate::SourceProvider) -> bool {
+        self.spectrum_sources.iter().all(|&id| {
+            project
+                .item(id)
+                .and_then(|i| i.as_media())
+                .zip(sources.source(id))
+                .is_some_and(|(media, src)| crate::audio_fx::spectrum::matches_reader(media, &src))
+        })
+    }
 }
 
 /// Audio segments of sequence `seq_id`: cut at every audio clip and audio transition edge. The
@@ -262,7 +277,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
             continue;
         }
         let t = Tick::from_units(a, sr);
-        let mut h = Fnv128(global.0);
+        let mut h = Fnv128 { state: global.state, spectrum_sources: Vec::new() };
         h.json(&(b - a));
         let mut heard = false;
         for (ti, tr) in seq.audio_tracks.iter().enumerate() {
@@ -292,7 +307,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
             }
         }
         if heard {
-            out.push(AudioSegment { first_sample: a, samples: b - a, hash: h.hex() });
+            out.push(AudioSegment { first_sample: a, samples: b - a, hash: h.hex(), spectrum_sources: h.spectrum_sources });
         }
     }
     out
@@ -319,7 +334,11 @@ fn hash_item(h: &mut Fnv128, project: &Project, it: &TrackItem, origin: Tick, ki
     // Spectrum approval depends on fields intentionally omitted from MediaContent.
     if kind == TrackKind::Audio && crate::audio_fx::spectrum::attached(it, false) {
         let media = project.item(it.item).and_then(|i| i.as_media());
-        h.json(&(it.item, media.map(|m| (&m.last_read, m.proxy.is_some()))));
+        if !h.spectrum_sources.contains(&it.item) {
+            h.spectrum_sources.push(it.item);
+        }
+        // Exclude WAVs made before decoder verification.
+        h.json(&("spectrum-reader-1", it.item, media.map(|m| (&m.last_read, m.proxy.is_some()))));
     }
     hash_source(h, project, it.item, kind, depth);
 }
@@ -543,29 +562,33 @@ fn native(project: &Project, seq: &Sequence, it: &TrackItem) -> bool {
 // ---------------------------------------------------------------- hashing
 
 /// 128-bit FNV-1a over the serde JSON form of values.
-struct Fnv128(u128);
+struct Fnv128 {
+    state: u128,
+    // Collect dependencies in the same traversal that hashes nested clips.
+    spectrum_sources: Vec<ItemId>,
+}
 
 impl Fnv128 {
     const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
     const PRIME: u128 = 0x0000000001000000000000000000013B;
     fn new() -> Self {
-        Self(Self::OFFSET)
+        Self { state: Self::OFFSET, spectrum_sources: Vec::new() }
     }
     fn json<T: Serialize + ?Sized>(&mut self, v: &T) {
         let _ = serde_json::to_writer(&mut *self, v);
-        self.0 ^= 0xff; // value separator
-        self.0 = self.0.wrapping_mul(Self::PRIME);
+        self.state ^= 0xff; // value separator
+        self.state = self.state.wrapping_mul(Self::PRIME);
     }
     fn hex(&self) -> String {
-        format!("{:032x}", self.0)
+        format!("{:032x}", self.state)
     }
 }
 
 impl std::io::Write for Fnv128 {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         for &b in buf {
-            self.0 ^= b as u128;
-            self.0 = self.0.wrapping_mul(Self::PRIME);
+            self.state ^= b as u128;
+            self.state = self.state.wrapping_mul(Self::PRIME);
         }
         Ok(buf.len())
     }

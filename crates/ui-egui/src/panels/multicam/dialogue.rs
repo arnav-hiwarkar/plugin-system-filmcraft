@@ -44,6 +44,7 @@ impl Stage {
 }
 
 struct Owner {
+    epoch: u64,
     ctx: egui::Context,
     target: Target,
     stage: Arc<Mutex<Stage>>,
@@ -146,6 +147,7 @@ pub(super) fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value,
     });
     form.set_notes(vec![tl!("Import a Dialogue package to review its identity and permission.").into()]);
     let owner = Owner {
+        epoch: app.session.document_epoch,
         ctx: ctx.clone(),
         target,
         stage,
@@ -789,7 +791,9 @@ impl FormOwner for Owner {
     }
 
     fn closed(&mut self, app: &mut FilmcraftApp, _: bool) {
-        app.session.clear_plugin_review();
+        if self.epoch == app.session.document_epoch {
+            app.session.clear_plugin_review();
+        }
         self.stop();
     }
 }

@@ -261,7 +261,19 @@ impl FrameRequest {
     }
 }
 
+/// File evidence captured from the reader that supplied this decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioOrigin {
+    pub size: u64,
+    pub fingerprint: u64,
+    pub modified: i128,
+}
+
 pub trait MediaSource: Send + Sync {
+    /// Never infer this from a path or the project's last read.
+    fn audio_origin(&self) -> Option<AudioOrigin> {
+        None
+    }
     fn info(&self) -> &MediaInfo;
     /// The frame displayed at media time `req.time`.
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>>;
