@@ -83,7 +83,7 @@ impl Target {
                 Command::ReviewNotes { export } => Input::Notes(Exchange::new(s.active_sequence().ok_or(STALE)?, *export)?),
                 Command::Captions { .. } => Input::Srt(None),
                 Command::Markers(_) | Command::Beats(_) => Input::audio(s)?,
-                Command::Audio(_) => {
+                Command::Audio(_) | Command::Spectrum(_) => {
                     return Err("Open this package with Clip → Audio Chain.".into());
                 }
                 _ => return Err("Choose a caption, review notes, beat grid or transient marker package.".into()),

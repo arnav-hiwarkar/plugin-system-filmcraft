@@ -1,11 +1,13 @@
 use crate::{EngineError, Session};
 use craft_field::audio::{Chain, Format, Pcm, Stage};
+use craft_field::spectrum::Spectrum;
 pub use craft_plugin_review::PreviewTask;
 use craft_plugin_review::{
     library::Entry,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
 };
 use filmcraft_project::{EffectInstance, FileStamp, ItemId, MediaRef, Project, TrackId, TrackItem};
+use filmcraft_render::audio_fx::spectrum::Offline;
 use filmcraft_render::{
     SourceProvider,
     audio_fx::{AUDIO_CHAIN, MAX_CHAIN_BYTES, blend_audio_sample, encode_audio_chain},
@@ -124,7 +126,7 @@ impl Target {
         }
         let chain: Chain = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         chain.prepare(self.format)?;
-        Ok(Consent { requests: Arc::default(), target: self.clone(), chain, offer: None, stamp: self.stamp(s)? })
+        Ok(Consent { requests: Arc::default(), target: self.clone(), recipe: Recipe::Chain(chain), offer: None, stamp: self.stamp(s)? })
     }
 
     pub fn choose(&self, s: &mut Session, path: &Path) -> Result<Consent, String> {
@@ -149,16 +151,38 @@ impl Target {
             if matches!(&offer.tool.command, Command::Captions { .. } | Command::Markers(_)) {
                 return Err("Open this package with Clip → Captions and Markers.".into());
             }
-            let Command::Audio(chain) = &offer.tool.command else {
-                return Err("Audio Chain accepts only audio processing packages.".into());
+            let recipe = match &offer.tool.command {
+                Command::Audio(chain) => {
+                    chain.prepare(self.format)?;
+                    Recipe::Chain(chain.clone())
+                }
+                Command::Spectrum(settings) => {
+                    self.offline(s, settings, 100)?;
+                    Recipe::Spectrum(settings.clone())
+                }
+                _ => return Err("Audio Chain accepts only audio processing packages.".into()),
             };
-            chain.prepare(self.format)?;
-            Ok(Consent { requests: Arc::default(), target: self.clone(), chain: chain.clone(), offer: Some(offer), stamp: self.stamp(s)? })
+            Ok(Consent { requests: Arc::default(), target: self.clone(), recipe, offer: Some(offer), stamp: self.stamp(s)? })
         })();
         if result.is_err() {
             s.clear_plugin_review();
         }
         result
+    }
+
+    fn offline(&self, s: &Session, settings: &Spectrum, wet: u8) -> Result<Offline, String> {
+        let clip = &self.clip;
+        let track = s.active_sequence().and_then(|q| q.track(self.track)).ok_or(STALE)?;
+        let media = s.project.item(clip.item).and_then(|i| i.as_media()).ok_or(STALE)?;
+        if s.media.offline_status(clip.item).is_some()
+            || media.proxy.is_some()
+            || media.interpret.audio_channels.is_some()
+            || media.interpret.frame_rate.is_some()
+            || track.transitions.iter().any(|t| t.from == Some(clip.id) || t.to == Some(clip.id))
+        {
+            return Err("Choose online audio without proxies, interpretation or transition handles.".into());
+        }
+        Ok(Offline::new(settings.clone(), clip, &media.info, self.format.sample_rate(), wet)?)
     }
 
     pub(super) fn stamp(&self, s: &Session) -> Result<(String, FileStamp), String> {
@@ -171,10 +195,16 @@ impl Target {
 }
 
 #[derive(Clone)]
+enum Recipe {
+    Chain(Chain),
+    Spectrum(Spectrum),
+}
+
+#[derive(Clone)]
 pub struct Consent {
     requests: Arc<AtomicUsize>,
     target: Target,
-    chain: Chain,
+    recipe: Recipe,
     offer: Option<ToolOffer>,
     stamp: (String, FileStamp),
 }
@@ -196,17 +226,47 @@ impl Consent {
         self.offer.as_ref()
     }
 
+    pub fn is_spectrum(&self) -> bool {
+        matches!(self.recipe, Recipe::Spectrum(_))
+    }
+
     pub fn stages(&self) -> impl Iterator<Item = String> + '_ {
-        self.chain.stages.iter().map(|stage| match stage {
-            Stage::Gain { db } => format!("Gain · {db} dB"),
-            Stage::Clip { ceiling_db } => format!("Clip · ceiling {ceiling_db} dB"),
-            Stage::HighPass { hz } => format!("High pass · {hz} Hz"),
-            Stage::LowPass { hz } => format!("Low pass · {hz} Hz"),
-            Stage::Echo { delay_ms, feedback, mix } => format!("Echo · {delay_ms} ms · feedback {feedback} · mix {mix}"),
-            Stage::Compressor { threshold_db, ratio, attack_ms, release_ms } => {
-                format!("Compressor · {threshold_db} dB · {ratio}∶1 · attack {attack_ms} ms · release {release_ms} ms")
+        match &self.recipe {
+            Recipe::Spectrum(settings) => {
+                let clip = &self.target.clip;
+                let rate = self.target.format.sample_rate();
+                let mut lines = vec![format!(
+                    "{} frames at {rate} Hz · source starts at sample {}",
+                    clip.duration.to_units_floor(i64::from(rate)),
+                    clip.source_in.to_units_floor(i64::from(rate))
+                )];
+                if let Some(h) = settings.hum {
+                    lines.push(format!("Hum · {} Hz · {} harmonics · reduce {} dB", h.hz, h.harmonics, h.reduction_db));
+                }
+                if let Some(p) = settings.noise_print {
+                    lines.push(format!("Noise print · clip [{} ms, {} ms) · reduce {} dB", p.start_ms, p.end_ms, p.reduction_db));
+                }
+                for band in &settings.bands {
+                    lines.push(format!("{}–{} Hz · reduce {} dB", band.low_hz, band.high_hz, band.reduction_db));
+                }
+                lines
             }
-        })
+            Recipe::Chain(chain) => chain
+                .stages
+                .iter()
+                .map(|stage| match stage {
+                    Stage::Gain { db } => format!("Gain · {db} dB"),
+                    Stage::Clip { ceiling_db } => format!("Clip · ceiling {ceiling_db} dB"),
+                    Stage::HighPass { hz } => format!("High pass · {hz} Hz"),
+                    Stage::LowPass { hz } => format!("Low pass · {hz} Hz"),
+                    Stage::Echo { delay_ms, feedback, mix } => format!("Echo · {delay_ms} ms · feedback {feedback} · mix {mix}"),
+                    Stage::Compressor { threshold_db, ratio, attack_ms, release_ms } => {
+                        format!("Compressor · {threshold_db} dB · {ratio}∶1 · attack {attack_ms} ms · release {release_ms} ms")
+                    }
+                })
+                .collect(),
+        }
+        .into_iter()
     }
 
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
@@ -223,7 +283,13 @@ impl Consent {
         if target != self.target || stamp != self.stamp {
             return Err(STALE.into());
         }
-        let text = encode_audio_chain(&self.chain, wet_percent)?;
+        let (text, offline) = match &self.recipe {
+            Recipe::Chain(chain) => (encode_audio_chain(chain, wet_percent)?, None),
+            Recipe::Spectrum(settings) => {
+                let effect = target.offline(s, settings, wet_percent)?;
+                (effect.encode()?, Some(effect))
+            }
+        };
         let approval = if let Some(offer) = self.offer {
             let scope = Scope { target: target.clone(), stamp: stamp.clone(), wet_percent };
             let grant = s.plugin_review.enable_tool(&offer, Scope { target: self.target, stamp: self.stamp, wet_percent })?;
@@ -243,6 +309,17 @@ impl Consent {
                 }
                 let src = provider.source(target.clip.item).ok_or("Cannot open a private audio reader for this file.")?;
                 let rate = target.format.sample_rate();
+                if let Some(effect) = offline {
+                    let (dry, wet) = effect.render(&target.clip, &src, cancelled)?;
+                    let before = peaks(&dry);
+                    let after = peaks(&wet);
+                    let seconds = (wet.len() / 2) as f32 / rate as f32;
+                    let audition = Some(Arc::new(Audition { dry, wet, rate, cancellation: cancellation.ok_or(STALE)?, requests: requests.clone(), current }));
+                    return Ok(Preview { requests, current, target, stamp, text, wet_percent, approval, before, after, seconds, audition });
+                }
+                let Recipe::Chain(chain) = self.recipe else {
+                    return Err(STALE.into());
+                };
                 let start = target.clip.start.to_units_floor(rate as i64);
                 let frames = target.clip.end().to_units_floor(rate as i64).saturating_sub(start).clamp(0, 2 * rate as i64) as usize;
                 if frames == 0 {
@@ -257,7 +334,7 @@ impl Consent {
                 }
                 let before = peaks(&pcm);
                 let dry = (wet_percent != 100).then(|| pcm.clone());
-                self.chain.render(&mut Pcm::new(target.format, &mut pcm)?, || !cancelled())?;
+                chain.render(&mut Pcm::new(target.format, &mut pcm)?, || !cancelled())?;
                 if let Some(dry) = dry {
                     for (sample, original) in pcm.iter_mut().zip(dry) {
                         *sample = blend_audio_sample(original, *sample, wet_percent);
@@ -266,7 +343,19 @@ impl Consent {
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
-                Ok(Preview { requests, current, target, stamp, text, wet_percent, approval, before, after: peaks(&pcm), seconds: frames as f32 / rate as f32 })
+                Ok(Preview {
+                    audition: None,
+                    requests,
+                    current,
+                    target,
+                    stamp,
+                    text,
+                    wet_percent,
+                    approval,
+                    before,
+                    after: peaks(&pcm),
+                    seconds: frames as f32 / rate as f32,
+                })
             },
             wake,
         )
@@ -277,7 +366,43 @@ fn peaks(samples: &[f32]) -> Vec<f32> {
     samples.chunks(samples.len().div_ceil(128) * 2).map(|chunk| chunk.iter().fold(0.0f32, |peak, x| peak.max(x.abs()))).collect()
 }
 
+pub struct Audition {
+    dry: Vec<f32>,
+    wet: Vec<f32>,
+    rate: u32,
+    cancellation: craft_plugin_review::Cancellation,
+    requests: Arc<AtomicUsize>,
+    current: usize,
+}
+
+impl Audition {
+    pub fn fill(&self, processed: bool, device_rate: u32, cursor: &mut u64, output: &mut [f32], channels: usize, map: [u32; 2]) -> bool {
+        output.fill(0.);
+        if self.cancellation.is_cancelled() || self.requests.load(Ordering::Acquire) != self.current || channels == 0 || !(8000..=192000).contains(&device_rate)
+        {
+            return true;
+        }
+        let samples = if processed { &self.wet } else { &self.dry };
+        let count = samples.len() / 2;
+        let rate = u64::from(device_rate);
+        let total = count as u64 * rate / u64::from(self.rate);
+        for frame in output.chunks_exact_mut(channels) {
+            if *cursor >= total {
+                return true;
+            }
+            let phase = *cursor * u64::from(self.rate);
+            let index = (phase / rate) as usize;
+            let f = (phase % rate) as f32 / device_rate as f32;
+            let sample = |c: usize| samples[2 * index + c] * (1. - f) + samples[2 * (index + 1).min(count - 1) + c] * f;
+            crate::settings::map_output(&[sample(0)], &[sample(1)], frame, channels, map);
+            *cursor += 1;
+        }
+        *cursor >= total
+    }
+}
+
 pub struct Preview {
+    audition: Option<Arc<Audition>>,
     requests: Arc<AtomicUsize>,
     current: usize,
     target: Target,
@@ -291,6 +416,11 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn audition(&self, s: &Session) -> Result<Weak<Audition>, String> {
+        self.check(s)?;
+        self.audition.as_ref().map(Arc::downgrade).ok_or_else(|| "Preview a spectrum package first.".into())
+    }
+
     pub fn check(&self, s: &Session) -> Result<(), String> {
         if self.requests.load(Ordering::Acquire) != self.current {
             return Err("Preview the latest mix before applying.".into());

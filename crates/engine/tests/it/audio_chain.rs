@@ -259,3 +259,133 @@ fn audio_package_approval_is_bound_to_import_clip_and_mix() {
     let source = filmcraft_codecs::open_bytes("mix.wav", std::fs::read(output).unwrap().into()).unwrap();
     assert_eq!(source.audio(0, 4800, 48000).unwrap().channels[0], after);
 }
+
+#[test]
+fn spectrum_private_interval_audition_seek_export_and_reopen() {
+    use craft_field::spectrum::Spectrum;
+    use craft_plugin_review::tool::{Command, Tool};
+    use filmcraft_engine::library::{Catalog, Host, Route};
+    use filmcraft_export::{ExportSettings, Format, Progress, SampleFormat, export};
+    use filmcraft_render::{SourceProvider, audio_fx::spectrum::Offline};
+    use filmcraft_time::{Tick, TimeRange};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("room.craftplugin");
+    let settings: Spectrum = serde_json::from_value(json!({
+        "hum":{"hz":50.0,"harmonics":3,"reduction_db":18.0},
+        "noise_print":{"start_ms":250,"end_ms":750,"reduction_db":9.0},
+        "bands":[{"low_hz":3000.0,"high_hz":3600.0,"reduction_db":6.0}]
+    }))
+    .unwrap();
+    let tool = Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.room".into(),
+        version: [1, 0, 0],
+        title: "Room".into(),
+        command: Command::Spectrum(settings.clone()),
+    };
+    std::fs::write(&path, tool.pack().unwrap()).unwrap();
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    assert_eq!(entry.target(Host::FilmCraft).unwrap().route, Route::Audio);
+    let wav = dir.path().join("room.wav");
+    let pcm: Vec<f32> = (0..48000)
+        .flat_map(|i| {
+            let phase = i as f32 * std::f32::consts::TAU / 48000.;
+            let signal = 0.4 * (phase * 50.).sin() + 0.1 * (phase * 3250.).sin();
+            [signal, -0.5 * signal]
+        })
+        .collect();
+    let bytes = filmcraft_engine::previews::write_wav_f32(&pcm, 48000);
+    std::fs::write(&wav, &bytes).unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Room","fps":25,"audio":1,"video":1})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+    let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":1.0})).unwrap()["clips"][0].as_u64().unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let mut trial = s.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+    let info = &s.project.item(trial.item).unwrap().as_media().unwrap().info;
+    let eligible = |item: &filmcraft_project::TrackItem, settings| Offline::new(settings, item, info, 48000, 75).is_ok();
+    assert!(eligible(&trial, settings.clone()));
+    let mut invalid = settings.clone();
+    invalid.noise_print.as_mut().unwrap().end_ms = 1001;
+    assert!(!eligible(&trial, invalid));
+    let mut invalid = settings.clone();
+    invalid.noise_print.as_mut().unwrap().end_ms = 251;
+    assert!(!eligible(&trial, invalid));
+    trial.source_in = Tick(1);
+    assert!(!eligible(&trial, settings.clone()));
+    trial.source_in = Tick::from_units(1, 48000);
+    assert!(!eligible(&trial, settings.clone()));
+    trial.source_in = Tick::from_units(4800, 48000);
+    trial.duration = Tick::from_units(38400, 48000);
+    let trimmed = Offline::new(settings.clone(), &trial, info, 48000, 75).unwrap();
+    let reader = s.media.provider(s.project.clone(), s.services.clone()).source(trial.item).unwrap();
+    let calls = std::cell::Cell::new(0);
+    assert!(
+        trimmed
+            .render(&trial, &reader, || {
+                calls.set(calls.get() + 1);
+                calls.get() > 1
+            })
+            .is_err()
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(trimmed.render(&trial, &reader, || false).unwrap().0, pcm[9600..86400]);
+    trial.source_in = Tick::from_units(4799, 48000);
+    assert!(trimmed.render(&trial, &reader, || false).is_err());
+    trial.source_in = Tick::ZERO;
+    trial.duration = Tick::from_units(11, 1);
+    assert!(!eligible(&trial, settings.clone()));
+
+    let before = mix(&s, 48000, 48000);
+    let target = Target::capture(&s).unwrap();
+    let consent = target.choose(&mut s, &path).unwrap();
+    assert!(consent.stages().any(|line| line.contains("[250 ms, 750 ms)")));
+    let stale = approved_mix(&s, consent.clone(), 75);
+    let audio = stale.audition(&s).unwrap().upgrade().unwrap();
+    assert!(consent.preview_mix(&s, 101, || {}).is_err());
+    let mut stopped = [1.; 32];
+    assert!(audio.fill(true, 48000, &mut 0, &mut stopped, 2, [0, 1]));
+    assert_eq!(stopped, [0.; 32]);
+    assert!(stale.apply(&mut s).is_err());
+
+    let consent = target.from_entry(&mut s, &entry).unwrap();
+    let proposal = approved_mix(&s, consent, 75);
+    let audio = proposal.audition(&s).unwrap().upgrade().unwrap();
+    let mut dry = vec![0.; pcm.len()];
+    let mut wet = vec![0.; pcm.len()];
+    assert!(audio.fill(false, 48000, &mut 0, &mut dry, 2, [0, 1]));
+    assert!(audio.fill(true, 48000, &mut 0, &mut wet, 2, [0, 1]));
+    assert_eq!(dry, pcm);
+    let expected = settings.render(&dry, 48000, 2, || false).unwrap();
+    assert!(wet.iter().zip(expected).zip(&dry).all(|((&w, e), &d)| (w - (e * 0.75 + d * 0.25)).abs() < 1e-6));
+    assert_ne!(wet, dry);
+    assert_eq!(mix(&s, 48000, 48000), before);
+    std::fs::remove_file(&path).unwrap();
+    proposal.apply(&mut s).unwrap();
+    let after = mix(&s, 48000, 48000);
+    assert!(after.iter().zip(wet.chunks_exact(2)).all(|(&a, p)| (a - p[0]).abs() < 1e-5));
+    assert_eq!(mix(&s, 47999, 1), [0.]);
+    assert_eq!(mix(&s, 48000 + 8177, 1057), after[8177..9234]);
+    assert_eq!(mix(&s, 96000, 1), [0.]);
+    assert_eq!(std::fs::read(wav).unwrap(), bytes);
+    let saved = dir.path().join("room.fcproj");
+    s.execute("file.saveAs", json!({"path":saved})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mix(&s, 48000, 48000), before);
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":saved})).unwrap();
+    assert_eq!(mix(&fresh, 48000, 48000), after);
+    let output = dir.path().join("range.wav");
+    let mut export_settings = ExportSettings {
+        format: Format::Wav,
+        path: output.to_string_lossy().into_owned(),
+        range: Some(TimeRange::new(Tick::from_units(60000, 48000), Tick::from_units(12000, 48000))),
+        ..Default::default()
+    };
+    export_settings.audio.set_sample_format(SampleFormat::Float32);
+    let provider = fresh.media.provider(fresh.project.clone(), fresh.services.clone());
+    export(&fresh.project, fresh.state.active_sequence.unwrap(), &export_settings, &provider, &Progress::default()).unwrap();
+    let source = filmcraft_codecs::open_bytes("range.wav", std::fs::read(output).unwrap().into()).unwrap();
+    assert_eq!(source.audio(0, 12000, 48000).unwrap().channels[0], after[12000..24000]);
+}

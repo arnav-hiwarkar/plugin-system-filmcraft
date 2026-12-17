@@ -7,6 +7,11 @@ use filmcraft_engine::audio_chain::{Consent, Preview, PreviewTask, Target};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
 enum Step {
     Choose,
     Picking(Receiver<Picked>),
@@ -17,6 +22,8 @@ enum Step {
 }
 
 enum Action {
+    Listen(bool),
+    Silence,
     Choose,
     Browse,
     Adjust,
@@ -25,6 +32,7 @@ enum Action {
 }
 
 struct AudioDialog {
+    listening: Option<(Arc<AtomicBool>, f64)>,
     target: Target,
     step: Step,
     wet: u8,
@@ -38,7 +46,7 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     let target = Target::capture(&app.session)?;
     super::dialogs::host(ctx).with(|host| {
         if host.get::<AudioDialog>().is_none() {
-            host.open(AudioDialog { target, wet: 100, browser: None, step: Step::Choose, action: None, error: None });
+            host.open(AudioDialog { listening: None, target, wet: 100, browser: None, step: Step::Choose, action: None, error: None });
         }
     });
     Ok(json!({"dialog":"plugin.audioChain"}))
@@ -59,7 +67,7 @@ fn waveform(ui: &mut egui::Ui, label: &str, peaks: &[f32], scale: f32) {
 
 impl AudioDialog {
     fn ready(&self) -> bool {
-        matches!(self.step, Step::Ready(..)) && self.action.is_none()
+        matches!(self.step, Step::Ready(..)) && self.action.is_none() && self.listening.is_none()
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -94,16 +102,40 @@ impl AudioDialog {
                     }
                 });
                 ui.add(egui::Slider::new(&mut self.wet, 0..=100).suffix("%").text(tl!("Wet")));
-                ui.label(tl!("Read up to two seconds of this clip for a private waveform preview. Apply can replace its audio chain once for the entire clip. No audio leaves the editor."));
+                if consent.is_spectrum() {
+                    ui.label(tl!(
+                        "Read this entire clip privately for spectrum analysis and listening. Apply replaces its audio chain once. No media file is written."
+                    ));
+                } else {
+                    ui.label(tl!("Read up to two seconds of this clip for a private waveform preview. Apply can replace its audio chain once for the entire clip. No audio leaves the editor."));
+                }
                 if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
-            Step::Ready(preview, _) => {
+            Step::Ready(preview, consent) => {
                 let wet = self.wet;
                 ui.label(tlf!("Wet · {wet}%", wet));
                 let seconds = format!("{:.2}", preview.seconds);
-                ui.label(tlf!("First {seconds} s · linear peaks before clip effects and gain", seconds));
+                if consent.is_spectrum() {
+                    ui.label(tlf!("Entire clip · {seconds} s before effects and gain", seconds));
+                    if self.listening.is_some() {
+                        if ui.button(tl!("Stop audition")).clicked() {
+                            self.action = Some(Action::Silence);
+                        }
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(tl!("Listen to source")).clicked() {
+                            self.action = Some(Action::Listen(false));
+                        }
+                        if ui.button(tl!("Listen to mix")).clicked() {
+                            self.action = Some(Action::Listen(true));
+                        }
+                    });
+                } else {
+                    ui.label(tlf!("First {seconds} s · linear peaks before clip effects and gain", seconds));
+                }
                 let scale = preview.before.iter().chain(&preview.after).copied().fold(1.0f32, f32::max);
                 waveform(ui, tl!("Source"), &preview.before, scale);
                 waveform(ui, tl!("With chain"), &preview.after, scale);
@@ -133,6 +165,18 @@ impl AudioDialog {
             self.action = None;
             return Err(e);
         }
+        if let Some((done, deadline)) = &self.listening {
+            if let Step::Ready(preview, _) = &self.step {
+                preview.check(&app.session)?;
+            }
+            if done.load(Ordering::Acquire) || app.now() > *deadline || app.transport_running() || app.playback.tts_preview {
+                stop_output(app, ctx);
+                self.listening = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            }
+        }
         if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
             self.step = Step::Review(self.target.from_entry(&mut app.session, &entry)?);
             ctx.request_repaint();
@@ -143,8 +187,23 @@ impl AudioDialog {
             }
             self.error = None;
             ctx.request_repaint();
+            if let Action::Listen(processed) = action {
+                if let Step::Ready(preview, _) = &self.step {
+                    match listen(app, ctx, preview, processed) {
+                        Ok(state) => self.listening = Some(state),
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                return Ok(());
+            }
+            if matches!(action, Action::Silence) {
+                stop_output(app, ctx);
+                self.listening = None;
+                return Ok(());
+            }
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
+                Action::Listen(_) | Action::Silence => {}
                 Action::Adjust => {
                     if let Step::Ready(_, consent) = previous {
                         self.step = Step::Review(consent);
@@ -250,9 +309,63 @@ impl StackDialog for AudioDialog {
     }
 }
 
+fn output_id() -> egui::Id {
+    egui::Id::new("audio-chain-output")
+}
+
+fn stop_output(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let token = ctx.data_mut(|d| {
+        let token = d.get_temp::<Weak<()>>(output_id());
+        d.remove::<Weak<()>>(output_id());
+        token
+    });
+    if token.and_then(|t| t.upgrade()).is_some()
+        && let Some(output) = app.audio.as_mut()
+    {
+        output.stop();
+    }
+}
+
+fn listen(app: &mut FilmcraftApp, ctx: &egui::Context, preview: &Preview, processed: bool) -> Result<(Arc<AtomicBool>, f64), String> {
+    if app.transport_running() || app.playback.tts_preview || app.synthetic_pass {
+        return Err(tl!("Stop playback or recording before auditioning.").into());
+    }
+    let audio = preview.audition(&app.session)?;
+    let prefs = &app.session.prefs.audio_hardware;
+    let map = [prefs.map_left, prefs.map_right];
+    app.release_scrub_output();
+    let output = app.audio.as_mut().ok_or(tl!("Audio output is unavailable."))?;
+    let rate = output.sample_rate();
+    if !(8000..=192000).contains(&rate) || output.channels() == 0 {
+        return Err(tl!("Unsupported audio output.").into());
+    }
+    let owner = Arc::new(());
+    let token = Arc::downgrade(&owner);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    let mut cursor = 0;
+    let started = output.start(Box::new(move |buf, ch| {
+        let _lease = &owner;
+        buf.fill(0.);
+        if audio.upgrade().is_none_or(|pcm| pcm.fill(processed, rate, &mut cursor, buf, ch, map)) {
+            finished.store(true, Ordering::Release);
+        }
+    }));
+    match started {
+        Ok(actual) if actual == rate => {}
+        other => {
+            output.stop();
+            return Err(other.err().unwrap_or_else(|| tl!("Audio output rate changed. Try again.").to_owned()));
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(output_id(), token));
+    Ok((done, app.now() + f64::from(preview.seconds) + 2.))
+}
+
 pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let host = super::dialogs::host(ctx);
     if let Some(result) = host.with(|h| h.take::<AudioDialog>()) {
+        stop_output(app, ctx);
         if let DialogResult::Ok(preview) = result {
             app.ui.status = if app.synthetic_pass {
                 tl!("Apply the audio chain in the editor window.").to_owned()
@@ -272,6 +385,8 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
             && let Err(e) = dialog.update(app, ctx)
         {
             app.session.clear_plugin_review();
+            stop_output(app, ctx);
+            dialog.listening = None;
             dialog.browser = None;
             if !matches!(dialog.step, Step::Stale) {
                 dialog.step = Step::Choose;
@@ -282,7 +397,8 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     });
 }
 
-pub(super) fn dismiss(ctx: &egui::Context) {
+pub(super) fn dismiss(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    stop_output(app, ctx);
     super::dialogs::host(ctx).with(|host| {
         host.close_by_id(dialog_id("plugin.audioChain"));
         let _ = host.take::<AudioDialog>();
