@@ -1,6 +1,6 @@
 use filmcraft_engine::{
     Session,
-    audio_chain::{Preview, Target},
+    audio_chain::{Consent, Preview, Target},
 };
 use serde_json::json;
 use std::{path::Path, sync::mpsc};
@@ -11,10 +11,14 @@ static AUDIO_PREVIEW: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn preview(session: &Session, path: &Path) -> Preview {
     let consent = Target::capture(session).unwrap().import(session, path).unwrap();
+    approved_mix(session, consent, 100)
+}
+
+fn approved_mix(session: &Session, consent: Consent, wet: u8) -> Preview {
     let slot = AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (send, recv) = mpsc::channel();
     let task = consent
-        .preview(session, move || {
+        .preview_mix(session, wet, move || {
             let _ = send.send(());
         })
         .unwrap();
@@ -162,4 +166,89 @@ fn audio_chain_long_echo_seeks_and_stereo_wav_export_match_continuous_mix() {
             assert!(actual.as_slice() == &expected[start..], "stereo PCM differs for range starting at {start}");
         }
     }
+}
+
+#[test]
+fn audio_package_approval_is_bound_to_import_clip_and_mix() {
+    use craft_field::audio::{Chain, Stage};
+    use craft_plugin_review::tool::{Command, Tool};
+    use filmcraft_engine::library::Catalog;
+    use filmcraft_export::{ExportSettings, Format, Progress, SampleFormat, export};
+    use filmcraft_time::{Tick, TimeRange};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gain.craftplugin");
+    let tool = Tool {
+        schema: "craft.tool.1".into(),
+        id: "studio.example.voice-gain".into(),
+        version: [1, 0, 0],
+        title: "Voice Gain".into(),
+        command: Command::Audio(Chain { version: 1, stages: vec![Stage::Gain { db: -12.0 }] }),
+    };
+    std::fs::write(&path, tool.pack().unwrap()).unwrap();
+    let entry = Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let wav = dir.path().join("voice.wav");
+    let mut pcm = vec![0.0; 48000 * 2];
+    pcm[200..202].copy_from_slice(&[0.8, -0.4]);
+    std::fs::write(&wav, filmcraft_engine::previews::write_wav_f32(&pcm, 48000)).unwrap();
+    let mut s = Session::default();
+    s.execute("file.newSequence", json!({"name":"Voice","audio":1,"video":1})).unwrap();
+    let item = s.execute("file.import", json!({"paths":[wav]})).unwrap()["items"][0].as_u64().unwrap();
+    let clip = s.execute("timeline.place", json!({"item":item,"audioTrack":"A1","seconds":0.0})).unwrap()["clips"][0].as_u64().unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    let before = mix(&s, 0, 4800);
+    let target = Target::capture(&s).unwrap();
+    let card = dir.path().join("card.craftplugin");
+    std::fs::write(&card, craft_plugin_review::card::Card::guest().pack().unwrap()).unwrap();
+    assert!(target.choose(&mut s, &card).is_err());
+    assert!(s.plugin_review_status().is_none());
+    let consent = target.choose(&mut s, &path).unwrap();
+    assert!(!consent.package().unwrap().status.enabled);
+    assert!(consent.clone().preview_mix(&s, 101, || {}).is_err());
+    let dry = approved_mix(&s, consent, 0);
+    assert_eq!(dry.before, dry.after);
+    let consent = target.from_entry(&mut s, &entry).unwrap();
+    assert!(dry.apply(&mut s).is_err());
+    let stale = approved_mix(&s, consent, 50);
+    assert!(target.choose(&mut s, &dir.path().join("missing.craftplugin")).is_err());
+    assert!(stale.apply(&mut s).is_err());
+    let consent = target.choose(&mut s, &path).unwrap();
+    let stale = approved_mix(&s, consent, 50);
+    s.execute("timeline.select", json!({"clips":[]})).unwrap();
+    s.execute("timeline.select", json!({"clips":[clip]})).unwrap();
+    assert!(stale.apply(&mut s).is_err());
+    assert_eq!(mix(&s, 0, 4800), before);
+
+    let history = s.history.undo.len();
+    let consent = Target::capture(&s).unwrap().from_entry(&mut s, &entry).unwrap();
+    let result = approved_mix(&s, consent, 50);
+    let ratio = 0.5 * (1.0 + 10f32.powf(-12.0 / 20.0));
+    assert!(result.before[0] > 0.1);
+    assert!((result.after[0] - result.before[0] * ratio).abs() < 1e-6);
+    std::fs::remove_file(&path).unwrap();
+    result.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let after = mix(&s, 0, 4800);
+    assert_ne!(after, before);
+    assert!(after.iter().zip(&before).all(|(a, b)| (a - b * ratio).abs() < 1e-6));
+    let saved = dir.path().join("voice.fcproj");
+    s.execute("file.saveAs", json!({"path":saved})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mix(&s, 0, 4800), before);
+    let mut fresh = Session::default();
+    fresh.execute("file.open", json!({"path":saved})).unwrap();
+    assert_eq!(mix(&fresh, 0, 4800), after);
+
+    let output = dir.path().join("mix.wav");
+    let mut settings = ExportSettings {
+        format: Format::Wav,
+        path: output.to_string_lossy().into_owned(),
+        range: Some(TimeRange::new(Tick(0), Tick::from_units(4800, 48000))),
+        ..Default::default()
+    };
+    settings.audio.set_sample_format(SampleFormat::Float32);
+    let provider = fresh.media.provider(fresh.project.clone(), fresh.services.clone());
+    export(&fresh.project, fresh.state.active_sequence.unwrap(), &settings, &provider, &Progress::default()).unwrap();
+    let source = filmcraft_codecs::open_bytes("mix.wav", std::fs::read(output).unwrap().into()).unwrap();
+    assert_eq!(source.audio(0, 4800, 48000).unwrap().channels[0], after);
 }

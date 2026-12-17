@@ -11,13 +11,15 @@ enum Step {
     Choose,
     Picking(Receiver<Picked>),
     Review(Consent),
-    Rendering(PreviewTask<Preview>),
-    Ready(Preview),
+    Rendering(PreviewTask<Preview>, Consent),
+    Ready(Box<Preview>, Consent),
     Stale,
 }
 
 enum Action {
     Choose,
+    Browse,
+    Adjust,
     Allow,
     Stop,
 }
@@ -25,15 +27,18 @@ enum Action {
 struct AudioDialog {
     target: Target,
     step: Step,
+    wet: u8,
+    browser: Option<super::plugin_library::Ticket>,
     action: Option<Action>,
     error: Option<String>,
 }
 
 pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    super::plugin_library::begin(app, ctx);
     let target = Target::capture(&app.session)?;
     super::dialogs::host(ctx).with(|host| {
         if host.get::<AudioDialog>().is_none() {
-            host.open(AudioDialog { target, step: Step::Choose, action: None, error: None });
+            host.open(AudioDialog { target, wet: 100, browser: None, step: Step::Choose, action: None, error: None });
         }
     });
     Ok(json!({"dialog":"plugin.audioChain"}))
@@ -54,7 +59,7 @@ fn waveform(ui: &mut egui::Ui, label: &str, peaks: &[f32], scale: f32) {
 
 impl AudioDialog {
     fn ready(&self) -> bool {
-        matches!(self.step, Step::Ready(_)) && self.action.is_none()
+        matches!(self.step, Step::Ready(..)) && self.action.is_none()
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
@@ -66,10 +71,10 @@ impl AudioDialog {
         match &self.step {
             Step::Stale => return,
             Step::Picking(_) => {
-                ui.label(tl!("Choose one local JSON file."));
+                ui.label(tl!("Choose one audio package or JSON file."));
                 return;
             }
-            Step::Rendering(_) => {
+            Step::Rendering(..) => {
                 ui.label(tl!("Reading the selected clip privately…"));
                 if ui.button(tl!("Stop preview")).clicked() {
                     self.action = Some(Action::Stop);
@@ -77,30 +82,45 @@ impl AudioDialog {
                 return;
             }
             Step::Review(consent) => {
+                if let Some(offer) = consent.package() {
+                    let [a, b, c] = offer.status.version;
+                    ui.strong(format!("{} · {} {a}.{b}.{c}", offer.tool.title, offer.status.id));
+                    ui.label(offer.status.digest.as_str());
+                    ui.label(offer.tool.command.permission());
+                }
                 egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
                     for stage in consent.stages() {
                         ui.label(stage);
                     }
                 });
-                ui.label(tl!("Allow a private waveform preview of the first two seconds of this clip. No audio leaves the editor."));
+                ui.add(egui::Slider::new(&mut self.wet, 0..=100).suffix("%").text(tl!("Wet")));
+                ui.label(tl!("Read up to two seconds of this clip for a private waveform preview. Apply can replace its audio chain once for the entire clip. No audio leaves the editor."));
                 if ui.button(tl!("Allow once and preview")).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
-            Step::Ready(preview) => {
+            Step::Ready(preview, _) => {
+                let wet = self.wet;
+                ui.label(tlf!("Wet · {wet}%", wet));
                 let seconds = format!("{:.2}", preview.seconds);
                 ui.label(tlf!("First {seconds} s · linear peaks before clip effects and gain", seconds));
                 let scale = preview.before.iter().chain(&preview.after).copied().fold(1.0f32, f32::max);
                 waveform(ui, tl!("Source"), &preview.before, scale);
                 waveform(ui, tl!("With chain"), &preview.after, scale);
                 ui.label(tl!("Apply replaces any audio chain on this entire clip for playback and export."));
+                if ui.button(tl!("Adjust mix…")).clicked() {
+                    self.action = Some(Action::Adjust);
+                }
             }
             Step::Choose => {
                 ui.label(tl!("Choose a local audio chain. Only built-in processing stages are accepted."));
             }
         }
-        if ui.button(tl!("Choose JSON file…")).clicked() {
+        if ui.button(tl!("Choose audio package or JSON…")).clicked() {
             self.action = Some(Action::Choose);
+        }
+        if ui.button(tl!("Browse local plug-ins…")).clicked() {
+            self.action = Some(Action::Browse);
         }
     }
 
@@ -113,6 +133,10 @@ impl AudioDialog {
             self.action = None;
             return Err(e);
         }
+        if let Some(entry) = super::plugin_library::Ticket::take(&mut self.browser) {
+            self.step = Step::Review(self.target.from_entry(&mut app.session, &entry)?);
+            ctx.request_repaint();
+        }
         if let Some(action) = self.action.take() {
             if app.synthetic_pass {
                 return Err(tl!("Review this chain in the editor window.").into());
@@ -121,22 +145,38 @@ impl AudioDialog {
             ctx.request_repaint();
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
+                Action::Adjust => {
+                    if let Step::Ready(_, consent) = previous {
+                        self.step = Step::Review(consent);
+                    }
+                }
+                Action::Browse => {
+                    app.session.clear_plugin_review();
+                    self.wet = 100;
+                    self.browser = Some(super::plugin_library::Ticket::open(app, filmcraft_engine::library::Route::Tool));
+                }
                 Action::Choose => {
+                    self.browser = None;
+                    app.session.clear_plugin_review();
+                    self.wet = 100;
                     let (tx, rx) = channel();
                     let wake = ctx.clone();
-                    app.pick(PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), &["json"]), move |_, answer| {
-                        let _ = tx.send(answer);
-                        wake.request_repaint();
-                    })?;
+                    app.pick(
+                        PickRequest::open("plugin.audioChain").title(tl!("Audio Chain")).filter(tl!("Audio chain"), &["craftplugin", "json"]),
+                        move |_, answer| {
+                            let _ = tx.send(answer);
+                            wake.request_repaint();
+                        },
+                    )?;
                     self.step = Step::Picking(rx);
                 }
                 Action::Allow => {
                     if let Step::Review(consent) = previous {
                         let wake = ctx.clone();
-                        self.step = Step::Rendering(consent.preview(&app.session, move || wake.request_repaint())?);
+                        self.step = Step::Rendering(consent.clone().preview_mix(&app.session, self.wet, move || wake.request_repaint())?, consent);
                     }
                 }
-                Action::Stop => {}
+                Action::Stop => app.session.clear_plugin_review(),
             }
         }
         match &self.step {
@@ -149,19 +189,20 @@ impl AudioDialog {
                 self.step = Step::Choose;
                 ctx.request_repaint();
                 match answer {
-                    Picked::Paths(paths) if paths.len() == 1 => self.step = Step::Review(self.target.import(&app.session, &paths[0])?),
+                    Picked::Paths(paths) if paths.len() == 1 => self.step = Step::Review(self.target.choose(&mut app.session, &paths[0])?),
                     Picked::Cancelled => {}
                     Picked::Failed(e) | Picked::Unavailable(e) => return Err(e),
                     _ => return Err(tl!("Choose one local audio chain.").into()),
                 }
             }
-            Step::Rendering(task) => {
+            Step::Rendering(task, consent) => {
                 if let Some(result) = task.poll() {
+                    let consent = consent.clone();
                     self.step = Step::Choose;
                     ctx.request_repaint();
                     let preview = result?;
                     preview.check(&app.session)?;
-                    self.step = Step::Ready(preview);
+                    self.step = Step::Ready(Box::new(preview), consent);
                 }
             }
             _ => {}
@@ -201,9 +242,9 @@ impl StackDialog for AudioDialog {
         }
         if result.accepted.is_some()
             && self.ready()
-            && let Step::Ready(preview) = std::mem::replace(&mut self.step, Step::Choose)
+            && let Step::Ready(preview, _) = std::mem::replace(&mut self.step, Step::Choose)
         {
-            return Some(DialogResult::Ok(preview));
+            return Some(DialogResult::Ok(*preview));
         }
         result.closed.map(|_| DialogResult::Cancel)
     }
@@ -222,6 +263,7 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 }
             };
         }
+        app.session.clear_plugin_review();
         ctx.request_repaint();
         return;
     }
@@ -229,8 +271,20 @@ pub fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
         if let Some(dialog) = h.get_mut::<AudioDialog>()
             && let Err(e) = dialog.update(app, ctx)
         {
+            app.session.clear_plugin_review();
+            dialog.browser = None;
+            if !matches!(dialog.step, Step::Stale) {
+                dialog.step = Step::Choose;
+            }
             dialog.error = Some(e);
             ctx.request_repaint();
         }
+    });
+}
+
+pub(super) fn dismiss(ctx: &egui::Context) {
+    super::dialogs::host(ctx).with(|host| {
+        host.close_by_id(dialog_id("plugin.audioChain"));
+        let _ = host.take::<AudioDialog>();
     });
 }

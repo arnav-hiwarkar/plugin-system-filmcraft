@@ -2,12 +2,12 @@
 
 In the desktop editor, select one audio clip on an enabled, unlocked mono or stereo track. A linked video selection can stay selected. Use online file media at normal speed without Remix. The sequence rate must be 8–192 kHz.
 
-1. Open **Clip → Audio Chain…** and choose a local JSON file. Try `examples/audio/voice.json` or `examples/audio/echo.json` from the plugin kit.
-2. Check the clip name and ordered stages. **Allow once and preview** opens a private reader for this source. The two waveforms share a scale and show stereo peaks over the first two seconds or the whole clip if shorter. They compare the source with the proposed chain before other clip effects, gain, transitions and mixing. This preview is silent.
-3. **Stop preview** discards the work. Cancel closes without changing the project. If the selection, project or source changes, reopen the dialog. The editor checks file size and modification time when it receives the preview and again on Apply.
-4. **Apply** stores a copy of the validated chain on the entire clip, replacing any previous Audio Chain in one undo step. Save the project and reopen it without the JSON file. Use Effect Controls to bypass or remove the effect.
+1. Open **Clip → Audio Chain…** and choose an audio `.craftplugin` or a local JSON file. **Browse local plug-ins…** scans a folder for packages. Only audio tools can be used here. Try `examples/audio/voice.json` or `examples/audio/echo.json` from the plugin kit.
+2. Check the clip name and ordered stages. For packages also check the title, ID, version, digest and requested permission. Set **Wet** from 0% (source only) to 100% (processed only). At 50% the two signals contribute equally before the clip rack. **Allow once and preview** opens a private reader for this source. The two waveforms share a scale and show stereo peaks over the first two seconds or the whole clip if shorter. They compare the source with the proposed chain before other clip effects, gain, transitions and mixing. This preview is silent.
+3. **Adjust mix…** discards the proposal and requires a fresh approval and preview. **Stop preview** discards the work. Cancel closes without changing the project. If the selection, project or source changes, reopen the dialog. The editor checks file size and modification time when it receives the preview and again on Apply.
+4. **Apply** stores a copy of the validated chain and wet percentage on the entire clip, replacing any previous Audio Chain in one undo step. Save the project and reopen it without the package or JSON file. Use Effect Controls to bypass or remove the effect.
 
-Only version 1 data up to 16 KiB with 1–12 built-in gain, filter, compressor, echo or clipping stages is accepted. The editor never launches a program from the file. Here is a complete example.
+Existing projects with plain chains play at 100% wet. For standalone JSON, only version 1 data up to 16 KiB with 1–12 built-in gain, filter, compressor, echo or clipping stages is accepted. The editor never launches a program from the file. Here is a complete example.
 
 ```json
 {"version":1,"stages":[{"HighPass":{"hz":85}},{"Gain":{"db":-3}}]}

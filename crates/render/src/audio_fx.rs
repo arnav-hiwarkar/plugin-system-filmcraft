@@ -333,8 +333,47 @@ fn chain_text(item: &TrackItem) -> Option<&str> {
     }
 }
 
+/// The mix is part of the serialized effect and therefore of its DSP cache key.
+/// Fully wet chains retain the original version-one project representation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedChain {
+    chain: AudioChain,
+    wet_percent: u8,
+}
+
+pub fn encode_audio_chain(chain: &AudioChain, wet_percent: u8) -> Result<String, String> {
+    if wet_percent > 100 {
+        return Err("Choose a wet level between 0 and 100 percent.".into());
+    }
+    let text = if wet_percent == 100 { serde_json::to_string(chain) } else { serde_json::to_string(&MixedChain { chain: chain.clone(), wet_percent }) }
+        .map_err(|e| e.to_string())?;
+    if text.len() > MAX_CHAIN_BYTES {
+        return Err("The audio chain is too large.".into());
+    }
+    Ok(text)
+}
+
+fn decode_audio_chain(text: &str) -> Option<MixedChain> {
+    if let Ok(chain) = serde_json::from_str::<AudioChain>(text) {
+        return Some(MixedChain { chain, wet_percent: 100 });
+    }
+    serde_json::from_str::<MixedChain>(text).ok().filter(|v| v.wet_percent <= 100)
+}
+
+pub fn blend_audio_sample(dry: f32, processed: f32, wet_percent: u8) -> f32 {
+    match wet_percent {
+        0 => dry,
+        100 => processed,
+        _ => {
+            let wet = f32::from(wet_percent) / 100.0;
+            dry * (1.0 - wet) + processed * wet
+        }
+    }
+}
+
 struct Chain {
-    audio: Option<(Format, Processor)>,
+    audio: Option<(Format, Processor, u8)>,
     fx: Vec<Box<dyn AudioEffect>>,
     latency: usize,
     /// Next timeline sample this chain will output.
@@ -459,7 +498,7 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
                 (m.apply)(d.as_mut(), e, mt);
             }
         }
-        if let (Some((format, processor)), [left, right]) = (&mut chain.audio, &mut *input) {
+        if let (Some((format, processor, wet)), [left, right]) = (&mut chain.audio, &mut *input) {
             let mut stereo = [0.0; BLOCK * 2];
             let samples = &mut stereo[..2 * (end - i)];
             for (j, pair) in samples.chunks_exact_mut(2).enumerate() {
@@ -469,8 +508,8 @@ fn run(chain: &mut Chain, item: &TrackItem, in0: i64, input: &mut [Vec<f32>], sr
                 && processor.process_block(&mut pcm).is_ok()
             {
                 for (j, pair) in samples.chunks_exact(2).enumerate() {
-                    left[i + j] = pair[0];
-                    right[i + j] = pair[1];
+                    left[i + j] = blend_audio_sample(left[i + j], pair[0], *wet);
+                    right[i + j] = blend_audio_sample(right[i + j], pair[1], *wet);
                 }
             }
         }
@@ -527,13 +566,13 @@ pub(crate) fn process_for_source(
             let mut history = History::Short;
             let audio = text.filter(|_| width == 2).and_then(|text| {
                 let format = Format::new(sr, width).ok()?;
-                let recipe = serde_json::from_str::<AudioChain>(text).ok()?;
+                let MixedChain { chain: recipe, wet_percent } = decode_audio_chain(text)?;
                 if recipe.stages.iter().any(|stage| matches!(stage, Stage::Echo { .. })) {
                     history = History::FromStart;
                 } else if recipe.stages.iter().all(|stage| matches!(stage, Stage::Gain { .. } | Stage::Clip { .. })) {
                     history = History::None;
                 }
-                Some((format, recipe.prepare(format).ok()?))
+                Some((format, recipe.prepare(format).ok()?, wet_percent))
             });
             let mut pre = (pre_s * sr as f64).ceil() as i64;
             let mut fx: Vec<Box<dyn AudioEffect>> = Vec::new();

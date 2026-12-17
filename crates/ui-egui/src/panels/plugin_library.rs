@@ -24,6 +24,7 @@ pub(super) fn begin(app: &mut FilmcraftApp, ctx: &egui::Context) {
         let _ = host.take::<Browser>();
     });
     super::command_forms::close_dialogue(app, ctx);
+    super::audio_chain::dismiss(ctx);
     super::card_plugin::dismiss(ctx);
     super::grade_plugin::dismiss(ctx);
 }

@@ -1,15 +1,19 @@
 use crate::{EngineError, Session};
 use craft_field::audio::{Chain, Format, Pcm, Stage};
 pub use craft_plugin_review::PreviewTask;
-use filmcraft_project::{EffectInstance, FileStamp, ItemId, MediaRef, TrackItem};
+use craft_plugin_review::{
+    library::{Entry, Host, Route},
+    tool::{Command, Ticket, ToolGrant, ToolOffer},
+};
+use filmcraft_project::{EffectInstance, FileStamp, ItemId, MediaRef, Project, TrackId, TrackItem};
 use filmcraft_render::{
     SourceProvider,
-    audio_fx::{AUDIO_CHAIN, MAX_CHAIN_BYTES},
+    audio_fx::{AUDIO_CHAIN, MAX_CHAIN_BYTES, blend_audio_sample, encode_audio_chain},
 };
 use std::{
     io::Read,
     path::Path,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
 };
 
 const STALE: &str = "The selection, clip, project or media changed. Reopen Audio Chain.";
@@ -18,12 +22,28 @@ const STALE: &str = "The selection, clip, project or media changed. Reopen Audio
 pub struct Target {
     project: Arc<()>,
     selection: Arc<()>,
+    snapshot: Weak<Project>,
+    track: TrackId,
     revision: u64,
     media: u64,
     sequence: ItemId,
     clip: TrackItem,
     format: Format,
     label: String,
+}
+
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.project, &other.project)
+            && Arc::ptr_eq(&self.selection, &other.selection)
+            && self.snapshot.ptr_eq(&other.snapshot)
+            && self.track == other.track
+            && self.revision == other.revision
+            && self.media == other.media
+            && self.sequence == other.sequence
+            && self.clip == other.clip
+            && self.format == other.format
+    }
 }
 
 impl Target {
@@ -34,7 +54,16 @@ impl Target {
         let Some((track, clip)) = selected.next().filter(|_| selected.next().is_none()) else {
             return Err("Select one audio clip.".into());
         };
-        if s.mcrec.active() || s.trim_play.active() || !track.enabled || track.locked || !clip.enabled || filmcraft_render::mixer::width_of(track.channels) != 2
+        if q.all_tracks().flat_map(|t| &t.items).filter(|item| item.id == clip.id).count() != 1 {
+            return Err("Select an unambiguous audio clip.".into());
+        }
+        if s.mcrec.active()
+            || s.mcrec.held()
+            || s.trim_play.active()
+            || !track.enabled
+            || track.locked
+            || !clip.enabled
+            || filmcraft_render::mixer::width_of(track.channels) != 2
         {
             return Err("Use an enabled clip on an unlocked mono or stereo track outside recording and trim playback.".into());
         }
@@ -48,6 +77,8 @@ impl Target {
         Ok(Self {
             project: s.project_instance.clone(),
             selection: s.plugin_selection.clone(),
+            snapshot: Arc::downgrade(&s.project),
+            track: track.id,
             revision: s.revision,
             media: s.media.last_change(),
             sequence,
@@ -64,11 +95,13 @@ impl Target {
     pub fn check(&self, s: &Session) -> Result<(), String> {
         if !Arc::ptr_eq(&self.project, &s.project_instance)
             || !Arc::ptr_eq(&self.selection, &s.plugin_selection)
+            || !self.snapshot.ptr_eq(&Arc::downgrade(&s.project))
             || self.revision != s.revision
             || self.media != s.media.last_change()
             || s.state.active_sequence != Some(self.sequence)
             || !s.state.selection.contains(&self.clip.id)
             || s.mcrec.active()
+            || s.mcrec.held()
             || s.trim_play.active()
         {
             return Err(STALE.into());
@@ -88,8 +121,42 @@ impl Target {
         }
         let chain: Chain = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         chain.prepare(self.format)?;
-        let text = serde_json::to_string(&chain).map_err(|e| e.to_string())?;
-        Ok(Consent { target: self.clone(), chain, text })
+        Ok(Consent { target: self.clone(), chain, offer: None, stamp: self.stamp(s)? })
+    }
+
+    pub fn choose(&self, s: &mut Session, path: &Path) -> Result<Consent, String> {
+        s.clear_plugin_review();
+        self.check(s)?;
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+            return self.import(s, path);
+        }
+        if !path.is_file() {
+            return Err("Choose a regular audio package or JSON file.".into());
+        }
+        s.plugin_review.import_file(path)?;
+        self.review_tool(s)
+    }
+
+    pub fn from_entry(&self, s: &mut Session, entry: &Entry) -> Result<Consent, String> {
+        s.clear_plugin_review();
+        self.check(s)?;
+        s.import_library_entry(entry, Route::Tool)?;
+        self.review_tool(s)
+    }
+
+    fn review_tool(&self, s: &mut Session) -> Result<Consent, String> {
+        let result = (|| {
+            let offer = s.plugin_review.tool_offer(Host::FilmCraft)?;
+            let Command::Audio(chain) = &offer.tool.command else {
+                return Err("Audio Chain accepts only audio processing packages.".into());
+            };
+            chain.prepare(self.format)?;
+            Ok(Consent { target: self.clone(), chain: chain.clone(), offer: Some(offer), stamp: self.stamp(s)? })
+        })();
+        if result.is_err() {
+            s.clear_plugin_review();
+        }
+        result
     }
 
     fn stamp(&self, s: &Session) -> Result<(String, FileStamp), String> {
@@ -101,13 +168,31 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub struct Consent {
     target: Target,
     chain: Chain,
-    text: String,
+    offer: Option<ToolOffer>,
+    stamp: (String, FileStamp),
+}
+
+#[derive(PartialEq)]
+struct Scope {
+    target: Target,
+    stamp: (String, FileStamp),
+    wet_percent: u8,
+}
+
+struct Approval {
+    grant: ToolGrant<Scope>,
+    ticket: Ticket,
 }
 
 impl Consent {
+    pub fn package(&self) -> Option<&ToolOffer> {
+        self.offer.as_ref()
+    }
+
     pub fn stages(&self) -> impl Iterator<Item = String> + '_ {
         self.chain.stages.iter().map(|stage| match stage {
             Stage::Gain { db } => format!("Gain · {db} dB"),
@@ -122,13 +207,30 @@ impl Consent {
     }
 
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
-        let target = self.target;
-        target.check(s)?;
+        self.preview_mix(s, 100, wake)
+    }
+
+    /// Call only for the wet level and chain approved in the desktop dialog.
+    pub fn preview_mix(self, s: &Session, wet_percent: u8, wake: impl FnOnce() + Send + 'static) -> Result<PreviewTask<Preview>, String> {
+        let target = Target::capture(s)?;
         let stamp = target.stamp(s)?;
+        if target != self.target || stamp != self.stamp {
+            return Err(STALE.into());
+        }
+        let text = encode_audio_chain(&self.chain, wet_percent)?;
+        let approval = if let Some(offer) = self.offer {
+            let scope = Scope { target: target.clone(), stamp: stamp.clone(), wet_percent };
+            let grant = s.plugin_review.enable_tool(&offer, Scope { target: self.target, stamp: self.stamp, wet_percent })?;
+            let ticket = grant.begin(&s.plugin_review, &scope)?;
+            Some(Approval { grant, ticket })
+        } else {
+            None
+        };
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([target.clip.item]);
         PreviewTask::start_interruptible(
             move |stop| {
-                let cancelled = || stop.load(Ordering::Acquire);
+                let cancellation = approval.as_ref().map(|a| a.grant.cancellation());
+                let cancelled = || stop.load(Ordering::Acquire) || cancellation.as_ref().is_some_and(|c| c.is_cancelled());
                 if cancelled() {
                     return Err("Preview cancelled.".into());
                 }
@@ -147,8 +249,17 @@ impl Consent {
                     pcm.extend(filmcraft_render::audio::audio_chain_input(&target.clip, &src, start + offset as i64, (frames - offset).min(4096), rate)?);
                 }
                 let before = peaks(&pcm);
+                let dry = (wet_percent != 100).then(|| pcm.clone());
                 self.chain.render(&mut Pcm::new(target.format, &mut pcm)?, || !cancelled())?;
-                Ok(Preview { target, stamp, text: self.text, before, after: peaks(&pcm), seconds: frames as f32 / rate as f32 })
+                if let Some(dry) = dry {
+                    for (sample, original) in pcm.iter_mut().zip(dry) {
+                        *sample = blend_audio_sample(original, *sample, wet_percent);
+                    }
+                }
+                if cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
+                Ok(Preview { target, stamp, text, wet_percent, approval, before, after: peaks(&pcm), seconds: frames as f32 / rate as f32 })
             },
             wake,
         )
@@ -163,6 +274,8 @@ pub struct Preview {
     target: Target,
     stamp: (String, FileStamp),
     text: String,
+    wet_percent: u8,
+    approval: Option<Approval>,
     pub before: Vec<f32>,
     pub after: Vec<f32>,
     pub seconds: f32,
@@ -174,14 +287,21 @@ impl Preview {
         if self.target.stamp(s)? != self.stamp {
             return Err(STALE.into());
         }
+        if let Some(approval) = &self.approval {
+            approval.grant.check(&s.plugin_review, &Scope { target: Target::capture(s)?, stamp: self.stamp.clone(), wet_percent: self.wet_percent })?;
+        }
         Ok(())
     }
 
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
         self.check(s)?;
         let current = Target::capture(s)?;
-        if current.clip != self.target.clip || current.format != self.target.format {
+        if current != self.target {
             return Err(STALE.into());
+        }
+        if let Some(approval) = self.approval {
+            let scope = Scope { target: current.clone(), stamp: self.stamp.clone(), wet_percent: self.wet_percent };
+            approval.grant.finish(&s.plugin_review, &scope, &approval.ticket)?;
         }
         let media = s.media.clone();
         let services = s.services.clone();
