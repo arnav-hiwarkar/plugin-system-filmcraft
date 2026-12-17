@@ -23,7 +23,7 @@ pollster = "1"
 rayon = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "4301308bf25c2bd07071064450cc837a0d09f0e0", features = ["metal"] }
+craft-videotoolbox = { git = "https://github.com/arnav-hiwarkar/plugin-system-sdk", rev = "3d9a37043c33f45f2061132b9e58a0dc3a20d49c", features = ["metal"] }
 
 [dev-dependencies]
 # The HLG → SDR reference values the shader is checked against.
