@@ -1192,11 +1192,12 @@ impl Session {
         // Last-resort guard: a panic in a command (a bug that escaped the never-crash rules)
         // becomes an error for the caller (UI, CLI, control channel, MCP) instead of taking the
         // session and its unsaved project down. The panic hook has logged where it happened.
-        let observed = (Arc::strong_count(&self.plugin_selection) > 1).then(|| (self.state.active_sequence, self.state.selection.clone()));
+        let observed = (Arc::strong_count(&self.plugin_selection) > 1)
+            .then(|| (self.state.active_sequence, self.state.selection.clone(), self.state.transition_selection.clone()));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)))
             .unwrap_or_else(|_| Err(EngineError::Other(format!("internal error in `{id}` (see the crash log); the command did not complete"))));
-        if let Some((sequence, clips)) = observed
-            && (sequence != self.state.active_sequence || clips != self.state.selection)
+        if let Some((sequence, clips, transitions)) = observed
+            && (sequence != self.state.active_sequence || clips != self.state.selection || transitions != self.state.transition_selection)
         {
             self.advance_plugin_selection();
         }

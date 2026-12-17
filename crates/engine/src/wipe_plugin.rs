@@ -1,7 +1,9 @@
-//! A consent grant covers exactly two selected video clips and their reviewed source ranges.
+//! A grant covers one cut, its reviewed source ranges and an optional selected native wipe.
 pub use crate::plugin_review::Package;
 use crate::{Session, cue_plugin::Target as SequenceTarget};
-use craft_field::frames::{Grid, Wipe};
+mod instance;
+use craft_field::frames::Grid;
+pub use craft_field::frames::Wipe;
 use craft_plugin_review::{
     PreviewTask,
     tool::{Command, Ticket, ToolGrant, ToolOffer},
@@ -9,6 +11,7 @@ use craft_plugin_review::{
 use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef, Param, ParamValue, TrackId, TrackItem, Transition, TransitionId, effect::package_wipe_def};
 use filmcraft_render::{RenderOptions, package_wipe};
 use filmcraft_time::Tick;
+use instance::{Identity, Record, Source};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -20,6 +23,7 @@ const HANDLES: &str = "Insufficient source handles. Shorten the wipe or change i
 
 #[derive(Clone, PartialEq)]
 struct Side {
+    input: u64,
     clip: ClipId,
     item: ItemId,
     path: String,
@@ -66,7 +70,8 @@ impl Side {
         }
         let movie_end = (media.info.kind == MediaKind::Movie).then_some(media.info.duration);
         let range = source_range(clip.source_in, clip.start, [start, end], movie_end)?;
-        Ok(Self { clip: clip.id, item: clip.item, label: clip.name.clone(), range, path, stamp })
+        let input = instance::fingerprint((clip, &path, stamp, &media.interpret, &media.info, &s.active_sequence().ok_or(STALE)?.settings))?;
+        Ok(Self { input, clip: clip.id, item: clip.item, label: clip.name.clone(), range, path, stamp })
     }
 }
 
@@ -82,7 +87,8 @@ fn source_range(source_in: Tick, origin: Tick, [start, end]: [Tick; 2], movie_en
 
 pub use filmcraft_project::TransitionAlign as Alignment;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Timing {
     pub frames: i64,
     pub align: Alignment,
@@ -121,29 +127,40 @@ pub struct Target {
     media: u64,
     start: Tick,
     end: Tick,
-    samples: [Tick; 3],
+    existing: Option<Record>,
     scale: f32,
 }
 
 impl Target {
     pub fn capture(s: &Session) -> Result<Self, String> {
-        Self::with_timing(s, Timing::default())
+        Self::with_timing(s, Record::selected(s)?.map(|r| r.timing).unwrap_or_default())
     }
 
     pub fn with_timing(s: &Session, timing: Timing) -> Result<Self, String> {
-        if timing.frames < 3 {
+        if !(3..=i64::from(i32::MAX)).contains(&timing.frames) {
             return Err("Use at least three frames for three distinct review samples.".into());
         }
         let session = SequenceTarget::capture(s)?;
         let q = s.active_sequence().ok_or(PAIR)?;
         q.check()?;
-        let mut selected = q.video_tracks.iter().flat_map(|track| track.items.iter().filter(|c| s.state.selection.contains(&c.id)).map(move |c| (track, c)));
+        let existing = Record::selected(s)?;
+        let ids: &[ClipId] = existing.as_ref().map_or(s.state.selection.as_slice(), |r| r.clips());
+        let mut selected = q.video_tracks.iter().flat_map(|track| track.items.iter().filter(|c| ids.contains(&c.id)).map(move |c| (track, c)));
         let (track, mut a) = selected.next().ok_or(PAIR)?;
         let (other, mut b) = selected.next().ok_or(PAIR)?;
         if a.start > b.start {
             std::mem::swap(&mut a, &mut b);
         }
-        if selected.next().is_some() || track.id != other.id || track.locked || !track.enabled || a.end() != b.start || a.id == b.id {
+        if selected.next().is_some()
+            || track.muted
+            || q.all_tracks().filter(|t| t.id == track.id).count() != 1
+            || [a.id, b.id].iter().any(|id| q.all_tracks().flat_map(|t| &t.items).filter(|c| c.id == *id).count() != 1)
+            || track.id != other.id
+            || track.locked
+            || !track.enabled
+            || a.end() != b.start
+            || a.id == b.id
+        {
             return Err(PAIR.into());
         }
         let rate = q.settings.frame_rate;
@@ -159,7 +176,10 @@ impl Target {
         if rate.tick_of(cut) != b.start || start < a.start || end > b.end() {
             return Err("Choose a frame-aligned cut with enough visible frames for this alignment.".into());
         }
-        if track.transitions.iter().any(|tr| tr.start < end && start < tr.end()) {
+        if track.transitions.iter().any(|tr| existing.as_ref().is_none_or(|r| r.id() != tr.id) && tr.from == Some(a.id) && tr.to == Some(b.id)) {
+            return Err("This cut already has a transition. Select the transition itself to edit a reviewed wipe.".into());
+        }
+        if track.transitions.iter().any(|tr| existing.as_ref().is_none_or(|r| r.id() != tr.id) && tr.start < end && start < tr.end()) {
             return Err("Remove or shorten the overlapping transition first.".into());
         }
         if !q.settings.color.is_plain() {
@@ -171,17 +191,24 @@ impl Target {
             .map_err(|_| "Use a sequence up to 8,847,360 pixels.")?;
         let scale = (384.0 / width.max(height) as f32).min(1.0);
         let sequence = s.renderable_sequence(scale).map_err(|e| e.to_string())?;
-        Ok(Self {
-            session,
-            timing,
-            sequence,
-            track: track.id,
-            sides: [Side::capture(s, a, start, end)?, Side::capture(s, b, start, end)?],
-            media: s.media.last_change(),
-            start,
-            end,
-            samples: timing.offsets().map(|offset| rate.tick_of(first + offset)),
-            scale,
+        let sides = [Side::capture(s, a, start, end)?, Side::capture(s, b, start, end)?];
+        if let Some(record) = &existing {
+            record.check_inputs(track.id, &sides)?;
+        }
+        Ok(Self { session, timing, sequence, track: track.id, sides, media: s.media.last_change(), start, end, existing, scale })
+    }
+
+    pub fn timing(&self) -> Timing {
+        self.timing
+    }
+    pub fn editing(&self) -> bool {
+        self.existing.is_some()
+    }
+    pub fn original(&self) -> Option<String> {
+        self.existing.as_ref().map(|record| {
+            let package = &record.package;
+            let [a, b, c] = package.version;
+            format!("{} {a}.{b}.{c} · {}", package.id, package.digest)
         })
     }
 
@@ -211,18 +238,30 @@ impl Target {
     pub fn open(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
         s.clear_plugin_review();
         self.check(s)?;
+        let source = match &package {
+            Package::File(path) => Source::File(path.to_path_buf()),
+            Package::Library(entry) => Source::Library(Box::new((**entry).clone())),
+        };
         let offer = s.open_tool(package)?;
+        if self.existing.as_ref().is_some_and(|r| r.package != Identity::read(&offer.status)) {
+            s.clear_plugin_review();
+            return Err("Choose the original package with the same ID, version and digest. The native wipe stays unchanged.".into());
+        }
         let Command::Wipe(wipe) = &offer.tool.command else {
             s.clear_plugin_review();
             return Err("Choose a Wipe package.".into());
         };
         wipe.validate().map_err(|_| "Invalid wipe parameters.")?;
-        Ok(Consent { target: self.clone(), wipe: *wipe, offer })
+        let baseline = self.existing.as_ref().map_or(*wipe, Record::wipe);
+        Ok(Consent { target: self.clone(), source, baseline, wipe: baseline, offset: self.timing.frames / 2, offer })
     }
 }
 
 pub struct Consent {
     target: Target,
+    source: Source,
+    baseline: Wipe,
+    offset: i64,
     wipe: Wipe,
     offer: ToolOffer,
 }
@@ -235,41 +274,58 @@ impl Consent {
         format!("Softness {} · Slant {} · Mirror {}", self.wipe.softness, self.wipe.slant, self.wipe.reverse)
     }
 
+    pub fn editing(&self) -> bool {
+        self.target.editing()
+    }
+    pub fn controls(&mut self) -> (&mut Wipe, &mut i64) {
+        (&mut self.wipe, &mut self.offset)
+    }
+    pub fn reset(&mut self) {
+        if let Command::Wipe(wipe) = &self.offer.tool.command {
+            self.wipe = *wipe;
+        }
+        self.offset = self.target.timing.frames / 2;
+    }
+    pub fn offsets(&self) -> [i64; 3] {
+        let [a, _, b] = self.target.timing.offsets();
+        let offset = self.offset.clamp(1, self.target.timing.frames - 2);
+        [a.min(offset - 1), offset, b.max(offset + 1)]
+    }
     pub fn preview(self, s: &Session, wake: impl FnOnce() + Send + 'static) -> Result<Job, String> {
-        let target = self.target;
+        let target = &self.target;
         target.check(s)?;
+        if !(1..target.timing.frames - 1).contains(&self.offset) {
+            return Err("Choose an interior comparison frame.".into());
+        }
+        let identity = Identity::read(&self.offer.status);
+        identity.check(&self.source)?;
+        let id = target.existing.as_ref().map_or(TransitionId(0), Record::id);
+        let transition = Record::new(target, id, identity.clone(), self.wipe).transition()?;
+        let baseline = Record::new(target, id, identity, self.baseline).transition()?;
+        let rate = s.sequence_rate();
+        let first = rate.frame_at(target.start);
+        let times = self.offsets().map(|offset| rate.tick_of(first + offset));
         let grant = s.plugin_review.enable_tool(&self.offer, target.clone())?;
-        let ticket = grant.begin(&s.plugin_review, &target)?;
+        let ticket = grant.begin(&s.plugin_review, target)?;
         let [a, b] = &target.sides;
         let provider = s.media.full_res_provider(s.project.clone(), s.services.clone()).private_sources([a.item, b.item]);
-        let mut effect = package_wipe_def().instance();
-        for (key, value) in [
-            ("softness", ParamValue::Float(self.wipe.softness.into())),
-            ("slant", ParamValue::Float(self.wipe.slant.into())),
-            ("mirror", ParamValue::Bool(self.wipe.reverse)),
-        ] {
-            effect.params.insert(key.into(), Param::new(value));
-        }
-        let transition = Transition {
-            id: TransitionId(0),
-            effect,
-            start: target.start,
-            duration: target.end - target.start,
-            from: Some(a.clip),
-            to: Some(b.clip),
-            align: target.timing.align,
-            reverse: false,
-        };
         let progress = Arc::new(AtomicUsize::new(0));
         let done = progress.clone();
         let task = PreviewTask::start_interruptible(
             move |interrupt| {
                 filmcraft_media::cancel::with_cancel(&interrupt, || {
                     let stop = || interrupt.load(Ordering::Acquire) || ticket.is_cancelled();
+                    let target = &self.target;
                     let q = provider.project.sequence(target.sequence).ok_or(STALE)?;
                     let opts = RenderOptions { scale: target.scale, ..Default::default() };
                     let mut samples = Vec::new();
-                    for time in target.samples {
+                    let mut comparisons = Vec::new();
+                    for time in times {
+                        if baseline != transition {
+                            let mut before = package_wipe::frame(&provider.project, q, &baseline, time, opts, &provider, &stop)?;
+                            filmcraft_render::colorman::to_display(&mut before, &q.settings.color);
+                            comparisons.push(([before.w, before.h], before.over_black_rgba8()));
+                        }
                         let mut img = package_wipe::frame(&provider.project, q, &transition, time, opts, &provider, &stop)?;
                         filmcraft_render::colorman::to_display(&mut img, &q.settings.color);
                         samples.push(([img.w, img.h], img.over_black_rgba8()));
@@ -278,7 +334,7 @@ impl Consent {
                         }
                         done.store(samples.len(), Ordering::Release);
                     }
-                    Ok(Preview { target, transition, grant, ticket, samples })
+                    Ok(Preview { consent: self, grant, ticket, samples, comparisons })
                 })
             },
             wake,
@@ -301,8 +357,8 @@ impl Job {
 }
 
 pub struct Preview {
-    target: Target,
-    transition: Transition,
+    consent: Consent,
+    comparisons: Vec<([usize; 2], Vec<u8>)>,
     grant: ToolGrant<Target>,
     ticket: Ticket,
     samples: Vec<([usize; 2], Vec<u8>)>,
@@ -311,20 +367,45 @@ impl Preview {
     pub fn samples(&self) -> &[([usize; 2], Vec<u8>)] {
         &self.samples
     }
+    pub fn comparison(&self) -> &[([usize; 2], Vec<u8>)] {
+        &self.comparisons
+    }
+    pub fn consent(&self) -> &Consent {
+        &self.consent
+    }
+    pub fn revise(self) -> Consent {
+        self.consent
+    }
     pub fn check(&self, s: &Session) -> Result<(), String> {
-        self.target.check(s)?;
-        self.grant.check(&s.plugin_review, &self.target)
+        self.consent.target.check(s)?;
+        self.grant.check(&s.plugin_review, &self.consent.target)
     }
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
-        let current = Target::with_timing(s, self.target.timing)?;
+        self.check(s)?;
+        let identity = Identity::read(&self.consent.offer.status);
+        identity.check(&self.consent.source)?;
+        let current = self.consent.target;
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let media = s.media.clone();
         let services = s.services.clone();
-        s.edit_sequence("Add Package Wipe", |q, ctx, _| {
+        let label = if current.editing() { "Edit Package Wipe" } else { "Add Package Wipe" };
+        s.edit_sequence(label, |q, ctx, _| {
+            let stale = || crate::EngineError::Other(STALE.into());
             if media.last_change() != current.media || current.sides.iter().any(|side| services.file_stamp(&side.path).ok().flatten() != Some(side.stamp)) {
-                return Err(crate::EngineError::Other(STALE.into()));
+                return Err(stale());
             }
-            filmcraft_edit::add_transition(q, current.track, self.transition, ctx)?;
+            let track = q.track_mut(current.track).ok_or_else(stale)?;
+            let make = |id| Record::new(&current, id, identity, self.consent.wipe).transition().map_err(crate::EngineError::Other);
+            if let Some(original) = &current.existing {
+                let tr = track.transitions.iter_mut().find(|tr| tr.id == original.id()).ok_or_else(stale)?;
+                if !original.matches(tr).map_err(crate::EngineError::Other)? {
+                    return Err(stale());
+                }
+                *tr = make(original.id())?;
+            } else {
+                track.transitions.push(make(TransitionId(ctx.alloc()))?);
+            }
+            track.sort();
             Ok(())
         })
         .map_err(|e| e.to_string())?;

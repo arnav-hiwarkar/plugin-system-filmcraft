@@ -3,7 +3,7 @@ use craft_field::frames::Wipe;
 use craft_plugin_review::tool::{Command, Tool};
 use filmcraft_engine::{
     Session,
-    wipe_plugin::{Alignment, Package, Preview, Target, Timing},
+    wipe_plugin::{Alignment, Consent, Package, Preview, Target, Timing},
 };
 use filmcraft_time::Tick;
 use serde_json::json;
@@ -46,9 +46,13 @@ fn review(s: &mut Session, dir: &Path) -> Preview {
 }
 
 fn timed_review(s: &mut Session, dir: &Path, timing: Timing) -> Preview {
-    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let consent = Target::with_timing(s, timing).unwrap().open(s, Package::File(&dir.join("wipe.craftplugin"))).unwrap();
     assert!(!consent.package().status.enabled);
+    render_review(s, consent)
+}
+
+fn render_review(s: &Session, consent: Consent) -> Preview {
+    let _slot = super::audio_chain::AUDIO_PREVIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (tx, rx) = mpsc::channel();
     let job = consent
         .preview(s, move || {
@@ -187,5 +191,131 @@ fn asymmetric_wipes_use_only_the_required_handle_and_revoke_prior_review() {
         }
         s.execute("edit.undo", json!({})).unwrap();
         assert!(s.active_sequence().unwrap().video_tracks[0].transitions.is_empty());
+    }
+}
+
+fn select_wipe(s: &mut Session) {
+    let id = s.active_sequence().unwrap().video_tracks[0].transitions[0].id;
+    s.execute("timeline.select", json!({"transitions":[id.0]})).unwrap();
+}
+
+#[test]
+fn reopen_reapprove_compare_and_retime_only_the_selected_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = scene(dir.path());
+    let initial = Timing { frames: 9, align: Alignment::StartAtCut };
+    timed_review(&mut first, dir.path(), initial).apply(&mut first).unwrap();
+    assert!(Target::with_timing(&first, Timing { frames: 7, align: Alignment::EndAtCut }).is_err());
+    let path = dir.path().join("instance.fcproj");
+    first.execute("file.saveAs", json!({"path":path})).unwrap();
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path":path})).unwrap();
+    select_wipe(&mut s);
+    let original = s.active_sequence().unwrap().video_tracks[0].transitions.clone();
+    let target = Target::capture(&s).unwrap();
+    assert!(target.editing() && target.timing() == initial);
+    let package = dir.path().join("wipe.craftplugin");
+    let timing = Timing { frames: 7, align: Alignment::EndAtCut };
+    let target = Target::with_timing(&s, timing).unwrap();
+    let mut consent = target.open(&mut s, Package::File(&package)).unwrap();
+    assert!(!consent.package().status.enabled);
+    let defaults = consent.settings();
+    let (wipe, offset) = consent.controls();
+    wipe.reverse = false;
+    wipe.softness = 0.7;
+    wipe.slant = -0.4;
+    *offset = 5;
+    let edited = consent.settings();
+    let preview = render_review(&s, consent);
+    assert_eq!(preview.consent().offsets(), [1, 5, 6]);
+    assert_eq!(preview.samples().len(), preview.comparison().len());
+    assert_ne!(preview.samples()[1], preview.comparison()[1]);
+    let history = s.history.undo.len();
+    preview.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let changed = s.active_sequence().unwrap().video_tracks[0].transitions.clone();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].id, original[0].id);
+    assert_eq!(changed[0].align, timing.align);
+    assert_ne!(changed[0].duration, original[0].duration);
+    let mut again = Target::capture(&s).unwrap().open(&mut s, Package::File(&package)).unwrap();
+    assert_eq!(again.settings(), edited);
+    again.reset();
+    assert_eq!(again.settings(), defaults);
+    let revised = render_review(&s, again).revise();
+    let second = render_review(&s, revised);
+    s.clear_plugin_review();
+    assert!(second.apply(&mut s).is_err());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].transitions, original);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].transitions, changed);
+}
+
+#[test]
+fn selection_round_trip_or_replaced_package_cannot_commit_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    select_wipe(&mut s);
+    let history = s.history.undo.len();
+    let stale = review(&mut s, dir.path());
+    s.execute("timeline.select", json!({"transitions":[]})).unwrap();
+    select_wipe(&mut s);
+    assert!(stale.apply(&mut s).is_err());
+    let package = dir.path().join("wipe.craftplugin");
+    let entry = craft_plugin_review::library::Catalog::scan(dir.path(), || false).unwrap().entries.pop().unwrap();
+    let consent = Target::capture(&s).unwrap().open(&mut s, Package::Library(&entry)).unwrap();
+    let mut stale = Some(render_review(&s, consent));
+    for version in [[1, 0, 0], [2, 0, 0]] {
+        let tool = Tool {
+            schema: "craft.tool.1".into(),
+            id: "studio.example.wipe-test".into(),
+            version,
+            title: "Replacement".into(),
+            command: Command::Wipe(Wipe { softness: 0.4, slant: 0.0, reverse: false }),
+        };
+        std::fs::write(&package, tool.pack().unwrap()).unwrap();
+        if let Some(preview) = stale.take() {
+            assert!(preview.apply(&mut s).is_err());
+        }
+        assert!(Target::capture(&s).unwrap().open(&mut s, Package::File(&package)).is_err());
+    }
+    assert_eq!(s.history.undo.len(), history);
+}
+
+#[test]
+fn legacy_or_modified_native_data_is_never_adopted() {
+    use filmcraft_project::ParamValue;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    for case in 0..8 {
+        select_wipe(&mut s);
+        assert!(Target::capture(&s).is_ok());
+        s.edit_sequence("Independent edit", |q, _, _| {
+            let track = &mut q.video_tracks[0];
+            let tr = &mut track.transitions[0];
+            let params = &mut tr.effect.params;
+            match case {
+                0 => {
+                    params.remove("craft_wipe_instance");
+                }
+                1 => params.get_mut("craft_wipe_instance").unwrap().value = ParamValue::Text("x".repeat(2049)),
+                2 => tr.duration = tr.duration - Tick(1),
+                3 => tr.reverse = true,
+                4 => params.get_mut("slant").unwrap().value = ParamValue::Float(0.55),
+                5 => track.items[1].source_in += Tick(1),
+                6 => tr.from = tr.to,
+                _ => {
+                    let ParamValue::Text(text) = &mut params.get_mut("craft_wipe_instance").unwrap().value else { panic!() };
+                    *text = text.replace("\"schema\":1", "\"schema\":2");
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(Target::capture(&s).is_err());
+        s.execute("edit.undo", json!({})).unwrap();
     }
 }
