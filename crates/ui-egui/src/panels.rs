@@ -8,6 +8,8 @@ pub mod audio_chain;
 pub mod audio_fx_editor;
 pub mod caption_export;
 pub mod caption_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod card_plugin;
 pub(crate) mod chooser;
 pub mod clip_dialogs;
 pub mod clip_mismatch;
