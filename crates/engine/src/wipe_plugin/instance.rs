@@ -1,11 +1,32 @@
 //! Private, optional effect parameter. Playback never parses or requires this record.
 use super::*;
+use filmcraft_time::{FrameRate, TICKS_PER_SECOND};
 use serde::{Deserialize, Serialize};
 
 const KEY: &str = "craft_wipe_instance";
 const LIMIT: usize = 2048;
 const CHANGED: &str =
     "This wipe or its sources changed, or it has no supported review record. Keep the native transition or remove it before creating another.";
+
+// Keep the rational too. Native frame_duration floors for non-integral tick rates.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Timebase {
+    numerator: i64,
+    denominator: i64,
+    ticks_per_second: i64,
+    ticks_per_frame: Tick,
+}
+
+impl Timebase {
+    pub fn label(self) -> String {
+        format!("{}/{} fps · {} ticks/frame · {} ticks/s", self.numerator, self.denominator, self.ticks_per_frame.0, self.ticks_per_second)
+    }
+
+    pub fn capture(rate: FrameRate) -> Self {
+        Self { numerator: rate.num, denominator: rate.den, ticks_per_second: TICKS_PER_SECOND, ticks_per_frame: rate.frame_duration() }
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +65,8 @@ pub(super) struct Record {
     softness: u32,
     slant: u32,
     mirror: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timebase: Option<Timebase>,
 }
 
 // Stable streaming FNV-1a over native inputs. An accidental-edit guard only.
@@ -69,7 +92,8 @@ pub(super) fn fingerprint(value: impl Serialize) -> Result<u64, String> {
 impl Record {
     pub fn new(target: &Target, id: TransitionId, package: Identity, wipe: Wipe) -> Self {
         Self {
-            schema: 1,
+            schema: 2,
+            timebase: Some(target.timebase),
             package,
             sequence: target.sequence,
             track: target.track,
@@ -85,17 +109,36 @@ impl Record {
         }
     }
 
+    pub fn legacy(&self) -> bool {
+        self.schema == 1
+    }
+
+    // Preserve even the original f64 rounding of native controls across migration.
+    pub fn migrate(&self, tr: &mut Transition, timebase: Timebase) -> Result<(), String> {
+        if !self.legacy() || !self.matches(tr)? {
+            return Err(CHANGED.into());
+        }
+        let upgraded = Self { schema: 2, timebase: Some(timebase), ..self.clone() };
+        tr.effect.params.get_mut(KEY).ok_or(CHANGED)?.value = ParamValue::Text(upgraded.text()?);
+        Ok(())
+    }
+
     pub fn wipe(&self) -> Wipe {
         Wipe { softness: f32::from_bits(self.softness), slant: f32::from_bits(self.slant), reverse: self.mirror }
+    }
+
+    fn text(&self) -> Result<String, String> {
+        let text = serde_json::to_string(self).map_err(|_| CHANGED)?;
+        if text.len() > LIMIT {
+            return Err(CHANGED.into());
+        }
+        Ok(text)
     }
 
     pub fn transition(&self) -> Result<Transition, String> {
         let wipe = self.wipe();
         wipe.validate().map_err(|_| CHANGED)?;
-        let text = serde_json::to_string(self).map_err(|_| CHANGED)?;
-        if text.len() > LIMIT {
-            return Err(CHANGED.into());
-        }
+        let text = self.text()?;
         let mut effect = package_wipe_def().instance();
         for (key, value) in [
             ("softness", ParamValue::Float(wipe.softness.into())),
@@ -145,9 +188,22 @@ impl Record {
         if text.len() > LIMIT {
             return Err(CHANGED.into());
         }
+        #[derive(Deserialize)]
+        struct Header {
+            schema: u64,
+        }
+        let header: Header = serde_json::from_str(text).map_err(|_| CHANGED)?;
+        if header.schema > 2 {
+            return Err(format!("Wipe record v{} needs a newer FilmCraft. Keep the native transition or open it in a compatible editor.", header.schema));
+        }
         let record: Self = serde_json::from_str(text).map_err(|_| CHANGED)?;
-        if record.schema != 1
-            || record.track != track
+        match (record.schema, record.timebase) {
+            (1, None) => {}
+            (2, Some(saved)) if saved == Timebase::capture(q.settings.frame_rate) => {}
+            (2, Some(_)) => return Err("The sequence timebase differs from this wipe. Restore the original frame rate or keep the native transition.".into()),
+            _ => return Err(CHANGED.into()),
+        }
+        if record.track != track
             || Some(record.sequence) != s.state.active_sequence
             || !(3..=i64::from(i32::MAX)).contains(&record.timing.frames)
             || record.package.id.is_empty()

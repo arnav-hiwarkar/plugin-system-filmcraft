@@ -12,7 +12,7 @@ use craft_plugin_review::{
 use filmcraft_project::{ClipId, FileStamp, ItemId, MediaRef, Param, ParamValue, TrackId, TrackItem, Transition, TransitionId, effect::package_wipe_def};
 use filmcraft_render::{RenderOptions, package_wipe};
 use filmcraft_time::Tick;
-use instance::{Identity, Record};
+use instance::{Identity, Record, Timebase};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -121,6 +121,7 @@ fn range([lo, hi]: [Tick; 2]) -> String {
 #[derive(Clone, PartialEq)]
 pub struct Target {
     session: SequenceTarget,
+    timebase: Timebase,
     timing: Timing,
     sequence: ItemId,
     track: TrackId,
@@ -145,6 +146,9 @@ impl Target {
         let q = s.active_sequence().ok_or(PAIR)?;
         q.check()?;
         let existing = Record::selected(s)?;
+        if existing.as_ref().is_some_and(|r| r.legacy() && timing != r.timing) {
+            return Err("Migrate the saved wipe record before changing its timing.".into());
+        }
         let ids: &[ClipId] = existing.as_ref().map_or(s.state.selection.as_slice(), |r| r.clips());
         let mut selected = q.video_tracks.iter().flat_map(|track| track.items.iter().filter(|c| ids.contains(&c.id)).map(move |c| (track, c)));
         let (track, mut a) = selected.next().ok_or(PAIR)?;
@@ -198,7 +202,19 @@ impl Target {
             let saved_end = saved_first.checked_add(record.timing.frames).ok_or(STALE)?;
             record.check_inputs(track.id, &sides, rate.tick_of(saved_first), rate.tick_of(saved_end))?;
         }
-        Ok(Self { session, timing, sequence, track: track.id, sides, media: s.media.last_change(), start, end, existing, scale })
+        Ok(Self {
+            session,
+            timebase: Timebase::capture(rate),
+            timing,
+            sequence,
+            track: track.id,
+            sides,
+            media: s.media.last_change(),
+            start,
+            end,
+            existing,
+            scale,
+        })
     }
 
     pub fn timing(&self) -> Timing {
@@ -206,6 +222,9 @@ impl Target {
     }
     pub fn editing(&self) -> bool {
         self.existing.is_some()
+    }
+    pub fn legacy(&self) -> bool {
+        self.existing.as_ref().is_some_and(Record::legacy)
     }
     pub fn original(&self) -> Option<String> {
         self.existing.as_ref().map(|record| {
@@ -220,10 +239,11 @@ impl Target {
         let before = self.timing.before();
         let after = self.timing.frames - before;
         format!(
-            "{} · {} frames · {}\nA {} · {after} tail frames · source {}\nB {} · {before} head frames · source {}",
+            "{} · {} frames · {}\n{}\nA {} · {after} tail frames · source {}\nB {} · {before} head frames · source {}",
             self.session.name(),
             self.timing.frames,
             range([self.start, self.end]),
+            self.timebase.label(),
             a.label,
             range(a.range),
             b.label,
@@ -239,16 +259,26 @@ impl Target {
     }
 
     pub fn open(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
-        self.review(s, package, false)
+        self.review(s, package, ReviewMode::Original)
     }
 
     pub fn open_update(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
-        self.review(s, package, true)
+        self.review(s, package, ReviewMode::Update)
     }
 
-    fn review(&self, s: &mut Session, package: Package<'_>, update: bool) -> Result<Consent, String> {
+    pub fn open_migration(&self, s: &mut Session, package: Package<'_>) -> Result<Consent, String> {
+        self.review(s, package, ReviewMode::Migrate)
+    }
+
+    fn review(&self, s: &mut Session, package: Package<'_>, mode: ReviewMode) -> Result<Consent, String> {
         s.clear_plugin_review();
         self.check(s)?;
+        match mode {
+            ReviewMode::Migrate if !self.legacy() => return Err("Select a saved v1 wipe to migrate.".into()),
+            ReviewMode::Update if self.legacy() => return Err("Migrate this v1 wipe separately before updating its package.".into()),
+            _ => {}
+        }
+        let update = mode == ReviewMode::Update;
         let source = match &package {
             Package::File(path) => Source::File(path.to_path_buf()),
             Package::Library(entry) => Source::Library(Box::new((**entry).clone())),
@@ -281,12 +311,19 @@ impl Target {
         wipe.validate().map_err(|_| "Invalid wipe parameters.")?;
         let baseline = self.existing.as_ref().map_or(*wipe, Record::wipe);
         let wipe = if update { *wipe } else { baseline };
-        Ok(Consent { target: self.clone(), source, baseline, wipe, offset: self.timing.frames / 2, offer, update })
+        Ok(Consent { target: self.clone(), source, baseline, wipe, offset: self.timing.frames / 2, offer, mode })
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReviewMode {
+    Original,
+    Update,
+    Migrate,
+}
+
 pub struct Consent {
-    update: bool,
+    mode: ReviewMode,
     target: Target,
     source: Source,
     baseline: Wipe,
@@ -300,7 +337,7 @@ impl Consent {
         &self.offer
     }
     pub fn settings(&self) -> String {
-        if self.update {
+        if self.mode == ReviewMode::Update {
             let saved = self.baseline;
             return format!(
                 "Saved → proposed · Softness {} → {} · Slant {} → {} · Mirror {} → {}",
@@ -336,10 +373,24 @@ impl Consent {
         let identity = Identity::read(&self.offer.status);
         identity.check(&self.source)?;
         let id = target.existing.as_ref().map_or(TransitionId(0), Record::id);
-        let transition = Record::new(target, id, identity.clone(), self.wipe).transition()?;
-        let baseline = match &target.existing {
-            Some(saved) if self.update => saved.transition()?,
-            _ => Record::new(target, id, identity, self.baseline).transition()?,
+        let (baseline, transition) = if target.legacy() {
+            let saved = target.existing.as_ref().ok_or(STALE)?;
+            if self.wipe != saved.wipe() {
+                return Err("Preview the saved settings unchanged before migration.".into());
+            }
+            let original = s.active_sequence().ok_or(STALE)?.all_tracks().flat_map(|track| &track.transitions).find(|tr| tr.id == id).ok_or(STALE)?.clone();
+            let mut proposed = original.clone();
+            if self.mode == ReviewMode::Migrate {
+                saved.migrate(&mut proposed, target.timebase)?;
+            }
+            (original, proposed)
+        } else {
+            let transition = Record::new(target, id, identity.clone(), self.wipe).transition()?;
+            let baseline = match &target.existing {
+                Some(saved) if self.mode == ReviewMode::Update => saved.transition()?,
+                _ => Record::new(target, id, identity, self.baseline).transition()?,
+            };
+            (baseline, transition)
         };
         let rate = s.sequence_rate();
         let first = rate.frame_at(target.start);
@@ -423,13 +474,18 @@ impl Preview {
     }
     pub fn apply(self, s: &mut Session) -> Result<(), String> {
         self.check(s)?;
+        if self.consent.target.legacy() && self.consent.mode != ReviewMode::Migrate {
+            return Err("This v1 preview is read-only. Choose migration and approve a fresh preview.".into());
+        }
         let identity = Identity::read(&self.consent.offer.status);
         identity.check(&self.consent.source)?;
         let current = self.consent.target;
         self.grant.finish(&s.plugin_review, &current, &self.ticket)?;
         let media = s.media.clone();
         let services = s.services.clone();
-        let label = if self.consent.update {
+        let label = if self.consent.mode == ReviewMode::Migrate {
+            "Migrate Package Wipe record"
+        } else if self.consent.mode == ReviewMode::Update {
             "Update Package Wipe"
         } else if current.editing() {
             "Edit Package Wipe"
@@ -445,6 +501,9 @@ impl Preview {
             let make = |id| Record::new(&current, id, identity, self.consent.wipe).transition().map_err(crate::EngineError::Other);
             if let Some(original) = &current.existing {
                 let tr = track.transitions.iter_mut().find(|tr| tr.id == original.id()).ok_or_else(stale)?;
+                if self.consent.mode == ReviewMode::Migrate {
+                    return original.migrate(tr, current.timebase).map_err(crate::EngineError::Other);
+                }
                 if !original.matches(tr).map_err(crate::EngineError::Other)? {
                     return Err(stale());
                 }

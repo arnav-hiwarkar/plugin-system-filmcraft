@@ -328,7 +328,7 @@ fn legacy_or_modified_native_data_is_never_adopted() {
                 }
                 _ => {
                     let ParamValue::Text(text) = &mut params.get_mut("craft_wipe_instance").unwrap().value else { panic!() };
-                    *text = text.replace("\"schema\":1", "\"schema\":2");
+                    *text = text.replace("\"schema\":2", "\"schema\":3");
                 }
             }
             Ok(())
@@ -424,4 +424,152 @@ fn update_rejects_repacked_peers_other_ids_and_stale_sources() {
     assert!(preview.apply(&mut s).is_err());
     assert!(target.open_update(&mut s, Package::File(&file)).is_err());
     assert_eq!(s.history.undo.len(), history);
+}
+
+fn record_text(s: &Session) -> &str {
+    let tr = &s.active_sequence().unwrap().video_tracks[0].transitions[0];
+    let filmcraft_project::ParamValue::Text(text) = &tr.effect.params["craft_wipe_instance"].value else { panic!() };
+    text
+}
+
+fn replace_record(s: &mut Session, text: String) {
+    s.edit_sequence("Load fixture record", |q, _, _| {
+        let tr = &mut q.video_tracks[0].transitions[0];
+        tr.effect.params.get_mut("craft_wipe_instance").unwrap().value = filmcraft_project::ParamValue::Text(text);
+        Ok(())
+    })
+    .unwrap();
+    select_wipe(s);
+}
+
+// Locally generated scene and package. Freeze the 38ed345a0 v1 wire layout
+// independently of the current writer. IDs, file stamps and paths vary per run.
+fn legacy_scene(dir: &Path) -> Session {
+    let mut s = scene(dir);
+    let mut consent = Target::capture(&s).unwrap().open(&mut s, Package::File(&dir.join("wipe.craftplugin"))).unwrap();
+    consent.controls().0.slant = -0.25;
+    render_review(&s, consent).apply(&mut s).unwrap();
+    let fields: serde_json::Value = serde_json::from_str(record_text(&s)).unwrap();
+    assert_eq!(fields["schema"], 2);
+    let package = &fields["package"];
+    let timing = &fields["timing"];
+    let text = format!(
+        concat!(
+            r#"{{"schema":1,"package":{{"id":{},"version":{},"digest":{}}},"sequence":{},"track":{},"id":{},"inputs":{},"clips":{},"#,
+            r#""start":{},"duration":{},"timing":{{"frames":{},"align":{}}},"softness":{},"slant":{},"mirror":{}}}"#
+        ),
+        package["id"],
+        package["version"],
+        package["digest"],
+        fields["sequence"],
+        fields["track"],
+        fields["id"],
+        fields["inputs"],
+        fields["clips"],
+        fields["start"],
+        fields["duration"],
+        timing["frames"],
+        timing["align"],
+        fields["softness"],
+        fields["slant"],
+        fields["mirror"]
+    );
+    replace_record(&mut s, text);
+    s
+}
+
+#[test]
+fn v1_reopens_read_only_then_migrates_once_with_fresh_review_and_exact_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut old = legacy_scene(dir.path());
+    let v1 = record_text(&old).to_owned();
+    let path = dir.path().join("legacy.fcproj");
+    old.execute("file.saveAs", json!({"path":path})).unwrap();
+    let mut s = Session::default();
+    s.execute("file.open", json!({"path":path})).unwrap();
+    assert!(s.plugin_review_status().is_none());
+    select_wipe(&mut s);
+    assert_eq!(record_text(&s), v1);
+    let history = s.history.undo.len();
+    let cut = Tick::from_units(1, 1);
+    let pixels = s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8();
+    let file = dir.path().join("wipe.craftplugin");
+    let next = dir.path().join("next.craftplugin");
+    replacement(&next, "studio.example.wipe-test", [1, 0, 1]);
+    let target = Target::capture(&s).unwrap();
+    assert!(target.legacy());
+    assert!(target.open_update(&mut s, Package::File(&next)).is_err());
+    assert!(target.open_migration(&mut s, Package::File(&next)).is_err());
+    assert!(Target::with_timing(&s, Timing { frames: 8, ..Timing::default() }).is_err());
+    let exact = review(&mut s, dir.path());
+    assert_eq!(exact.samples()[1].1, pixels);
+    assert!(exact.apply(&mut s).is_err());
+    let mut changed = target.open_migration(&mut s, Package::File(&file)).unwrap();
+    changed.reset();
+    assert!(changed.preview(&s, || {}).is_err());
+    let consent = target.open_migration(&mut s, Package::File(&file)).unwrap();
+    let cancelled = render_review(&s, consent);
+    s.clear_plugin_review();
+    assert!(cancelled.apply(&mut s).is_err());
+    let consent = target.open_migration(&mut s, Package::File(&file)).unwrap();
+    assert!(!consent.package().status.enabled);
+    let preview = render_review(&s, consent);
+    assert_eq!(preview.samples(), preview.comparison());
+    assert_eq!(preview.samples()[1].1, pixels);
+    assert_eq!(record_text(&s), v1);
+    assert_eq!(s.history.undo.len(), history);
+    let original = s.active_sequence().unwrap().video_tracks[0].transitions.clone();
+    preview.apply(&mut s).unwrap();
+    assert_eq!(s.history.undo.len(), history + 1);
+    let v2 = record_text(&s).to_owned();
+    let record: serde_json::Value = serde_json::from_str(&v2).unwrap();
+    assert_eq!(record["schema"], 2);
+    assert_eq!(record["timebase"]["ticks_per_second"], filmcraft_time::TICKS_PER_SECOND);
+    assert_eq!(record["timebase"]["ticks_per_frame"], json!(s.sequence_rate().frame_duration()));
+    let migrated = Target::capture(&s).unwrap();
+    assert_eq!(migrated.original(), target.original());
+    assert!(migrated.open_migration(&mut s, Package::File(&file)).is_err());
+    assert!(migrated.open_update(&mut s, Package::File(&next)).is_ok());
+    s.clear_plugin_review();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8(), pixels);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(record_text(&s), v1);
+    assert_eq!(s.active_sequence().unwrap().video_tracks[0].transitions, original);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(record_text(&s), v2);
+}
+
+#[test]
+fn future_records_and_inconsistent_clocks_remain_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = scene(dir.path());
+    review(&mut s, dir.path()).apply(&mut s).unwrap();
+    let saved = record_text(&s).to_owned();
+    let cut = Tick::from_units(1, 1);
+    let pixels = s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8();
+    for text in [
+        saved.replace(r#""schema":2"#, r#""schema":3,"future":true"#),
+        saved.replace(r#""numerator":25"#, r#""numerator":24"#),
+        saved.replace(&format!(r#""ticks_per_frame":{}"#, s.sequence_rate().frame_duration().0), r#""ticks_per_frame":1"#),
+        saved.replace(r#""schema":2"#, r#""schema":1"#),
+    ] {
+        assert_ne!(saved, text);
+        replace_record(&mut s, text.clone());
+        let history = s.history.undo.len();
+        let Err(reason) = Target::capture(&s) else { panic!() };
+        if text.contains("future") {
+            assert!(reason.contains("newer FilmCraft"));
+            let path = dir.path().join("future.fcproj");
+            s.execute("file.saveAs", json!({"path":path})).unwrap();
+            let mut reopened = Session::default();
+            reopened.execute("file.open", json!({"path":path})).unwrap();
+            assert_eq!(record_text(&reopened), text);
+            assert!(reopened.plugin_review_status().is_none());
+            assert_eq!(reopened.try_render_program_at(1.0, cut).unwrap().over_black_rgba8(), pixels);
+        }
+        assert_eq!(s.try_render_program_at(1.0, cut).unwrap().over_black_rgba8(), pixels);
+        assert_eq!(record_text(&s), text);
+        assert_eq!(s.history.undo.len(), history);
+    }
 }

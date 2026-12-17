@@ -3,7 +3,7 @@ use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::FormDialog;
-use filmcraft_engine::wipe_plugin::{Alignment, Consent, Job, Package, Preview, Target, Timing};
+use filmcraft_engine::wipe_plugin::{Alignment, Consent, Job, Package, Preview, ReviewMode, Target, Timing};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -17,7 +17,7 @@ enum Step {
 }
 
 enum Action {
-    UpdateMode(bool),
+    Mode(ReviewMode),
     Choose,
     Browse,
     Timing(Timing),
@@ -27,7 +27,7 @@ enum Action {
 }
 
 struct WipeDialog {
-    updating: bool,
+    mode: ReviewMode,
     sequence: filmcraft_engine::cue_plugin::Target,
     target: Result<Target, String>,
     timing: Timing,
@@ -45,20 +45,35 @@ pub fn open(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String
     let timing = target.as_ref().map(Target::timing).unwrap_or_default();
     super::dialogs::host(ctx).with(|host| {
         if host.get::<WipeDialog>().is_none() {
-            host.open(WipeDialog { sequence, target, timing, focus: 1, browser: None, step: Step::Choose, action: None, error: None, updating: false });
+            host.open(WipeDialog {
+                sequence,
+                target,
+                timing,
+                focus: 1,
+                browser: None,
+                step: Step::Choose,
+                action: None,
+                error: None,
+                mode: ReviewMode::Original,
+            });
         }
     });
     Ok(json!({"dialog":"plugin.wipe"}))
 }
 
 impl WipeDialog {
+    fn legacy(&self) -> bool {
+        self.target.as_ref().is_ok_and(Target::legacy)
+    }
+
     fn ready(&self) -> bool {
-        matches!(&self.step, Step::Ready(..)) && self.action.is_none()
+        matches!(&self.step, Step::Ready(..)) && self.action.is_none() && (!self.legacy() || self.mode == ReviewMode::Migrate)
     }
 
     fn body(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(480.);
-        if !self.updating && matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) {
+        let legacy = self.legacy();
+        if !legacy && self.mode == ReviewMode::Original && matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) {
             let mut timing = self.timing;
             ui.horizontal(|ui| {
                 let label = ui.label(tl!("Duration in frames"));
@@ -80,16 +95,24 @@ impl WipeDialog {
         match &self.target {
             Ok(target) => {
                 if let Some(identity) = target.original() {
-                    ui.strong(if self.updating {
+                    ui.strong(if self.mode == ReviewMode::Migrate {
+                        tl!("Migrate record v1 to v2 · keep the original package, settings and timing")
+                    } else if legacy {
+                        tl!("Record v1 · preview only. Migrate separately to edit or update.")
+                    } else if self.mode == ReviewMode::Update {
                         tl!("Update selected wipe · saved package")
                     } else {
                         tl!("Edit selected wipe · choose the original package")
                     });
                     ui.label(identity);
                     if matches!(self.step, Step::Choose | Step::Review(_) | Step::Ready(..)) && self.browser.is_none() {
-                        let switch = if self.updating { tl!("Return to original package review") } else { tl!("Review a newer version…") };
+                        let (switch, next) = match self.mode {
+                            ReviewMode::Original if legacy => (tl!("Review migration to v2…"), ReviewMode::Migrate),
+                            ReviewMode::Original => (tl!("Review a newer version…"), ReviewMode::Update),
+                            _ => (tl!("Return to original package review"), ReviewMode::Original),
+                        };
                         if ui.button(switch).clicked() {
-                            self.action = Some(Action::UpdateMode(!self.updating));
+                            self.action = Some(Action::Mode(next));
                             return;
                         }
                     }
@@ -121,7 +144,7 @@ impl WipeDialog {
                 return;
             }
             Step::Review(consent) => {
-                if self.updating {
+                if self.mode == ReviewMode::Update {
                     ui.strong(tl!("Proposed package · starts with the new defaults"));
                 }
                 let offer = consent.package();
@@ -130,22 +153,30 @@ impl WipeDialog {
                 ui.label(offer.status.digest.as_str());
                 ui.label(offer.tool.command.permission());
                 let (wipe, offset) = consent.controls();
-                ui.add(egui::Slider::new(&mut wipe.softness, 0.000001..=1.0).max_decimals(6).text(tl!("Softness")));
-                ui.add(egui::Slider::new(&mut wipe.slant, -1.0..=1.0).text(tl!("Slant")));
-                ui.checkbox(&mut wipe.reverse, tl!("Mirror horizontally"));
+                if !legacy {
+                    ui.add(egui::Slider::new(&mut wipe.softness, 0.000001..=1.0).max_decimals(6).text(tl!("Softness")));
+                    ui.add(egui::Slider::new(&mut wipe.slant, -1.0..=1.0).text(tl!("Slant")));
+                    ui.checkbox(&mut wipe.reverse, tl!("Mirror horizontally"));
+                }
                 ui.add(egui::Slider::new(offset, 1..=self.timing.frames - 2).text(tl!("Comparison frame offset")));
-                if ui.button(tl!("Reset to package settings")).clicked() {
+                if !legacy && ui.button(tl!("Reset to package settings")).clicked() {
                     consent.reset();
                 }
                 ui.label(consent.settings());
                 ui.label(tl!("Read both clips over the listed ranges. Preview three frames of this track over black."));
-                let allow = if self.updating { tl!("Allow once and preview update") } else { tl!("Allow once and preview") };
+                let allow = if self.mode == ReviewMode::Migrate {
+                    tl!("Allow once and preview migration")
+                } else if self.mode == ReviewMode::Update {
+                    tl!("Allow once and preview update")
+                } else {
+                    tl!("Allow once and preview")
+                };
                 if ui.button(allow).clicked() {
                     self.action = Some(Action::Allow);
                 }
             }
             Step::Ready(preview, textures) => {
-                if self.updating {
+                if self.mode == ReviewMode::Update {
                     let status = &preview.consent().package().status;
                     let [a, b, c] = status.version;
                     ui.strong(tl!("Proposed package"));
@@ -178,17 +209,23 @@ impl WipeDialog {
                         image(&mut cols[1], self.focus, tl!("Proposed settings"));
                     });
                 }
-                if ui.button(tl!("Adjust settings and review again")).clicked() {
+                if ui.button(if legacy { tl!("Review other frames") } else { tl!("Adjust settings and review again") }).clicked() {
                     self.action = Some(Action::Revise);
                 }
-                ui.label(if preview.consent().editing() {
+                ui.label(if self.mode == ReviewMode::Migrate {
+                    tl!("Only the review record changes. Undo restores v1 in one step.")
+                } else if legacy {
+                    tl!("Close to keep v1 or choose migration for a fresh review.")
+                } else if preview.consent().editing() {
                     tl!("Apply replaces only this wipe in one undo step.")
                 } else {
                     tl!("Apply adds this wipe in one undo step. Audio stays unchanged.")
                 });
             }
             Step::Choose => {
-                ui.label(if self.updating {
+                ui.label(if legacy {
+                    tl!("Choose the exact original package. The saved wipe stays unchanged during review.")
+                } else if self.mode == ReviewMode::Update {
                     tl!("Choose a newer Wipe with the same ID. The saved timing stays fixed.")
                 } else {
                     tl!("Choose a Wipe package for this edit.")
@@ -205,7 +242,11 @@ impl WipeDialog {
 
     fn review(&self, app: &mut FilmcraftApp, package: Package<'_>) -> Result<Step, String> {
         let target = self.target.as_ref().map_err(Clone::clone)?;
-        let consent = if self.updating { target.open_update(&mut app.session, package)? } else { target.open(&mut app.session, package)? };
+        let consent = match self.mode {
+            ReviewMode::Original => target.open(&mut app.session, package)?,
+            ReviewMode::Update => target.open_update(&mut app.session, package)?,
+            ReviewMode::Migrate => target.open_migration(&mut app.session, package)?,
+        };
         Ok(Step::Review(Box::new(consent)))
     }
 
@@ -234,12 +275,12 @@ impl WipeDialog {
             ctx.request_repaint();
             let previous = std::mem::replace(&mut self.step, Step::Choose);
             match action {
-                Action::UpdateMode(updating) => {
+                Action::Mode(mode) => {
                     app.session.clear_plugin_review();
                     let target = Target::capture(&app.session)?;
                     self.timing = target.timing();
                     self.target = Ok(target);
-                    self.updating = updating;
+                    self.mode = mode;
                 }
                 Action::Timing(timing) => {
                     app.session.clear_plugin_review();
@@ -330,9 +371,19 @@ impl StackDialog for WipeDialog {
         let can_apply = ready;
         let result = FormDialog::new(tl!("Package Wipe"), Bind::bound(&mut ready))
             .alt_resets(false)
-            .ok_label(if self.updating { tl!("Apply update") } else { tl!("Apply") })
+            .ok_label(if self.mode == ReviewMode::Migrate {
+                tl!("Migrate record to v2")
+            } else if self.mode == ReviewMode::Update {
+                tl!("Apply update")
+            } else {
+                tl!("Apply")
+            })
             .ok_enabled(can_apply)
-            .ok_reason(tl!("Review the proposed wipe first."))
+            .ok_reason(if self.legacy() && self.mode == ReviewMode::Original {
+                tl!("This v1 preview is read-only.")
+            } else {
+                tl!("Review the proposed wipe first.")
+            })
             .show(ui, |ui, _, value| {
                 egui::ScrollArea::vertical().max_height(ui.available_height().min(520.0)).show(ui, |ui| self.body(ui));
                 *value = self.ready();

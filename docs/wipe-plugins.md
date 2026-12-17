@@ -63,7 +63,7 @@ records, copies with new IDs and manually changed transitions or inputs
 stay native and cannot be adopted by package review. Undo the independent
 change or remove the transition and review a new placement if desired.
 
-New wipes carry a private version 1 JSON text parameter
+New wipes carry a private version 2 JSON text parameter
 `craft_wipe_instance` capped at 2,048 bytes. It records package identity,
 transition and input IDs, timing, settings and two 64-bit change detectors
 covering the clips, resolved source paths, stamps, interpretation, media
@@ -73,6 +73,31 @@ authenticate project files. The record contains no paths, package bytes,
 preview pixels or approval. File and library identities are checked before
 preview and again on Apply. Changing selection and returning to it also
 invalidates an open review.
+
+Version 2 also stores the exact sequence frame rate as a numerator and
+denominator, ticks per second and the native duration of one frame in ticks.
+FilmCraft checks all four against the sequence before package review. A
+mismatch leaves playback intact. Restore the original sequence rate to
+review again. A newer record may need a newer FilmCraft. Keep the native
+transition while moving the project to a compatible editor.
+
+## Migrate a version 1 WindowSweep
+
+Opening, playing, exporting and saving an older project leave its saved
+record alone. Select the wipe and open **Clip → Package Wipe…**. Choose
+the exact original package and **Allow once and preview** to inspect the
+saved wipe without editing it. Close the dialog to keep version 1.
+
+1. Choose **Review migration to v2…**. This discards any prior preview
+   and permission. Choose the original package again. If it is missing,
+   keep using the native wipe until you can restore the original file.
+2. Choose **Allow once and preview migration**. Compare the three private
+   samples with the saved result. Settings and timing stay fixed. Cancel
+   to keep the original record.
+3. Choose **Migrate record to v2** to bind the saved settings to this
+   sequence clock. Only the private text parameter changes. One Undo
+   restores the original v1 bytes. Redo restores v2. Neither needs a
+   package. Reopen the dialog for edits or a separate package update.
 
 ## Update one saved WindowSweep
 
